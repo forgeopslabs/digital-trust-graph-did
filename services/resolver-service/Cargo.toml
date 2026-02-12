@@ -9,6 +9,7 @@ authors.workspace = true
 axum.workspace = true
 did-api-types = { path = "../../crates/did-api-types" }
 did-resolver = { path = "../../crates/did-resolver" }
+did-runtime = { path = "../../crates/did-runtime" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

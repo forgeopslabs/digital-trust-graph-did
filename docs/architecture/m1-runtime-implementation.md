@@ -48,3 +48,8 @@ All dispatch handlers:
 - `CachedChainResolver` with finalized-block cache invalidation.
 
 This provides a chain-backed resolution path for M1 while runtime pallet integration is advanced.
+
+Resolver service exposes this mode via:
+- `RESOLVER_BACKEND=runtime`
+- `GET /v1/dids/{did}?atBlock=<blockNumber>`
+- `GET /v1/dids/{did}/history?atBlock=<blockNumber>`

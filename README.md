@@ -32,6 +32,11 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 ```bash
 cargo run -p resolver-service
 ```
+
+Runtime-backed resolver mode (block snapshots and `atBlock` query support):
+```bash
+RESOLVER_BACKEND=runtime cargo run -p resolver-service
+```
 2. Run OIDC bridge service:
 ```bash
 cargo run -p oidc-bridge-service

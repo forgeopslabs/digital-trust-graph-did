@@ -1,8 +1,8 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -11,14 +11,41 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, ErrorResponse, RecoverDidRequest, RotateKeyRequest,
     UpdateDidRequest,
 };
-use did_resolver::{InMemoryDidStore, ResolverEngine, ResolverError, StoreError};
+use did_resolver::{
+    InMemoryDidStore, ResolverEngine, ResolverError, RuntimeResolverEngine, StoreError,
+};
+use did_runtime::{DidRuntime, RuntimeErrorCode};
+use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::RwLock;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::{error, info};
 
 #[derive(Clone)]
+enum ResolverBackend {
+    InMemory(ResolverEngine<InMemoryDidStore>),
+    Runtime(RuntimeResolverEngine),
+}
+
+impl ResolverBackend {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::InMemory(_) => "inmemory",
+            Self::Runtime(_) => "runtime",
+        }
+    }
+}
+
+#[derive(Clone)]
 struct AppState {
-    engine: ResolverEngine<InMemoryDidStore>,
+    backend: ResolverBackend,
+    runtime_min_balance: u128,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BlockQuery {
+    at_block: Option<u64>,
 }
 
 #[tokio::main]
@@ -30,8 +57,26 @@ async fn main() {
         )
         .init();
 
+    let backend = match std::env::var("RESOLVER_BACKEND")
+        .unwrap_or_else(|_| "inmemory".to_string())
+        .to_lowercase()
+        .as_str()
+    {
+        "runtime" => {
+            let runtime = Arc::new(RwLock::new(DidRuntime::default()));
+            ResolverBackend::Runtime(RuntimeResolverEngine::new(runtime))
+        }
+        _ => ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+    };
+
+    let runtime_min_balance = std::env::var("RUNTIME_MIN_BALANCE")
+        .ok()
+        .and_then(|value| value.parse::<u128>().ok())
+        .unwrap_or(1_000);
+
     let state = AppState {
-        engine: ResolverEngine::new(InMemoryDidStore::default()),
+        backend,
+        runtime_min_balance,
     };
 
     let app = Router::new()
@@ -44,7 +89,7 @@ async fn main() {
         .route("/v1/dids/{did}/recover", post(recover_did))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state.clone());
 
     let port = std::env::var("PORT")
         .ok()
@@ -52,7 +97,12 @@ async fn main() {
         .unwrap_or(8081);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    info!(%addr, "starting resolver service");
+    info!(
+        %addr,
+        backend = state.backend.as_str(),
+        runtime_min_balance = state.runtime_min_balance,
+        "starting resolver service"
+    );
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -63,19 +113,26 @@ async fn main() {
         .expect("run resolver service");
 }
 
-async fn healthz() -> Json<serde_json::Value> {
-    Json(json!({"status": "ok"}))
+async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({"status": "ok", "backend": state.backend.as_str()}))
 }
 
 async fn create_did(
     State(state): State<AppState>,
     Json(request): Json<CreateDidRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = state
-        .engine
-        .create_did(request)
-        .await
-        .map_err(ApiError::from)?;
+    let record = match &state.backend {
+        ResolverBackend::InMemory(engine) => {
+            engine.create_did(request).await.map_err(ApiError::from)?
+        }
+        ResolverBackend::Runtime(engine) => {
+            engine
+                .ensure_min_balance(&request.actor, state.runtime_min_balance)
+                .await;
+            engine.create_did(request).await.map_err(ApiError::from)?
+        }
+    };
+
     Ok(Json(
         json!({ "document": record.document, "history": record.history }),
     ))
@@ -84,11 +141,27 @@ async fn create_did(
 async fn resolve_did(
     State(state): State<AppState>,
     Path(did): Path<String>,
+    Query(query): Query<BlockQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let resolution = state.engine.resolve(&did).await.map_err(ApiError::from)?;
+    let resolution = match &state.backend {
+        ResolverBackend::InMemory(engine) => {
+            if query.at_block.is_some() {
+                return Err(ApiError::BadRequest(
+                    "atBlock is supported only with runtime backend".to_string(),
+                ));
+            }
+            engine.resolve(&did).await.map_err(ApiError::from)?
+        }
+        ResolverBackend::Runtime(engine) => engine
+            .resolve(&did, query.at_block)
+            .await
+            .map_err(ApiError::from)?,
+    };
+
     let Some(resolution) = resolution else {
         return Err(ApiError::NotFound(format!("did not found: {did}")));
     };
+
     Ok(Json(
         json!({ "document": resolution.document, "metadata": resolution.metadata }),
     ))
@@ -97,8 +170,23 @@ async fn resolve_did(
 async fn get_history(
     State(state): State<AppState>,
     Path(did): Path<String>,
+    Query(query): Query<BlockQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let history = state.engine.history(&did).await.map_err(ApiError::from)?;
+    let history = match &state.backend {
+        ResolverBackend::InMemory(engine) => {
+            if query.at_block.is_some() {
+                return Err(ApiError::BadRequest(
+                    "atBlock is supported only with runtime backend".to_string(),
+                ));
+            }
+            engine.history(&did).await.map_err(ApiError::from)?
+        }
+        ResolverBackend::Runtime(engine) => engine
+            .history(&did, query.at_block)
+            .await
+            .map_err(ApiError::from)?,
+    };
+
     let Some(history) = history else {
         return Err(ApiError::NotFound(format!("did not found: {did}")));
     };
@@ -110,11 +198,22 @@ async fn update_did(
     Path(did): Path<String>,
     Json(request): Json<UpdateDidRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = state
-        .engine
-        .update_did(&did, request)
-        .await
-        .map_err(ApiError::from)?;
+    let record = match &state.backend {
+        ResolverBackend::InMemory(engine) => engine
+            .update_did(&did, request)
+            .await
+            .map_err(ApiError::from)?,
+        ResolverBackend::Runtime(engine) => {
+            engine
+                .ensure_min_balance(&request.actor, state.runtime_min_balance)
+                .await;
+            engine
+                .update_did(&did, request)
+                .await
+                .map_err(ApiError::from)?
+        }
+    };
+
     Ok(Json(
         json!({ "document": record.document, "history": record.history }),
     ))
@@ -125,11 +224,22 @@ async fn rotate_key(
     Path(did): Path<String>,
     Json(request): Json<RotateKeyRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = state
-        .engine
-        .rotate_key(&did, request)
-        .await
-        .map_err(ApiError::from)?;
+    let record = match &state.backend {
+        ResolverBackend::InMemory(engine) => engine
+            .rotate_key(&did, request)
+            .await
+            .map_err(ApiError::from)?,
+        ResolverBackend::Runtime(engine) => {
+            engine
+                .ensure_min_balance(&request.actor, state.runtime_min_balance)
+                .await;
+            engine
+                .rotate_key(&did, request)
+                .await
+                .map_err(ApiError::from)?
+        }
+    };
+
     Ok(Json(
         json!({ "document": record.document, "history": record.history }),
     ))
@@ -140,11 +250,22 @@ async fn deactivate_did(
     Path(did): Path<String>,
     Json(request): Json<DeactivateDidRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = state
-        .engine
-        .deactivate(&did, request)
-        .await
-        .map_err(ApiError::from)?;
+    let record = match &state.backend {
+        ResolverBackend::InMemory(engine) => engine
+            .deactivate(&did, request)
+            .await
+            .map_err(ApiError::from)?,
+        ResolverBackend::Runtime(engine) => {
+            engine
+                .ensure_min_balance(&request.actor, state.runtime_min_balance)
+                .await;
+            engine
+                .deactivate(&did, request)
+                .await
+                .map_err(ApiError::from)?
+        }
+    };
+
     Ok(Json(
         json!({ "document": record.document, "history": record.history }),
     ))
@@ -155,11 +276,22 @@ async fn recover_did(
     Path(did): Path<String>,
     Json(request): Json<RecoverDidRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = state
-        .engine
-        .recover(&did, request)
-        .await
-        .map_err(ApiError::from)?;
+    let record = match &state.backend {
+        ResolverBackend::InMemory(engine) => engine
+            .recover(&did, request)
+            .await
+            .map_err(ApiError::from)?,
+        ResolverBackend::Runtime(engine) => {
+            engine
+                .ensure_min_balance(&request.actor, state.runtime_min_balance)
+                .await;
+            engine
+                .recover(&did, request)
+                .await
+                .map_err(ApiError::from)?
+        }
+    };
+
     Ok(Json(
         json!({ "document": record.document, "history": record.history }),
     ))
@@ -170,6 +302,8 @@ enum ApiError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    Forbidden(String),
+    PaymentRequired(String),
     Internal(String),
 }
 
@@ -180,6 +314,14 @@ impl From<ResolverError> for ApiError {
             ResolverError::Store(StoreError::NotFound(message)) => ApiError::NotFound(message),
             ResolverError::Store(StoreError::Operation(message)) => ApiError::Internal(message),
             ResolverError::Domain(error) => ApiError::BadRequest(error.to_string()),
+            ResolverError::Runtime(error) => match error.code {
+                RuntimeErrorCode::DidAlreadyExists => ApiError::Conflict(error.message),
+                RuntimeErrorCode::DidNotFound => ApiError::NotFound(error.message),
+                RuntimeErrorCode::Unauthorized => ApiError::Forbidden(error.message),
+                RuntimeErrorCode::InsufficientBalance => ApiError::PaymentRequired(error.message),
+                RuntimeErrorCode::DidValidation => ApiError::BadRequest(error.message),
+                RuntimeErrorCode::ConstraintsViolation => ApiError::BadRequest(error.message),
+            },
         }
     }
 }
@@ -190,6 +332,8 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
+            ApiError::PaymentRequired(message) => (StatusCode::PAYMENT_REQUIRED, message),
             ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
 

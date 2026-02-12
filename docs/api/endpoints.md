@@ -5,11 +5,17 @@
 - `GET /healthz`
 - `POST /v1/dids`
 - `GET /v1/dids/{did}`
+- `GET /v1/dids/{did}?atBlock={n}` (runtime backend only)
 - `PATCH /v1/dids/{did}`
 - `GET /v1/dids/{did}/history`
+- `GET /v1/dids/{did}/history?atBlock={n}` (runtime backend only)
 - `POST /v1/dids/{did}/rotate-key`
 - `POST /v1/dids/{did}/deactivate`
 - `POST /v1/dids/{did}/recover`
+
+Resolver backend mode:
+- `RESOLVER_BACKEND=inmemory` (default)
+- `RESOLVER_BACKEND=runtime` (uses `did-runtime` dispatch and block snapshots)
 
 ## OIDC Bridge Service (`:8082`)
 

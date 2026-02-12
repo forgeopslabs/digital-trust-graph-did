@@ -1907,6 +1907,7 @@ dependencies = [
  "axum",
  "did-api-types",
  "did-resolver",
+ "did-runtime",
  "serde",
  "serde_json",
  "tokio",
