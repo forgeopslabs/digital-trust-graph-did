@@ -56,3 +56,4 @@ flowchart LR
 
 - Runtime-level pallet integration is staged via bootstrap runbook and scripts.
 - Service/domain logic already enforces lifecycle/version semantics required for chain extrinsics.
+- Runtime simulation with dispatch handlers and storage/event model is implemented in `crates/did-runtime`.

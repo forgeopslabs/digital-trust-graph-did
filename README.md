@@ -5,6 +5,7 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 ## Implemented in this repo
 
 - `crates/did-core`: DID domain model and lifecycle state machine
+- `crates/did-runtime`: runtime-style DID storage maps, dispatch handlers, and event model
 - `crates/did-resolver`: resolver logic and in-memory DID store
 - `services/resolver-service`: REST service for DID create/resolve/history/deactivate
 - `services/oidc-bridge-service`: DID challenge + verify + OIDC bridge skeleton

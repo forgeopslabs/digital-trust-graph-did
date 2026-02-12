@@ -7,6 +7,7 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, RecoverDidRequest, RotateKeyRequest, UpdateDidRequest,
 };
 use did_core::{CreateDidInput, DidError, DidEvent, DidRecord};
+use did_runtime::DidRuntime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -86,6 +87,130 @@ impl DidStateStore for InMemoryDidStore {
     async fn history(&self, did: &str) -> Result<Option<Vec<DidEvent>>, StoreError> {
         let records = self.records.read().await;
         Ok(records.get(did).map(|record| record.history.clone()))
+    }
+}
+
+#[async_trait]
+pub trait DidChainReader: Send + Sync {
+    async fn finalized_block_number(&self) -> Result<u64, StoreError>;
+    async fn record_at(
+        &self,
+        did: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<DidRecord>, StoreError>;
+    async fn history_at(
+        &self,
+        did: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<Vec<DidEvent>>, StoreError>;
+}
+
+#[derive(Debug, Clone)]
+struct CachedDid {
+    block_number: u64,
+    record: DidRecord,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedChainResolver<R>
+where
+    R: DidChainReader,
+{
+    reader: R,
+    cache: Arc<RwLock<HashMap<String, CachedDid>>>,
+}
+
+impl<R> CachedChainResolver<R>
+where
+    R: DidChainReader,
+{
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub async fn resolve(&self, did: &str) -> Result<Option<ResolutionResult>, ResolverError> {
+        let finalized = self.reader.finalized_block_number().await?;
+
+        if let Some(cached) = self.cache.read().await.get(did).cloned()
+            && cached.block_number == finalized
+        {
+            return Ok(Some(ResolutionResult {
+                metadata: ResolutionMetadata {
+                    did: cached.record.document.id.clone(),
+                    version: cached.record.document.version,
+                    deactivated: cached.record.document.deactivated,
+                    resolved_at: Utc::now(),
+                },
+                document: cached.record.document,
+            }));
+        }
+
+        let Some(record) = self.reader.record_at(did, Some(finalized)).await? else {
+            return Ok(None);
+        };
+
+        self.cache.write().await.insert(
+            did.to_string(),
+            CachedDid {
+                block_number: finalized,
+                record: record.clone(),
+            },
+        );
+
+        Ok(Some(ResolutionResult {
+            metadata: ResolutionMetadata {
+                did: record.document.id.clone(),
+                version: record.document.version,
+                deactivated: record.document.deactivated,
+                resolved_at: Utc::now(),
+            },
+            document: record.document,
+        }))
+    }
+
+    pub async fn history(&self, did: &str) -> Result<Option<Vec<DidEvent>>, ResolverError> {
+        let finalized = self.reader.finalized_block_number().await?;
+        self.reader
+            .history_at(did, Some(finalized))
+            .await
+            .map_err(ResolverError::from)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DidRuntimeReader {
+    runtime: Arc<RwLock<DidRuntime>>,
+}
+
+impl DidRuntimeReader {
+    pub fn new(runtime: Arc<RwLock<DidRuntime>>) -> Self {
+        Self { runtime }
+    }
+}
+
+#[async_trait]
+impl DidChainReader for DidRuntimeReader {
+    async fn finalized_block_number(&self) -> Result<u64, StoreError> {
+        Ok(self.runtime.read().await.finalized_block_number())
+    }
+
+    async fn record_at(
+        &self,
+        did: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<DidRecord>, StoreError> {
+        Ok(self.runtime.read().await.did_record_at(did, at_block))
+    }
+
+    async fn history_at(
+        &self,
+        did: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<Vec<DidEvent>>, StoreError> {
+        Ok(self.runtime.read().await.did_history_at(did, at_block))
     }
 }
 
@@ -221,7 +346,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use did_core::{KeyType, VerificationMethod};
+    use did_core::{DidPatch, KeyType, VerificationMethod};
+    use did_runtime::DidRuntime;
 
     #[tokio::test]
     async fn create_and_resolve_roundtrip() {
@@ -257,5 +383,68 @@ mod tests {
 
         assert_eq!(resolved.metadata.version, 1);
         assert_eq!(resolved.document.id, "did:dtg:dev:alice");
+    }
+
+    #[tokio::test]
+    async fn chain_cached_resolver_invalidates_on_new_finalized_block() {
+        let did = "did:dtg:dev:alice".to_string();
+        let runtime = Arc::new(RwLock::new(DidRuntime::default()));
+
+        {
+            let mut runtime_guard = runtime.write().await;
+            runtime_guard.fund_account("alice", 100);
+            runtime_guard
+                .did_create(
+                    "alice",
+                    CreateDidRequest {
+                        did: did.clone(),
+                        controller: None,
+                        verification_method: vec![VerificationMethod {
+                            id: format!("{did}#key-1"),
+                            controller: did.clone(),
+                            key_type: KeyType::Ed25519,
+                            public_key_multibase: "z6Mkg4...".to_string(),
+                        }],
+                        authentication: vec![format!("{did}#key-1")],
+                        assertion_method: vec![format!("{did}#key-1")],
+                        service: vec![],
+                        recovery_commitment: None,
+                        actor: "alice".to_string(),
+                    },
+                )
+                .expect("create should pass");
+        }
+
+        let reader = DidRuntimeReader::new(runtime.clone());
+        let resolver = CachedChainResolver::new(reader);
+
+        let first = resolver
+            .resolve(&did)
+            .await
+            .expect("resolve should pass")
+            .expect("did should exist");
+        assert_eq!(first.metadata.version, 1);
+
+        {
+            let mut runtime_guard = runtime.write().await;
+            runtime_guard
+                .did_update(
+                    "alice",
+                    &did,
+                    UpdateDidRequest {
+                        patch: DidPatch::default(),
+                        prev_version: 1,
+                        actor: "alice".to_string(),
+                    },
+                )
+                .expect("update should pass");
+        }
+
+        let second = resolver
+            .resolve(&did)
+            .await
+            .expect("resolve should pass")
+            .expect("did should exist");
+        assert_eq!(second.metadata.version, 2);
     }
 }

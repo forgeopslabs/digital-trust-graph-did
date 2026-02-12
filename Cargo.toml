@@ -2,6 +2,7 @@
 members = [
   "crates/did-core",
   "crates/did-api-types",
+  "crates/did-runtime",
   "crates/did-resolver",
   "services/resolver-service",
   "services/oidc-bridge-service",

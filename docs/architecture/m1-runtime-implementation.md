@@ -1,0 +1,50 @@
+# M1 Runtime Implementation (Started)
+
+This document captures the runtime-focused M1 implementation introduced in `crates/did-runtime`.
+
+## Storage Maps (Runtime Simulation)
+
+- `did_owner: HashMap<String, String>`
+  - DID -> owner account.
+- `did_records: HashMap<String, DidRecord>`
+  - DID -> latest canonical DID document + history.
+- `snapshots: HashMap<String, Vec<VersionedDidRecord>>`
+  - DID -> state snapshots by finalized block.
+- `balances: HashMap<String, u128>`
+  - Account balances used for fee charging.
+- `events: Vec<RuntimeEventEnvelope>`
+  - Runtime event log with block attribution.
+
+## Dispatch Handlers
+
+- `did_create`
+- `did_update`
+- `did_rotate_key`
+- `did_deactivate`
+- `did_recover`
+
+All dispatch handlers:
+- charge fee (`base_tx_fee`),
+- validate ownership/constraints,
+- update DID state,
+- increment finalized block,
+- emit typed runtime event,
+- persist block snapshot for point-in-time resolution.
+
+## Runtime Error Codes
+
+- `1001 DidAlreadyExists`
+- `1002 DidNotFound`
+- `1003 Unauthorized`
+- `1004 InsufficientBalance`
+- `1005 DidValidation`
+- `1006 ConstraintsViolation`
+
+## Resolver Chain Integration
+
+`crates/did-resolver` now includes:
+- `DidChainReader` trait,
+- `DidRuntimeReader` adapter over `DidRuntime`,
+- `CachedChainResolver` with finalized-block cache invalidation.
+
+This provides a chain-backed resolution path for M1 while runtime pallet integration is advanced.

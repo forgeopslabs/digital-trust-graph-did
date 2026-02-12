@@ -10,6 +10,7 @@ async-trait.workspace = true
 chrono.workspace = true
 did-api-types = { path = "../did-api-types" }
 did-core = { path = "../did-core" }
+did-runtime = { path = "../did-runtime" }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
