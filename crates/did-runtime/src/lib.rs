@@ -962,6 +962,57 @@ mod tests {
     }
 
     #[test]
+    fn create_rejects_actor_mismatch() {
+        let mut runtime = DidRuntime::default();
+        runtime.fund_account("alice", 100);
+        let did = "did:dtg:dev:alice";
+
+        let error = runtime
+            .did_create("alice", sample_create_request(did, "mallory"))
+            .expect_err("create should fail when actor does not match caller");
+
+        assert_eq!(error.code, RuntimeErrorCode::Unauthorized);
+        assert_eq!(runtime.finalized_block_number(), 0);
+        assert!(runtime.events().is_empty());
+        assert!(runtime.did_record_at(did, None).is_none());
+    }
+
+    #[test]
+    fn recover_rejects_actor_mismatch() {
+        let mut runtime = DidRuntime::default();
+        runtime.fund_account("alice", 100);
+        let did = "did:dtg:dev:alice";
+
+        runtime
+            .did_create("alice", sample_create_request(did, "alice"))
+            .expect("create should succeed");
+
+        let error = runtime
+            .did_recover(
+                "alice",
+                did,
+                RecoverDidRequest {
+                    replacement_methods: vec![VerificationMethod {
+                        id: format!("{did}#key-2"),
+                        controller: did.to_string(),
+                        key_type: KeyType::Ed25519,
+                        public_key_multibase: "z6Mkg4recovered...".to_string(),
+                    }],
+                    authentication: vec![format!("{did}#key-2")],
+                    assertion_method: vec![format!("{did}#key-2")],
+                    prev_version: 1,
+                    recovery_proof: "recovery-proof".to_string(),
+                    actor: "recovery-controller".to_string(),
+                },
+            )
+            .expect_err("recover should fail when actor does not match caller");
+
+        assert_eq!(error.code, RuntimeErrorCode::Unauthorized);
+        assert_eq!(runtime.finalized_block_number(), 1);
+        assert_eq!(runtime.events().len(), 2);
+    }
+
+    #[test]
     fn deactivated_did_blocks_update_and_rotate() {
         let mut runtime = DidRuntime::default();
         runtime.fund_account("alice", 100);

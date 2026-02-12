@@ -15,6 +15,19 @@ This document captures the runtime-focused M1 implementation introduced in `crat
 - `events: Vec<RuntimeEventEnvelope>`
   - Runtime event log with block attribution.
 
+## Storage Growth and Constraints
+
+- DID document growth is bounded by runtime config:
+  - `max_verification_methods`
+  - `max_services`
+- Each successful lifecycle operation appends:
+  - one fee event (`FeeCharged`)
+  - one DID lifecycle event
+  - one per-DID point-in-time snapshot
+- Approximate per-operation growth is linear in DID payload size:
+  - `O(methods + services + auth_refs + assertion_refs)` for snapshots and lifecycle event payloads.
+- Constraint enforcement is applied before commit for create/update/rotate/deactivate/recover to prevent unbounded state growth from invalid transitions.
+
 ## Dispatch Handlers
 
 - `did_create`
