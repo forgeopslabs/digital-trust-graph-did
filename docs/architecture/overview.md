@@ -1,0 +1,58 @@
+# `digital-trust-graph-did` Architecture
+
+This repository implements the DID lifecycle and service layer for `did:dtg` using a Polkadot-SDK-oriented architecture.
+
+## Component Diagram
+
+```mermaid
+flowchart LR
+  subgraph Client
+    W[Web App]
+    M[Mobile App]
+    RP[Relying Party App]
+    TSDK[TypeScript SDK + Wasm Crypto]
+    RSDK[Rust SDK]
+  end
+
+  subgraph Services
+    GW[API Gateway REST/GraphQL]
+    RES[Resolver Service]
+    OIDC[OIDC Bridge]
+    VC[Credential Service JWT-VC]
+  end
+
+  subgraph Chain
+    NODE[Polkadot SDK Node]
+    RT[Runtime Wasm]
+    PDID[pallet_did]
+    POPS[pallet_did_ops]
+    PFEES[pallet_did_fees]
+  end
+
+  W --> TSDK
+  M --> TSDK
+  RP --> RSDK
+  TSDK --> GW
+  RSDK --> GW
+  GW --> RES
+  GW --> OIDC
+  GW --> VC
+  RES --> NODE
+  OIDC --> NODE
+  VC --> NODE
+  NODE --> RT --> PDID
+  RT --> POPS
+  RT --> PFEES
+```
+
+## Service Layout
+
+- Resolver service: DID create/update/rotate/recover/deactivate plus resolution APIs.
+- OIDC bridge: challenge issuance, signature verification, replay protection, token exchange.
+- API gateway: REST proxies plus GraphQL for consumer-friendly integration.
+- SDKs: Rust and TypeScript wrappers for integrations.
+
+## Chain Integration Status
+
+- Runtime-level pallet integration is staged via bootstrap runbook and scripts.
+- Service/domain logic already enforces lifecycle/version semantics required for chain extrinsics.

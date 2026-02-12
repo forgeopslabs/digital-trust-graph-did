@@ -1,0 +1,39 @@
+# digital-trust-graph-did
+
+Polkadot-SDK-oriented decentralized identity platform implementing full DID lifecycle for the `did:dtg` method, with self-custody keys and OIDC bridge authentication.
+
+## Implemented in this repo
+
+- `crates/did-core`: DID domain model and lifecycle state machine
+- `crates/did-resolver`: resolver logic and in-memory DID store
+- `services/resolver-service`: REST service for DID create/resolve/history/deactivate
+- `services/oidc-bridge-service`: DID challenge + verify + OIDC bridge skeleton
+- `services/api-gateway`: REST + GraphQL integration gateway
+- `sdk/rust`: Rust client SDK for integrations
+- `sdk/typescript`: TypeScript SDK starter for browser/mobile integrations
+- `docs/`: architecture, diagrams, APIs, and runbooks
+
+## Quick Start
+
+1. Run resolver service:
+```bash
+cargo run -p resolver-service
+```
+2. Run OIDC bridge service:
+```bash
+cargo run -p oidc-bridge-service
+```
+3. Run API gateway:
+```bash
+RESOLVER_BASE_URL=http://127.0.0.1:8081 OIDC_BASE_URL=http://127.0.0.1:8082 cargo run -p api-gateway
+```
+
+## Test
+
+```bash
+cargo test --workspace
+```
+
+## Polkadot SDK integration path
+
+This implementation provides the service/domain backbone and lifecycle semantics. To integrate with an actual chain runtime and Wasm node, use `scripts/bootstrap_parachain_template.sh` and follow `docs/runbooks/polkadot-template-bootstrap.md`.

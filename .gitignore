@@ -1,0 +1,7 @@
+/target
+**/.DS_Store
+.env
+.idea
+.vscode
+node_modules
+sdk/typescript/dist
