@@ -210,7 +210,11 @@ impl DidChainReader for DidRuntimeReader {
         did: &str,
         at_block: Option<u64>,
     ) -> Result<Option<DidRecord>, StoreError> {
-        Ok(self.runtime.read().await.did_record_at(did, at_block))
+        Ok(self
+            .runtime
+            .read()
+            .await
+            .replay_did_record_at(did, at_block))
     }
 
     async fn history_at(
@@ -218,7 +222,11 @@ impl DidChainReader for DidRuntimeReader {
         did: &str,
         at_block: Option<u64>,
     ) -> Result<Option<Vec<DidEvent>>, StoreError> {
-        Ok(self.runtime.read().await.did_history_at(did, at_block))
+        Ok(self
+            .runtime
+            .read()
+            .await
+            .replay_did_history_at(did, at_block))
     }
 }
 

@@ -44,29 +44,33 @@ pub struct VersionedDidRecord {
 #[serde(rename_all = "camelCase")]
 pub enum RuntimeEvent {
     DidCreated {
-        did: String,
         owner: String,
-        version: u64,
+        input: CreateDidInput,
+        emitted_event: DidEvent,
     },
     DidUpdated {
         did: String,
-        owner: String,
-        version: u64,
+        caller: String,
+        request: UpdateDidRequest,
+        emitted_event: DidEvent,
     },
     DidKeyRotated {
         did: String,
-        owner: String,
-        version: u64,
+        caller: String,
+        request: RotateKeyRequest,
+        emitted_event: DidEvent,
     },
     DidRecovered {
         did: String,
-        actor: String,
-        version: u64,
+        caller: String,
+        request: RecoverDidRequest,
+        emitted_event: DidEvent,
     },
     DidDeactivated {
         did: String,
-        owner: String,
-        version: u64,
+        caller: String,
+        request: DeactivateDidRequest,
+        emitted_event: DidEvent,
     },
     FeeCharged {
         account: String,
@@ -169,6 +173,101 @@ impl DidRuntime {
             .map(|record| record.history)
     }
 
+    pub fn replay_did_record_at(&self, did: &str, at_block: Option<u64>) -> Option<DidRecord> {
+        let target_block = at_block.unwrap_or(self.block_number);
+        let mut replayed: Option<DidRecord> = None;
+
+        for envelope in self
+            .events
+            .iter()
+            .filter(|item| item.block_number <= target_block)
+        {
+            match &envelope.event {
+                RuntimeEvent::DidCreated {
+                    input,
+                    emitted_event,
+                    ..
+                } if input.did == did => {
+                    let mut record = DidRecord::create(input.clone()).ok()?;
+                    normalize_created_event(&mut record, emitted_event);
+                    replayed = Some(record);
+                }
+                RuntimeEvent::DidUpdated {
+                    did: event_did,
+                    request,
+                    emitted_event,
+                    ..
+                } if event_did == did => {
+                    let record = replayed.as_mut()?;
+                    record
+                        .apply_update(
+                            request.patch.clone(),
+                            request.prev_version,
+                            request.actor.clone(),
+                        )
+                        .ok()?;
+                    normalize_latest_event(record, emitted_event);
+                }
+                RuntimeEvent::DidKeyRotated {
+                    did: event_did,
+                    request,
+                    emitted_event,
+                    ..
+                } if event_did == did => {
+                    let record = replayed.as_mut()?;
+                    record
+                        .rotate_key(
+                            &request.previous_key_id,
+                            request.replacement.clone(),
+                            request.prev_version,
+                            request.actor.clone(),
+                        )
+                        .ok()?;
+                    normalize_latest_event(record, emitted_event);
+                }
+                RuntimeEvent::DidRecovered {
+                    did: event_did,
+                    request,
+                    emitted_event,
+                    ..
+                } if event_did == did => {
+                    let record = replayed.as_mut()?;
+                    record
+                        .recover(
+                            request.replacement_methods.clone(),
+                            request.authentication.clone(),
+                            request.assertion_method.clone(),
+                            request.prev_version,
+                            &request.recovery_proof,
+                            request.actor.clone(),
+                        )
+                        .ok()?;
+                    normalize_latest_event(record, emitted_event);
+                }
+                RuntimeEvent::DidDeactivated {
+                    did: event_did,
+                    request,
+                    emitted_event,
+                    ..
+                } if event_did == did => {
+                    let record = replayed.as_mut()?;
+                    record
+                        .deactivate(request.prev_version, request.actor.clone())
+                        .ok()?;
+                    normalize_latest_event(record, emitted_event);
+                }
+                _ => {}
+            }
+        }
+
+        replayed
+    }
+
+    pub fn replay_did_history_at(&self, did: &str, at_block: Option<u64>) -> Option<Vec<DidEvent>> {
+        self.replay_did_record_at(did, at_block)
+            .map(|record| record.history)
+    }
+
     pub fn did_create(
         &mut self,
         caller: &str,
@@ -205,9 +304,7 @@ impl DidRuntime {
         self.charge_fee(caller, self.config.base_tx_fee)?;
 
         let did = request.did.clone();
-        let actor = request.actor.clone();
-
-        let record = DidRecord::create(CreateDidInput {
+        let create_input = CreateDidInput {
             did: request.did,
             controller: request.controller,
             verification_method: request.verification_method,
@@ -216,11 +313,17 @@ impl DidRuntime {
             service: request.service,
             recovery_commitment: request.recovery_commitment,
             actor: request.actor,
-        })
-        .map_err(Self::map_did_error)?;
+        };
+
+        let record = DidRecord::create(create_input.clone()).map_err(Self::map_did_error)?;
 
         self.block_number += 1;
         let version = record.latest_version();
+        let emitted_event = record
+            .history
+            .last()
+            .cloned()
+            .expect("create should emit history event");
 
         self.did_owner.insert(did.clone(), caller.to_string());
         self.did_records.insert(did.clone(), record.clone());
@@ -228,9 +331,9 @@ impl DidRuntime {
         self.events.push(RuntimeEventEnvelope {
             block_number: self.block_number,
             event: RuntimeEvent::DidCreated {
-                did: did.clone(),
-                owner: actor,
-                version,
+                owner: caller.to_string(),
+                input: create_input,
+                emitted_event,
             },
         });
 
@@ -249,6 +352,7 @@ impl DidRuntime {
     ) -> Result<RuntimeReceipt, RuntimeDispatchError> {
         self.ensure_owner(caller, did)?;
         self.charge_fee(caller, self.config.base_tx_fee)?;
+        let event_request = request.clone();
 
         let record = self.did_records.get_mut(did).ok_or_else(|| {
             Self::dispatch_error(
@@ -263,6 +367,11 @@ impl DidRuntime {
 
         self.block_number += 1;
         let version = record.latest_version();
+        let emitted_event = record
+            .history
+            .last()
+            .cloned()
+            .expect("update should emit history event");
         let updated = record.clone();
         self.record_snapshot(did, updated);
 
@@ -270,8 +379,9 @@ impl DidRuntime {
             block_number: self.block_number,
             event: RuntimeEvent::DidUpdated {
                 did: did.to_string(),
-                owner: caller.to_string(),
-                version,
+                caller: caller.to_string(),
+                request: event_request,
+                emitted_event,
             },
         });
 
@@ -290,6 +400,7 @@ impl DidRuntime {
     ) -> Result<RuntimeReceipt, RuntimeDispatchError> {
         self.ensure_owner(caller, did)?;
         self.charge_fee(caller, self.config.base_tx_fee)?;
+        let event_request = request.clone();
 
         let record = self.did_records.get_mut(did).ok_or_else(|| {
             Self::dispatch_error(
@@ -309,14 +420,20 @@ impl DidRuntime {
 
         self.block_number += 1;
         let version = record.latest_version();
+        let emitted_event = record
+            .history
+            .last()
+            .cloned()
+            .expect("rotate should emit history event");
         let updated = record.clone();
         self.record_snapshot(did, updated);
         self.events.push(RuntimeEventEnvelope {
             block_number: self.block_number,
             event: RuntimeEvent::DidKeyRotated {
                 did: did.to_string(),
-                owner: caller.to_string(),
-                version,
+                caller: caller.to_string(),
+                request: event_request,
+                emitted_event,
             },
         });
 
@@ -335,6 +452,7 @@ impl DidRuntime {
     ) -> Result<RuntimeReceipt, RuntimeDispatchError> {
         self.ensure_owner(caller, did)?;
         self.charge_fee(caller, self.config.base_tx_fee)?;
+        let event_request = request.clone();
 
         let record = self.did_records.get_mut(did).ok_or_else(|| {
             Self::dispatch_error(
@@ -349,14 +467,20 @@ impl DidRuntime {
 
         self.block_number += 1;
         let version = record.latest_version();
+        let emitted_event = record
+            .history
+            .last()
+            .cloned()
+            .expect("deactivate should emit history event");
         let updated = record.clone();
         self.record_snapshot(did, updated);
         self.events.push(RuntimeEventEnvelope {
             block_number: self.block_number,
             event: RuntimeEvent::DidDeactivated {
                 did: did.to_string(),
-                owner: caller.to_string(),
-                version,
+                caller: caller.to_string(),
+                request: event_request,
+                emitted_event,
             },
         });
 
@@ -374,6 +498,7 @@ impl DidRuntime {
         request: RecoverDidRequest,
     ) -> Result<RuntimeReceipt, RuntimeDispatchError> {
         self.charge_fee(caller, self.config.base_tx_fee)?;
+        let event_request = request.clone();
 
         let record = self.did_records.get_mut(did).ok_or_else(|| {
             Self::dispatch_error(
@@ -395,14 +520,20 @@ impl DidRuntime {
 
         self.block_number += 1;
         let version = record.latest_version();
+        let emitted_event = record
+            .history
+            .last()
+            .cloned()
+            .expect("recover should emit history event");
         let updated = record.clone();
         self.record_snapshot(did, updated);
         self.events.push(RuntimeEventEnvelope {
             block_number: self.block_number,
             event: RuntimeEvent::DidRecovered {
                 did: did.to_string(),
-                actor: request.actor,
-                version,
+                caller: caller.to_string(),
+                request: event_request,
+                emitted_event,
             },
         });
 
@@ -470,6 +601,21 @@ impl DidRuntime {
     fn dispatch_error(code: RuntimeErrorCode, message: String) -> RuntimeDispatchError {
         RuntimeDispatchError { code, message }
     }
+}
+
+fn normalize_created_event(record: &mut DidRecord, emitted_event: &DidEvent) {
+    if let Some(first) = record.history.first_mut() {
+        *first = emitted_event.clone();
+    }
+    record.document.created_at = emitted_event.timestamp;
+    record.document.updated_at = emitted_event.timestamp;
+}
+
+fn normalize_latest_event(record: &mut DidRecord, emitted_event: &DidEvent) {
+    if let Some(last) = record.history.last_mut() {
+        *last = emitted_event.clone();
+    }
+    record.document.updated_at = emitted_event.timestamp;
 }
 
 #[cfg(test)]
@@ -583,6 +729,129 @@ mod tests {
 
         assert_eq!(recover_receipt.version, 5);
         assert_eq!(runtime.finalized_block_number(), 5);
+    }
+
+    #[test]
+    fn event_replay_reconstructs_latest_and_point_in_time_state() {
+        let mut runtime = DidRuntime::default();
+        runtime.fund_account("alice", 100);
+
+        let did = "did:dtg:dev:alice";
+
+        runtime
+            .did_create("alice", sample_create_request(did, "alice"))
+            .expect("create should succeed");
+
+        runtime
+            .did_update(
+                "alice",
+                did,
+                UpdateDidRequest {
+                    patch: did_core::DidPatch {
+                        remove_service_ids: vec![format!("{did}#svc-1")],
+                        ..did_core::DidPatch::default()
+                    },
+                    prev_version: 1,
+                    actor: "alice".to_string(),
+                },
+            )
+            .expect("update should succeed");
+
+        runtime
+            .did_deactivate(
+                "alice",
+                did,
+                DeactivateDidRequest {
+                    prev_version: 2,
+                    actor: "alice".to_string(),
+                },
+            )
+            .expect("deactivate should succeed");
+
+        runtime
+            .did_recover(
+                "alice",
+                did,
+                RecoverDidRequest {
+                    replacement_methods: vec![VerificationMethod {
+                        id: format!("{did}#key-9"),
+                        controller: did.to_string(),
+                        key_type: KeyType::Ed25519,
+                        public_key_multibase: "z6Mkg4recovered...".to_string(),
+                    }],
+                    authentication: vec![format!("{did}#key-9")],
+                    assertion_method: vec![format!("{did}#key-9")],
+                    prev_version: 3,
+                    recovery_proof: "recovery-proof".to_string(),
+                    actor: "recovery-controller".to_string(),
+                },
+            )
+            .expect("recover should succeed");
+
+        let snapshot_latest = runtime
+            .did_record_at(did, None)
+            .expect("snapshot latest should exist");
+        let replay_latest = runtime
+            .replay_did_record_at(did, None)
+            .expect("replay latest should exist");
+
+        assert_eq!(
+            snapshot_latest.document.version,
+            replay_latest.document.version
+        );
+        assert_eq!(
+            snapshot_latest.document.deactivated,
+            replay_latest.document.deactivated
+        );
+        assert_eq!(snapshot_latest.history, replay_latest.history);
+
+        let snapshot_block_2 = runtime
+            .did_record_at(did, Some(2))
+            .expect("snapshot block 2 should exist");
+        let replay_block_2 = runtime
+            .replay_did_record_at(did, Some(2))
+            .expect("replay block 2 should exist");
+
+        assert_eq!(snapshot_block_2.document.version, 2);
+        assert_eq!(
+            snapshot_block_2.document.version,
+            replay_block_2.document.version
+        );
+        assert_eq!(
+            snapshot_block_2.document.deactivated,
+            replay_block_2.document.deactivated
+        );
+    }
+
+    #[test]
+    fn replay_history_matches_runtime_history() {
+        let mut runtime = DidRuntime::default();
+        runtime.fund_account("alice", 100);
+        let did = "did:dtg:dev:alice";
+
+        runtime
+            .did_create("alice", sample_create_request(did, "alice"))
+            .expect("create should succeed");
+        runtime
+            .did_update(
+                "alice",
+                did,
+                UpdateDidRequest {
+                    patch: did_core::DidPatch::default(),
+                    prev_version: 1,
+                    actor: "alice".to_string(),
+                },
+            )
+            .expect("update should succeed");
+
+        let history_snapshot = runtime
+            .did_history_at(did, None)
+            .expect("snapshot history should exist");
+        let history_replay = runtime
+            .replay_did_history_at(did, None)
+            .expect("replay history should exist");
+
+        assert_eq!(history_snapshot, history_replay);
     }
 
     #[test]

@@ -37,6 +37,8 @@ Runtime-backed resolver mode (block snapshots and `atBlock` query support):
 ```bash
 RESOLVER_BACKEND=runtime cargo run -p resolver-service
 ```
+
+Runtime-backed resolver uses event replay reconstruction (`replay_did_record_at`) for DID state parity with chain event sourcing.
 2. Run OIDC bridge service:
 ```bash
 cargo run -p oidc-bridge-service

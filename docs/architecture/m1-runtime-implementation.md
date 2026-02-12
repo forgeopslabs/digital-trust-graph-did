@@ -49,6 +49,14 @@ All dispatch handlers:
 
 This provides a chain-backed resolution path for M1 while runtime pallet integration is advanced.
 
+## Event-Replay Reconstruction APIs
+
+`crates/did-runtime` now includes event-sourced reconstruction methods:
+- `replay_did_record_at(did, at_block)`
+- `replay_did_history_at(did, at_block)`
+
+These methods rebuild DID state/history by replaying runtime events up to the target block, so resolver behavior aligns with chain event-sourcing semantics instead of relying only on snapshot state.
+
 Resolver service exposes this mode via:
 - `RESOLVER_BACKEND=runtime`
 - `GET /v1/dids/{did}?atBlock=<blockNumber>`
