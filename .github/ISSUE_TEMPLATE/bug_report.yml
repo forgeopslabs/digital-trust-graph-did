@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report defects in DID lifecycle, auth, resolver, or integration layers.
+title: "bug: "
+labels: ["p1"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What failed and where?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact steps, inputs, and environment.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Evidence
+      description: Include API responses, stack traces, tx hashes, or screenshots.

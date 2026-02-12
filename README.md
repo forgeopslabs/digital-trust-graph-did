@@ -13,6 +13,18 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 - `sdk/typescript`: TypeScript SDK starter for browser/mobile integrations
 - `docs/`: architecture, diagrams, APIs, and runbooks
 
+## GitHub Delivery Assets
+
+- Repository: `https://github.com/keaz/digital-trust-graph-did`
+- Project: `https://github.com/users/keaz/projects/3`
+- Automated backlog bootstrap script: `scripts/create_project_backlog.sh`
+
+## Architecture Decisions
+
+- `docs/adr/0001-did-method-and-lifecycle.md`
+- `docs/adr/0002-custody-and-auth.md`
+- `docs/adr/0003-chain-topology.md`
+
 ## Quick Start
 
 1. Run resolver service:
