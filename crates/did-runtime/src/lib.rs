@@ -1160,5 +1160,179 @@ mod tests {
                 prop_assert!(record.document.version >= 1);
             }
         }
+
+        #[test]
+        fn property_replay_parity_holds_across_random_lifecycle_ops(
+            ops in proptest::collection::vec(0u8..8u8, 1usize..40usize)
+        ) {
+            let mut runtime = DidRuntime::default();
+            runtime.fund_account("alice", 10_000);
+            runtime.fund_account("recovery-controller", 10_000);
+
+            let did = "did:dtg:dev:prop-seq";
+            runtime
+                .did_create("alice", sample_create_request(did, "alice"))
+                .expect("create should succeed");
+
+            let mut successful_ops: u64 = 1;
+            let mut next_key_index = 2usize;
+
+            for op in ops {
+                let before = runtime
+                    .did_record_at(did, None)
+                    .expect("record should exist before operation");
+                let before_block = runtime.finalized_block_number();
+                let current_version = before.document.version;
+                let was_deactivated = before.document.deactivated;
+
+                match op % 4 {
+                    0 => {
+                        let result = runtime.did_update(
+                            "alice",
+                            did,
+                            UpdateDidRequest {
+                                patch: did_core::DidPatch::default(),
+                                prev_version: current_version,
+                                actor: "alice".to_string(),
+                            },
+                        );
+
+                        if was_deactivated {
+                            let error = result.expect_err("update should fail for deactivated did");
+                            prop_assert_eq!(error.code, RuntimeErrorCode::DidValidation);
+                            prop_assert_eq!(runtime.finalized_block_number(), before_block);
+                            let after = runtime
+                                .did_record_at(did, None)
+                                .expect("record should still exist");
+                            prop_assert_eq!(after, before);
+                        } else {
+                            let receipt = result.expect("update should succeed");
+                            successful_ops += 1;
+                            prop_assert_eq!(receipt.block_number, before_block + 1);
+                            prop_assert_eq!(receipt.version, current_version + 1);
+                        }
+                    }
+                    1 => {
+                        let previous_key_id = before
+                            .document
+                            .verification_method
+                            .first()
+                            .expect("at least one method must always exist")
+                            .id
+                            .clone();
+                        let replacement_id = format!("{did}#prop-key-{next_key_index}");
+                        let result = runtime.did_rotate_key(
+                            "alice",
+                            did,
+                            RotateKeyRequest {
+                                previous_key_id,
+                                replacement: VerificationMethod {
+                                    id: replacement_id.clone(),
+                                    controller: did.to_string(),
+                                    key_type: KeyType::Ed25519,
+                                    public_key_multibase: format!("z6Mkg4-{replacement_id}"),
+                                },
+                                prev_version: current_version,
+                                actor: "alice".to_string(),
+                            },
+                        );
+
+                        if was_deactivated {
+                            let error = result.expect_err("rotate should fail for deactivated did");
+                            prop_assert_eq!(error.code, RuntimeErrorCode::DidValidation);
+                            prop_assert_eq!(runtime.finalized_block_number(), before_block);
+                            let after = runtime
+                                .did_record_at(did, None)
+                                .expect("record should still exist");
+                            prop_assert_eq!(after, before);
+                        } else {
+                            let receipt = result.expect("rotation should succeed");
+                            successful_ops += 1;
+                            next_key_index += 1;
+                            prop_assert_eq!(receipt.block_number, before_block + 1);
+                            prop_assert_eq!(receipt.version, current_version + 1);
+                        }
+                    }
+                    2 => {
+                        let result = runtime.did_deactivate(
+                            "alice",
+                            did,
+                            DeactivateDidRequest {
+                                prev_version: current_version,
+                                actor: "alice".to_string(),
+                            },
+                        );
+
+                        if was_deactivated {
+                            let error =
+                                result.expect_err("deactivate should fail for already deactivated did");
+                            prop_assert_eq!(error.code, RuntimeErrorCode::DidValidation);
+                            prop_assert_eq!(runtime.finalized_block_number(), before_block);
+                            let after = runtime
+                                .did_record_at(did, None)
+                                .expect("record should still exist");
+                            prop_assert_eq!(after, before);
+                        } else {
+                            let receipt = result.expect("deactivate should succeed");
+                            successful_ops += 1;
+                            prop_assert_eq!(receipt.block_number, before_block + 1);
+                            prop_assert_eq!(receipt.version, current_version + 1);
+                        }
+                    }
+                    _ => {
+                        let replacement_id = format!("{did}#prop-recover-key-{next_key_index}");
+                        let valid_proof = op < 4;
+                        let result = runtime.did_recover(
+                            "recovery-controller",
+                            did,
+                            RecoverDidRequest {
+                                replacement_methods: vec![VerificationMethod {
+                                    id: replacement_id.clone(),
+                                    controller: did.to_string(),
+                                    key_type: KeyType::Ed25519,
+                                    public_key_multibase: format!("z6Mkg4-{replacement_id}"),
+                                }],
+                                authentication: vec![replacement_id.clone()],
+                                assertion_method: vec![replacement_id],
+                                prev_version: current_version,
+                                recovery_proof: if valid_proof {
+                                    "recovery-proof".to_string()
+                                } else {
+                                    "invalid-proof".to_string()
+                                },
+                                actor: "recovery-controller".to_string(),
+                            },
+                        );
+
+                        if valid_proof {
+                            let receipt = result.expect("recover should succeed with valid proof");
+                            successful_ops += 1;
+                            next_key_index += 1;
+                            prop_assert_eq!(receipt.block_number, before_block + 1);
+                            prop_assert_eq!(receipt.version, current_version + 1);
+                        } else {
+                            let error = result.expect_err("recover should fail with invalid proof");
+                            prop_assert_eq!(error.code, RuntimeErrorCode::DidValidation);
+                            prop_assert_eq!(runtime.finalized_block_number(), before_block);
+                            let after = runtime
+                                .did_record_at(did, None)
+                                .expect("record should still exist");
+                            prop_assert_eq!(after, before);
+                        }
+                    }
+                }
+
+                let snapshot_latest = runtime
+                    .did_record_at(did, None)
+                    .expect("snapshot record should exist");
+                let replay_latest = runtime
+                    .replay_did_record_at(did, None)
+                    .expect("replay record should exist");
+                prop_assert!(!snapshot_latest.document.verification_method.is_empty());
+                prop_assert_eq!(snapshot_latest, replay_latest);
+                prop_assert_eq!(runtime.finalized_block_number(), successful_ops);
+                prop_assert_eq!(runtime.events().len(), (successful_ops * 2) as usize);
+            }
+        }
     }
 }
