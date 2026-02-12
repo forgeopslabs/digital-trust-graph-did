@@ -301,8 +301,6 @@ impl DidRuntime {
             ));
         }
 
-        self.charge_fee(caller, self.config.base_tx_fee)?;
-
         let did = request.did.clone();
         let create_input = CreateDidInput {
             did: request.did,
@@ -316,8 +314,11 @@ impl DidRuntime {
         };
 
         let record = DidRecord::create(create_input.clone()).map_err(Self::map_did_error)?;
+        self.ensure_limits(&record)?;
 
-        self.block_number += 1;
+        let block_number = self.next_block_number();
+        self.charge_fee(caller, self.config.base_tx_fee, block_number)?;
+        self.block_number = block_number;
         let version = record.latest_version();
         let emitted_event = record
             .history
@@ -329,7 +330,7 @@ impl DidRuntime {
         self.did_records.insert(did.clone(), record.clone());
         self.record_snapshot(&did, record);
         self.events.push(RuntimeEventEnvelope {
-            block_number: self.block_number,
+            block_number,
             event: RuntimeEvent::DidCreated {
                 owner: caller.to_string(),
                 input: create_input,
@@ -338,7 +339,7 @@ impl DidRuntime {
         });
 
         Ok(RuntimeReceipt {
-            block_number: self.block_number,
+            block_number,
             did,
             version,
         })
@@ -351,32 +352,35 @@ impl DidRuntime {
         request: UpdateDidRequest,
     ) -> Result<RuntimeReceipt, RuntimeDispatchError> {
         self.ensure_owner(caller, did)?;
-        self.charge_fee(caller, self.config.base_tx_fee)?;
+        self.ensure_actor(caller, &request.actor, "did_update")?;
         let event_request = request.clone();
-
-        let record = self.did_records.get_mut(did).ok_or_else(|| {
+        let mut updated_record = self.did_records.get(did).cloned().ok_or_else(|| {
             Self::dispatch_error(
                 RuntimeErrorCode::DidNotFound,
                 format!("did not found: {did}"),
             )
         })?;
 
-        record
+        updated_record
             .apply_update(request.patch, request.prev_version, request.actor)
             .map_err(Self::map_did_error)?;
+        self.ensure_limits(&updated_record)?;
 
-        self.block_number += 1;
-        let version = record.latest_version();
-        let emitted_event = record
+        let block_number = self.next_block_number();
+        self.charge_fee(caller, self.config.base_tx_fee, block_number)?;
+        self.block_number = block_number;
+        let version = updated_record.latest_version();
+        let emitted_event = updated_record
             .history
             .last()
             .cloned()
             .expect("update should emit history event");
-        let updated = record.clone();
-        self.record_snapshot(did, updated);
+        self.did_records
+            .insert(did.to_string(), updated_record.clone());
+        self.record_snapshot(did, updated_record);
 
         self.events.push(RuntimeEventEnvelope {
-            block_number: self.block_number,
+            block_number,
             event: RuntimeEvent::DidUpdated {
                 did: did.to_string(),
                 caller: caller.to_string(),
@@ -386,7 +390,7 @@ impl DidRuntime {
         });
 
         Ok(RuntimeReceipt {
-            block_number: self.block_number,
+            block_number,
             did: did.to_string(),
             version,
         })
@@ -399,17 +403,16 @@ impl DidRuntime {
         request: RotateKeyRequest,
     ) -> Result<RuntimeReceipt, RuntimeDispatchError> {
         self.ensure_owner(caller, did)?;
-        self.charge_fee(caller, self.config.base_tx_fee)?;
+        self.ensure_actor(caller, &request.actor, "did_rotate_key")?;
         let event_request = request.clone();
-
-        let record = self.did_records.get_mut(did).ok_or_else(|| {
+        let mut updated_record = self.did_records.get(did).cloned().ok_or_else(|| {
             Self::dispatch_error(
                 RuntimeErrorCode::DidNotFound,
                 format!("did not found: {did}"),
             )
         })?;
 
-        record
+        updated_record
             .rotate_key(
                 &request.previous_key_id,
                 request.replacement,
@@ -417,18 +420,22 @@ impl DidRuntime {
                 request.actor,
             )
             .map_err(Self::map_did_error)?;
+        self.ensure_limits(&updated_record)?;
 
-        self.block_number += 1;
-        let version = record.latest_version();
-        let emitted_event = record
+        let block_number = self.next_block_number();
+        self.charge_fee(caller, self.config.base_tx_fee, block_number)?;
+        self.block_number = block_number;
+        let version = updated_record.latest_version();
+        let emitted_event = updated_record
             .history
             .last()
             .cloned()
             .expect("rotate should emit history event");
-        let updated = record.clone();
-        self.record_snapshot(did, updated);
+        self.did_records
+            .insert(did.to_string(), updated_record.clone());
+        self.record_snapshot(did, updated_record);
         self.events.push(RuntimeEventEnvelope {
-            block_number: self.block_number,
+            block_number,
             event: RuntimeEvent::DidKeyRotated {
                 did: did.to_string(),
                 caller: caller.to_string(),
@@ -438,7 +445,7 @@ impl DidRuntime {
         });
 
         Ok(RuntimeReceipt {
-            block_number: self.block_number,
+            block_number,
             did: did.to_string(),
             version,
         })
@@ -451,31 +458,34 @@ impl DidRuntime {
         request: DeactivateDidRequest,
     ) -> Result<RuntimeReceipt, RuntimeDispatchError> {
         self.ensure_owner(caller, did)?;
-        self.charge_fee(caller, self.config.base_tx_fee)?;
+        self.ensure_actor(caller, &request.actor, "did_deactivate")?;
         let event_request = request.clone();
-
-        let record = self.did_records.get_mut(did).ok_or_else(|| {
+        let mut updated_record = self.did_records.get(did).cloned().ok_or_else(|| {
             Self::dispatch_error(
                 RuntimeErrorCode::DidNotFound,
                 format!("did not found: {did}"),
             )
         })?;
 
-        record
+        updated_record
             .deactivate(request.prev_version, request.actor)
             .map_err(Self::map_did_error)?;
+        self.ensure_limits(&updated_record)?;
 
-        self.block_number += 1;
-        let version = record.latest_version();
-        let emitted_event = record
+        let block_number = self.next_block_number();
+        self.charge_fee(caller, self.config.base_tx_fee, block_number)?;
+        self.block_number = block_number;
+        let version = updated_record.latest_version();
+        let emitted_event = updated_record
             .history
             .last()
             .cloned()
             .expect("deactivate should emit history event");
-        let updated = record.clone();
-        self.record_snapshot(did, updated);
+        self.did_records
+            .insert(did.to_string(), updated_record.clone());
+        self.record_snapshot(did, updated_record);
         self.events.push(RuntimeEventEnvelope {
-            block_number: self.block_number,
+            block_number,
             event: RuntimeEvent::DidDeactivated {
                 did: did.to_string(),
                 caller: caller.to_string(),
@@ -485,7 +495,7 @@ impl DidRuntime {
         });
 
         Ok(RuntimeReceipt {
-            block_number: self.block_number,
+            block_number,
             did: did.to_string(),
             version,
         })
@@ -497,17 +507,16 @@ impl DidRuntime {
         did: &str,
         request: RecoverDidRequest,
     ) -> Result<RuntimeReceipt, RuntimeDispatchError> {
-        self.charge_fee(caller, self.config.base_tx_fee)?;
+        self.ensure_actor(caller, &request.actor, "did_recover")?;
         let event_request = request.clone();
-
-        let record = self.did_records.get_mut(did).ok_or_else(|| {
+        let mut updated_record = self.did_records.get(did).cloned().ok_or_else(|| {
             Self::dispatch_error(
                 RuntimeErrorCode::DidNotFound,
                 format!("did not found: {did}"),
             )
         })?;
 
-        record
+        updated_record
             .recover(
                 request.replacement_methods,
                 request.authentication,
@@ -517,18 +526,22 @@ impl DidRuntime {
                 request.actor.clone(),
             )
             .map_err(Self::map_did_error)?;
+        self.ensure_limits(&updated_record)?;
 
-        self.block_number += 1;
-        let version = record.latest_version();
-        let emitted_event = record
+        let block_number = self.next_block_number();
+        self.charge_fee(caller, self.config.base_tx_fee, block_number)?;
+        self.block_number = block_number;
+        let version = updated_record.latest_version();
+        let emitted_event = updated_record
             .history
             .last()
             .cloned()
             .expect("recover should emit history event");
-        let updated = record.clone();
-        self.record_snapshot(did, updated);
+        self.did_records
+            .insert(did.to_string(), updated_record.clone());
+        self.record_snapshot(did, updated_record);
         self.events.push(RuntimeEventEnvelope {
-            block_number: self.block_number,
+            block_number,
             event: RuntimeEvent::DidRecovered {
                 did: did.to_string(),
                 caller: caller.to_string(),
@@ -538,7 +551,7 @@ impl DidRuntime {
         });
 
         Ok(RuntimeReceipt {
-            block_number: self.block_number,
+            block_number,
             did: did.to_string(),
             version,
         })
@@ -562,7 +575,49 @@ impl DidRuntime {
         Ok(())
     }
 
-    fn charge_fee(&mut self, caller: &str, fee: u128) -> Result<(), RuntimeDispatchError> {
+    fn ensure_actor(
+        &self,
+        caller: &str,
+        actor: &str,
+        operation: &str,
+    ) -> Result<(), RuntimeDispatchError> {
+        if caller != actor {
+            return Err(Self::dispatch_error(
+                RuntimeErrorCode::Unauthorized,
+                format!("caller must match actor for {operation}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_limits(&self, record: &DidRecord) -> Result<(), RuntimeDispatchError> {
+        if record.document.verification_method.len() > self.config.max_verification_methods {
+            return Err(Self::dispatch_error(
+                RuntimeErrorCode::ConstraintsViolation,
+                "verification methods exceed configured max".to_string(),
+            ));
+        }
+
+        if record.document.service.len() > self.config.max_services {
+            return Err(Self::dispatch_error(
+                RuntimeErrorCode::ConstraintsViolation,
+                "service endpoints exceed configured max".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn next_block_number(&self) -> u64 {
+        self.block_number + 1
+    }
+
+    fn charge_fee(
+        &mut self,
+        caller: &str,
+        fee: u128,
+        block_number: u64,
+    ) -> Result<(), RuntimeDispatchError> {
         let balance = self.balances.entry(caller.to_string()).or_insert(0);
         if *balance < fee {
             return Err(Self::dispatch_error(
@@ -574,7 +629,7 @@ impl DidRuntime {
         *balance -= fee;
 
         self.events.push(RuntimeEventEnvelope {
-            block_number: self.block_number,
+            block_number,
             event: RuntimeEvent::FeeCharged {
                 account: caller.to_string(),
                 amount: fee,
@@ -651,6 +706,7 @@ mod tests {
     fn runtime_dispatch_lifecycle_flow() {
         let mut runtime = DidRuntime::default();
         runtime.fund_account("alice", 100);
+        runtime.fund_account("recovery-controller", 100);
 
         let did = "did:dtg:dev:alice";
 
@@ -709,7 +765,7 @@ mod tests {
 
         let recover_receipt = runtime
             .did_recover(
-                "alice",
+                "recovery-controller",
                 did,
                 RecoverDidRequest {
                     replacement_methods: vec![VerificationMethod {
@@ -735,6 +791,7 @@ mod tests {
     fn event_replay_reconstructs_latest_and_point_in_time_state() {
         let mut runtime = DidRuntime::default();
         runtime.fund_account("alice", 100);
+        runtime.fund_account("recovery-controller", 100);
 
         let did = "did:dtg:dev:alice";
 
@@ -770,7 +827,7 @@ mod tests {
 
         runtime
             .did_recover(
-                "alice",
+                "recovery-controller",
                 did,
                 RecoverDidRequest {
                     replacement_methods: vec![VerificationMethod {
@@ -902,6 +959,189 @@ mod tests {
             .expect_err("non-owner update should fail");
 
         assert_eq!(error.code, RuntimeErrorCode::Unauthorized);
+    }
+
+    #[test]
+    fn deactivated_did_blocks_update_and_rotate() {
+        let mut runtime = DidRuntime::default();
+        runtime.fund_account("alice", 100);
+        let did = "did:dtg:dev:alice";
+
+        runtime
+            .did_create("alice", sample_create_request(did, "alice"))
+            .expect("create should succeed");
+        runtime
+            .did_deactivate(
+                "alice",
+                did,
+                DeactivateDidRequest {
+                    prev_version: 1,
+                    actor: "alice".to_string(),
+                },
+            )
+            .expect("deactivate should succeed");
+
+        let update_error = runtime
+            .did_update(
+                "alice",
+                did,
+                UpdateDidRequest {
+                    patch: did_core::DidPatch::default(),
+                    prev_version: 2,
+                    actor: "alice".to_string(),
+                },
+            )
+            .expect_err("update on deactivated did should fail");
+        assert_eq!(update_error.code, RuntimeErrorCode::DidValidation);
+        assert!(update_error.message.contains("deactivated"));
+
+        let rotate_error = runtime
+            .did_rotate_key(
+                "alice",
+                did,
+                RotateKeyRequest {
+                    previous_key_id: format!("{did}#key-1"),
+                    replacement: VerificationMethod {
+                        id: format!("{did}#key-2"),
+                        controller: did.to_string(),
+                        key_type: KeyType::Ed25519,
+                        public_key_multibase: "z6Mkg4rotated...".to_string(),
+                    },
+                    prev_version: 2,
+                    actor: "alice".to_string(),
+                },
+            )
+            .expect_err("rotation on deactivated did should fail");
+        assert_eq!(rotate_error.code, RuntimeErrorCode::DidValidation);
+        assert!(rotate_error.message.contains("deactivated"));
+
+        assert_eq!(runtime.finalized_block_number(), 2);
+        assert_eq!(runtime.events().len(), 4);
+    }
+
+    #[test]
+    fn constraints_violation_on_update_and_recover_is_rejected() {
+        let mut runtime = DidRuntime::new(RuntimeConfig {
+            base_tx_fee: 1,
+            max_services: 1,
+            max_verification_methods: 1,
+        });
+        runtime.fund_account("alice", 100);
+        runtime.fund_account("recovery-controller", 100);
+
+        let did = "did:dtg:dev:alice";
+        runtime
+            .did_create("alice", sample_create_request(did, "alice"))
+            .expect("create should succeed");
+
+        let update_error = runtime
+            .did_update(
+                "alice",
+                did,
+                UpdateDidRequest {
+                    patch: did_core::DidPatch {
+                        add_services: vec![ServiceEndpoint {
+                            id: format!("{did}#svc-2"),
+                            service_type: "Messaging".to_string(),
+                            service_endpoint: Url::parse("https://example.com/msg")
+                                .expect("valid url"),
+                        }],
+                        ..did_core::DidPatch::default()
+                    },
+                    prev_version: 1,
+                    actor: "alice".to_string(),
+                },
+            )
+            .expect_err("update should violate max services");
+        assert_eq!(update_error.code, RuntimeErrorCode::ConstraintsViolation);
+
+        let recover_error = runtime
+            .did_recover(
+                "recovery-controller",
+                did,
+                RecoverDidRequest {
+                    replacement_methods: vec![
+                        VerificationMethod {
+                            id: format!("{did}#key-2"),
+                            controller: did.to_string(),
+                            key_type: KeyType::Ed25519,
+                            public_key_multibase: "z6Mkg4recovered-2...".to_string(),
+                        },
+                        VerificationMethod {
+                            id: format!("{did}#key-3"),
+                            controller: did.to_string(),
+                            key_type: KeyType::Ed25519,
+                            public_key_multibase: "z6Mkg4recovered-3...".to_string(),
+                        },
+                    ],
+                    authentication: vec![format!("{did}#key-2"), format!("{did}#key-3")],
+                    assertion_method: vec![format!("{did}#key-2"), format!("{did}#key-3")],
+                    prev_version: 1,
+                    recovery_proof: "recovery-proof".to_string(),
+                    actor: "recovery-controller".to_string(),
+                },
+            )
+            .expect_err("recover should violate max verification methods");
+        assert_eq!(recover_error.code, RuntimeErrorCode::ConstraintsViolation);
+
+        let record = runtime
+            .did_record_at(did, None)
+            .expect("record should still be present");
+        assert_eq!(record.document.version, 1);
+        assert_eq!(record.document.service.len(), 1);
+        assert_eq!(record.document.verification_method.len(), 1);
+        assert_eq!(runtime.finalized_block_number(), 1);
+        assert_eq!(runtime.events().len(), 2);
+    }
+
+    #[test]
+    fn fee_and_domain_events_share_block_and_failed_dispatch_does_not_advance_block() {
+        let mut runtime = DidRuntime::default();
+        runtime.fund_account("alice", 100);
+        let did = "did:dtg:dev:alice";
+
+        runtime
+            .did_create("alice", sample_create_request(did, "alice"))
+            .expect("create should succeed");
+        runtime
+            .did_update(
+                "alice",
+                did,
+                UpdateDidRequest {
+                    patch: did_core::DidPatch::default(),
+                    prev_version: 1,
+                    actor: "alice".to_string(),
+                },
+            )
+            .expect("update should succeed");
+
+        assert_eq!(runtime.finalized_block_number(), 2);
+        let events = runtime.events();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].block_number, 1);
+        assert_eq!(events[1].block_number, 1);
+        assert_eq!(events[2].block_number, 2);
+        assert_eq!(events[3].block_number, 2);
+        assert!(matches!(&events[0].event, RuntimeEvent::FeeCharged { .. }));
+        assert!(matches!(&events[1].event, RuntimeEvent::DidCreated { .. }));
+        assert!(matches!(&events[2].event, RuntimeEvent::FeeCharged { .. }));
+        assert!(matches!(&events[3].event, RuntimeEvent::DidUpdated { .. }));
+
+        let mut unfunded_runtime = DidRuntime::default();
+        let error = unfunded_runtime
+            .did_create(
+                "alice",
+                sample_create_request("did:dtg:dev:unfunded", "alice"),
+            )
+            .expect_err("unfunded create should fail");
+        assert_eq!(error.code, RuntimeErrorCode::InsufficientBalance);
+        assert_eq!(unfunded_runtime.finalized_block_number(), 0);
+        assert!(unfunded_runtime.events().is_empty());
+        assert!(
+            unfunded_runtime
+                .did_record_at("did:dtg:dev:unfunded", None)
+                .is_none()
+        );
     }
 
     proptest! {

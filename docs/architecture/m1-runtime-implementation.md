@@ -24,11 +24,11 @@ This document captures the runtime-focused M1 implementation introduced in `crat
 - `did_recover`
 
 All dispatch handlers:
-- charge fee (`base_tx_fee`),
-- validate ownership/constraints,
-- update DID state,
-- increment finalized block,
-- emit typed runtime event,
+- validate ownership/actor/constraints before committing state,
+- apply lifecycle mutations on a cloned record first (transaction-style),
+- charge fee (`base_tx_fee`) on the target block,
+- finalize block only after fee succeeds (failed dispatch does not advance block),
+- emit `FeeCharged` and typed DID lifecycle event on the same block,
 - persist block snapshot for point-in-time resolution.
 
 ## Runtime Error Codes
@@ -56,6 +56,16 @@ This provides a chain-backed resolution path for M1 while runtime pallet integra
 - `replay_did_history_at(did, at_block)`
 
 These methods rebuild DID state/history by replaying runtime events up to the target block, so resolver behavior aligns with chain event-sourcing semantics instead of relying only on snapshot state.
+
+## Runtime Hardening Additions
+
+- Caller must match declared `actor` for update/rotate/deactivate/recover operations.
+- Runtime limits are enforced for all lifecycle paths, including recover.
+- Added regression coverage for:
+  - deactivated DID mutation rejection,
+  - constraints violations in update/recover,
+  - deterministic same-block fee+lifecycle event ordering,
+  - no block advancement on failed fee checks.
 
 Resolver service exposes this mode via:
 - `RESOLVER_BACKEND=runtime`
