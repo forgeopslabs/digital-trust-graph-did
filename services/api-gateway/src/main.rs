@@ -1,15 +1,19 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Schema, SimpleObject};
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, State},
-    http::{HeaderMap, HeaderName, Request, StatusCode},
+    http::{
+        HeaderMap, HeaderName, Request, StatusCode, Uri,
+        header::{CONTENT_TYPE, LOCATION},
+    },
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use did_api_types::{ChallengeRequest, ErrorResponse, VerifyRequest};
+use did_api_types::{ChallengeRequest, ErrorResponse, TokenRequest, VerifyRequest};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +29,8 @@ struct AppState {
     http: Client,
     resolver_base_url: String,
     oidc_base_url: String,
+    upstream_timeout: Duration,
+    upstream_retries: usize,
 }
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -40,7 +46,9 @@ impl QueryRoot {
         let state = ctx.data::<AppState>()?;
         let endpoint = format!("{}/v1/dids/{}", state.resolver_base_url, did);
 
-        let response = state.http.get(endpoint).send().await?;
+        let response = send_with_retry(state, "resolver", || state.http.get(&endpoint))
+            .await
+            .map_err(|error| async_graphql::Error::new(error.to_string()))?;
         if response.status() == StatusCode::NOT_FOUND {
             return Err("did not found".into());
         }
@@ -101,24 +109,60 @@ async fn main() {
         )
         .init();
 
+    let upstream_timeout_ms = std::env::var("UPSTREAM_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(2_000);
+    let upstream_retries = std::env::var("UPSTREAM_RETRIES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1);
+
     let state = AppState {
         http: Client::new(),
         resolver_base_url: std::env::var("RESOLVER_BASE_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8081".to_string()),
         oidc_base_url: std::env::var("OIDC_BASE_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8082".to_string()),
+        upstream_timeout: Duration::from_millis(upstream_timeout_ms),
+        upstream_retries,
     };
 
+    let app = build_app(state.clone());
+
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(8080);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    info!(
+        %addr,
+        upstream_timeout_ms,
+        upstream_retries,
+        "starting api gateway"
+    );
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind api gateway listener");
+
+    axum::serve(listener, app).await.expect("run api gateway");
+}
+
+fn build_app(state: AppState) -> Router {
     let schema = Schema::build(QueryRoot, EmptyMutation, EmptySubscription)
         .data(state.clone())
         .finish();
 
-    let app = Router::new()
+    Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/dids/{did}", get(proxy_resolve_did))
+        .route("/v1/auth/authorize", get(proxy_authorize))
         .route("/v1/auth/challenge", post(proxy_challenge))
         .route("/v1/auth/verify", post(proxy_verify))
+        .route("/v1/auth/token", post(proxy_token))
         .route("/graphql", post(graphql_handler))
         .route("/graphql/playground", get(graphql_playground))
         .route_service("/ws", GraphQLSubscription::new(schema.clone()))
@@ -143,21 +187,7 @@ async fn main() {
                     request_id = %request_id
                 )
             }),
-        );
-
-    let port = std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(8080);
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    info!(%addr, "starting api gateway");
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("bind api gateway listener");
-
-    axum::serve(listener, app).await.expect("run api gateway");
+        )
 }
 
 async fn healthz() -> Json<Value> {
@@ -165,13 +195,15 @@ async fn healthz() -> Json<Value> {
 }
 
 async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    check_upstream_health(&state.http, &state.resolver_base_url, "resolver").await?;
-    check_upstream_health(&state.http, &state.oidc_base_url, "oidc").await?;
+    check_upstream_health(&state, &state.resolver_base_url, "resolver").await?;
+    check_upstream_health(&state, &state.oidc_base_url, "oidc").await?;
 
     Ok(Json(json!({
         "status": "ready",
         "resolverBaseUrl": state.resolver_base_url,
-        "oidcBaseUrl": state.oidc_base_url
+        "oidcBaseUrl": state.oidc_base_url,
+        "upstreamTimeoutMs": state.upstream_timeout.as_millis(),
+        "upstreamRetries": state.upstream_retries
     })))
 }
 
@@ -181,13 +213,21 @@ async fn proxy_resolve_did(
     Path(did): Path<String>,
 ) -> Result<Response, ApiError> {
     let endpoint = format!("{}/v1/dids/{}", state.resolver_base_url, did);
-    let request_id = request_id_from_headers(&headers);
-    forward_json(
-        with_request_id(state.http.get(endpoint), request_id.as_deref())
-            .send()
-            .await,
-    )
-    .await
+    proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_authorize(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let endpoint = if let Some(query) = uri.query() {
+        format!("{}/authorize?{query}", state.oidc_base_url)
+    } else {
+        format!("{}/authorize", state.oidc_base_url)
+    };
+
+    proxy_upstream(&state, "oidc", headers, || state.http.get(&endpoint)).await
 }
 
 async fn proxy_challenge(
@@ -196,15 +236,9 @@ async fn proxy_challenge(
     Json(payload): Json<ChallengeRequest>,
 ) -> Result<Response, ApiError> {
     let endpoint = format!("{}/did/challenge", state.oidc_base_url);
-    let request_id = request_id_from_headers(&headers);
-    forward_json(
-        with_request_id(
-            state.http.post(endpoint).json(&payload),
-            request_id.as_deref(),
-        )
-        .send()
-        .await,
-    )
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
     .await
 }
 
@@ -214,30 +248,64 @@ async fn proxy_verify(
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Response, ApiError> {
     let endpoint = format!("{}/did/verify", state.oidc_base_url);
-    let request_id = request_id_from_headers(&headers);
-    forward_json(
-        with_request_id(
-            state.http.post(endpoint).json(&payload),
-            request_id.as_deref(),
-        )
-        .send()
-        .await,
-    )
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
     .await
 }
 
-async fn forward_json(
-    response: Result<reqwest::Response, reqwest::Error>,
+async fn proxy_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<TokenRequest>,
 ) -> Result<Response, ApiError> {
-    let response = response.map_err(|error| ApiError::Upstream(error.to_string()))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| ApiError::Upstream(error.to_string()))?;
+    let endpoint = format!("{}/token", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
 
-    let value: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({ "raw": body }));
-    Ok((status, Json(value)).into_response())
+async fn proxy_upstream<F>(
+    state: &AppState,
+    service_name: &'static str,
+    headers: HeaderMap,
+    make_request: F,
+) -> Result<Response, ApiError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let request_id = request_id_from_headers(&headers);
+    let response = send_with_retry(state, service_name, || {
+        with_request_id(make_request(), request_id.as_deref())
+    })
+    .await?;
+
+    forward_response(response).await
+}
+
+async fn forward_response(response: reqwest::Response) -> Result<Response, ApiError> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.bytes().await.map_err(|error| {
+        ApiError::Upstream(format!("failed to read upstream response body: {error}"))
+    })?;
+
+    let mut builder = Response::builder().status(status);
+
+    if let Some(content_type) = headers.get(CONTENT_TYPE) {
+        builder = builder.header(CONTENT_TYPE, content_type);
+    }
+    if let Some(location) = headers.get(LOCATION) {
+        builder = builder.header(LOCATION, location);
+    }
+    if let Some(request_id) = headers.get(REQUEST_ID_HEADER) {
+        builder = builder.header(REQUEST_ID_HEADER, request_id);
+    }
+
+    builder
+        .body(Body::from(body.to_vec()))
+        .map_err(|error| ApiError::Upstream(format!("failed to build response: {error}")))
 }
 
 async fn graphql_handler(
@@ -256,13 +324,25 @@ async fn graphql_playground() -> impl IntoResponse {
 #[derive(Debug)]
 enum ApiError {
     Upstream(String),
+    UpstreamTimeout(String),
     NotReady(String),
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiError::Upstream(message) => write!(f, "{message}"),
+            ApiError::UpstreamTimeout(message) => write!(f, "{message}"),
+            ApiError::NotReady(message) => write!(f, "{message}"),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             ApiError::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
+            ApiError::UpstreamTimeout(message) => (StatusCode::GATEWAY_TIMEOUT, message),
             ApiError::NotReady(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
         };
 
@@ -279,22 +359,55 @@ impl IntoResponse for ApiError {
     }
 }
 
+async fn send_with_retry<F>(
+    state: &AppState,
+    service_name: &'static str,
+    mut make_request: F,
+) -> Result<reqwest::Response, ApiError>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let mut attempt = 0usize;
+    loop {
+        let response = make_request().timeout(state.upstream_timeout).send().await;
+        match response {
+            Ok(response) => {
+                if should_retry_status(response.status()) && attempt < state.upstream_retries {
+                    attempt += 1;
+                    continue;
+                }
+                return Ok(response);
+            }
+            Err(error) => {
+                if attempt < state.upstream_retries {
+                    attempt += 1;
+                    continue;
+                }
+                if error.is_timeout() {
+                    return Err(ApiError::UpstreamTimeout(format!(
+                        "upstream {service_name} request timed out after {:?}",
+                        state.upstream_timeout
+                    )));
+                }
+                return Err(ApiError::Upstream(format!(
+                    "upstream {service_name} request failed: {error}"
+                )));
+            }
+        }
+    }
+}
+
+fn should_retry_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
 async fn check_upstream_health(
-    http: &Client,
+    state: &AppState,
     base_url: &str,
-    service_name: &str,
+    service_name: &'static str,
 ) -> Result<(), ApiError> {
     let endpoint = format!("{base_url}/healthz");
-    let response = http
-        .get(&endpoint)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .map_err(|error| {
-            ApiError::NotReady(format!(
-                "upstream {service_name} health check failed: {error}"
-            ))
-        })?;
+    let response = send_with_retry(state, service_name, || state.http.get(&endpoint)).await?;
 
     if !response.status().is_success() {
         return Err(ApiError::NotReady(format!(
@@ -326,4 +439,226 @@ fn with_request_id(
 
 fn request_id_header() -> HeaderName {
     HeaderName::from_static(REQUEST_ID_HEADER)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use super::*;
+    use axum::{extract::Path, routing::get};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn gateway_proxies_rest_and_graphql_resolution() {
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:alice",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 3,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+
+        let (gateway_url, gateway_handle) = spawn_gateway(resolver_url, oidc_url, 500, 0).await;
+        let client = Client::new();
+
+        let rest_response: Value = client
+            .get(format!("{gateway_url}/v1/dids/did:dtg:dev:alice"))
+            .send()
+            .await
+            .expect("rest request")
+            .error_for_status()
+            .expect("rest success")
+            .json()
+            .await
+            .expect("rest json");
+        assert_eq!(rest_response["document"]["id"], "did:dtg:dev:alice");
+
+        let graphql_response: Value = client
+            .post(format!("{gateway_url}/graphql"))
+            .json(&json!({
+                "query": "{ did(did:\"did:dtg:dev:alice\") { id version deactivated updatedAt } }"
+            }))
+            .send()
+            .await
+            .expect("graphql request")
+            .error_for_status()
+            .expect("graphql success")
+            .json()
+            .await
+            .expect("graphql json");
+
+        assert_eq!(
+            graphql_response["data"]["did"]["id"],
+            Value::String("did:dtg:dev:alice".to_string())
+        );
+        assert_eq!(
+            graphql_response["data"]["did"]["version"],
+            Value::Number(3.into())
+        );
+
+        gateway_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_retries_transient_upstream_failure() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:retry",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 1,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::clone(&attempts), true).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (gateway_url, gateway_handle) = spawn_gateway(resolver_url, oidc_url, 500, 1).await;
+
+        let client = Client::new();
+        let response = client
+            .get(format!("{gateway_url}/v1/dids/did:dtg:dev:retry"))
+            .send()
+            .await
+            .expect("gateway request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        gateway_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_maps_upstream_timeout_to_gateway_timeout() {
+        let resolver_app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/v1/dids/{did}",
+                get(|Path(_did): Path<String>| async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    (StatusCode::OK, Json(json!({"slow": true})))
+                }),
+            );
+        let (resolver_url, resolver_handle) = spawn_server(resolver_app).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (gateway_url, gateway_handle) = spawn_gateway(resolver_url, oidc_url, 50, 0).await;
+
+        let client = Client::new();
+        let response = client
+            .get(format!("{gateway_url}/v1/dids/did:dtg:dev:slow"))
+            .send()
+            .await
+            .expect("gateway request");
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let payload: Value = response.json().await.expect("error json");
+        assert_eq!(payload["code"], "504");
+
+        gateway_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    async fn spawn_gateway(
+        resolver_base_url: String,
+        oidc_base_url: String,
+        timeout_ms: u64,
+        retries: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let state = AppState {
+            http: Client::new(),
+            resolver_base_url,
+            oidc_base_url,
+            upstream_timeout: Duration::from_millis(timeout_ms),
+            upstream_retries: retries,
+        };
+        let app = build_app(state);
+        spawn_server(app).await
+    }
+
+    async fn spawn_resolver_stub(
+        response_payload: Value,
+        attempts: Arc<AtomicUsize>,
+        fail_first_attempt: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let payload = Arc::new(response_payload);
+        let resolver_app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/v1/dids/{did}",
+                get({
+                    let payload = Arc::clone(&payload);
+                    let attempts = Arc::clone(&attempts);
+                    move |Path(_did): Path<String>| {
+                        let payload = Arc::clone(&payload);
+                        let attempts = Arc::clone(&attempts);
+                        async move {
+                            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                            if fail_first_attempt && attempt == 0 {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({"error":"transient"})),
+                                );
+                            }
+                            (StatusCode::OK, Json((*payload).clone()))
+                        }
+                    }
+                }),
+            );
+        spawn_server(resolver_app).await
+    }
+
+    async fn spawn_oidc_stub() -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/did/challenge",
+                post(|| async { (StatusCode::OK, Json(json!({"challengeId":"1"}))) }),
+            )
+            .route(
+                "/did/verify",
+                post(|| async { (StatusCode::OK, Json(json!({"valid": true}))) }),
+            )
+            .route(
+                "/token",
+                post(|| async { (StatusCode::OK, Json(json!({"accessToken":"t"}))) }),
+            )
+            .route(
+                "/authorize",
+                get(|| async { (StatusCode::OK, Json(json!({"status":"challenge_required"}))) }),
+            );
+        spawn_server(app).await
+    }
+
+    async fn spawn_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test server should run");
+        });
+
+        (format!("http://{}", addr), handle)
+    }
 }

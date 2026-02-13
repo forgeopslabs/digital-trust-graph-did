@@ -67,7 +67,9 @@ Resolver backend mode:
 - `GET /healthz`
 - `GET /readyz`
 - `GET /v1/dids/{did}`
+- `GET /v1/auth/authorize`
 - `POST /v1/auth/challenge`
 - `POST /v1/auth/verify`
+- `POST /v1/auth/token`
 - `POST /graphql`
 - `GET /graphql/playground`
