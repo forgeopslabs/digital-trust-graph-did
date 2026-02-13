@@ -49,6 +49,7 @@ flowchart LR
 
 - Resolver service: DID create/update/rotate/recover/deactivate plus resolution APIs.
 - OIDC bridge: challenge issuance, signature verification, replay protection, token exchange.
+- Credential service: JWT VC issue/verify/revoke with DID-key checks and revocation anchor chain.
 - API gateway: REST proxies plus GraphQL for consumer-friendly integration.
 - SDKs: Rust and TypeScript wrappers for integrations.
 

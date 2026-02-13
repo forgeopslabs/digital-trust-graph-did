@@ -13,7 +13,10 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use did_api_types::{ChallengeRequest, ErrorResponse, TokenRequest, VerifyRequest};
+use did_api_types::{
+    ChallengeRequest, ErrorResponse, TokenRequest, VcIssueRequest, VcRevokeRequest,
+    VcVerifyRequest, VerifyRequest,
+};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +32,7 @@ struct AppState {
     http: Client,
     resolver_base_url: String,
     oidc_base_url: String,
+    vc_base_url: String,
     upstream_timeout: Duration,
     upstream_retries: usize,
 }
@@ -124,6 +128,8 @@ async fn main() {
             .unwrap_or_else(|_| "http://127.0.0.1:8081".to_string()),
         oidc_base_url: std::env::var("OIDC_BASE_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8082".to_string()),
+        vc_base_url: std::env::var("VC_BASE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8083".to_string()),
         upstream_timeout: Duration::from_millis(upstream_timeout_ms),
         upstream_retries,
     };
@@ -138,6 +144,9 @@ async fn main() {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     info!(
         %addr,
+        resolver_base_url = state.resolver_base_url,
+        oidc_base_url = state.oidc_base_url,
+        vc_base_url = state.vc_base_url,
         upstream_timeout_ms,
         upstream_retries,
         "starting api gateway"
@@ -163,6 +172,10 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/auth/challenge", post(proxy_challenge))
         .route("/v1/auth/verify", post(proxy_verify))
         .route("/v1/auth/token", post(proxy_token))
+        .route("/v1/vc/issue", post(proxy_vc_issue))
+        .route("/v1/vc/verify", post(proxy_vc_verify))
+        .route("/v1/vc/revoke", post(proxy_vc_revoke))
+        .route("/v1/vc/status/{credential_id}", get(proxy_vc_status))
         .route("/graphql", post(graphql_handler))
         .route("/graphql/playground", get(graphql_playground))
         .route_service("/ws", GraphQLSubscription::new(schema.clone()))
@@ -197,11 +210,13 @@ async fn healthz() -> Json<Value> {
 async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     check_upstream_health(&state, &state.resolver_base_url, "resolver").await?;
     check_upstream_health(&state, &state.oidc_base_url, "oidc").await?;
+    check_upstream_health(&state, &state.vc_base_url, "vc").await?;
 
     Ok(Json(json!({
         "status": "ready",
         "resolverBaseUrl": state.resolver_base_url,
         "oidcBaseUrl": state.oidc_base_url,
+        "vcBaseUrl": state.vc_base_url,
         "upstreamTimeoutMs": state.upstream_timeout.as_millis(),
         "upstreamRetries": state.upstream_retries
     })))
@@ -264,6 +279,51 @@ async fn proxy_token(
         state.http.post(&endpoint).json(&payload)
     })
     .await
+}
+
+async fn proxy_vc_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<VcIssueRequest>,
+) -> Result<Response, ApiError> {
+    let endpoint = format!("{}/v1/vc/issue", state.vc_base_url);
+    proxy_upstream(&state, "vc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_vc_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<VcVerifyRequest>,
+) -> Result<Response, ApiError> {
+    let endpoint = format!("{}/v1/vc/verify", state.vc_base_url);
+    proxy_upstream(&state, "vc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_vc_revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<VcRevokeRequest>,
+) -> Result<Response, ApiError> {
+    let endpoint = format!("{}/v1/vc/revoke", state.vc_base_url);
+    proxy_upstream(&state, "vc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_vc_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(credential_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let endpoint = format!("{}/v1/vc/status/{}", state.vc_base_url, credential_id);
+    proxy_upstream(&state, "vc", headers, || state.http.get(&endpoint)).await
 }
 
 async fn proxy_upstream<F>(
@@ -470,8 +530,10 @@ mod tests {
         let (resolver_url, resolver_handle) =
             spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
         let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
 
-        let (gateway_url, gateway_handle) = spawn_gateway(resolver_url, oidc_url, 500, 0).await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
         let client = Client::new();
 
         let rest_response: Value = client
@@ -510,6 +572,7 @@ mod tests {
         );
 
         gateway_handle.abort();
+        vc_handle.abort();
         oidc_handle.abort();
         resolver_handle.abort();
     }
@@ -530,7 +593,9 @@ mod tests {
         let (resolver_url, resolver_handle) =
             spawn_resolver_stub(resolver_payload, Arc::clone(&attempts), true).await;
         let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
-        let (gateway_url, gateway_handle) = spawn_gateway(resolver_url, oidc_url, 500, 1).await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 1).await;
 
         let client = Client::new();
         let response = client
@@ -542,6 +607,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         gateway_handle.abort();
+        vc_handle.abort();
         oidc_handle.abort();
         resolver_handle.abort();
     }
@@ -559,7 +625,9 @@ mod tests {
             );
         let (resolver_url, resolver_handle) = spawn_server(resolver_app).await;
         let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
-        let (gateway_url, gateway_handle) = spawn_gateway(resolver_url, oidc_url, 50, 0).await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 50, 0).await;
 
         let client = Client::new();
         let response = client
@@ -573,6 +641,7 @@ mod tests {
         assert_eq!(payload["code"], "504");
 
         gateway_handle.abort();
+        vc_handle.abort();
         oidc_handle.abort();
         resolver_handle.abort();
     }
@@ -580,6 +649,7 @@ mod tests {
     async fn spawn_gateway(
         resolver_base_url: String,
         oidc_base_url: String,
+        vc_base_url: String,
         timeout_ms: u64,
         retries: usize,
     ) -> (String, tokio::task::JoinHandle<()>) {
@@ -587,6 +657,7 @@ mod tests {
             http: Client::new(),
             resolver_base_url,
             oidc_base_url,
+            vc_base_url,
             upstream_timeout: Duration::from_millis(timeout_ms),
             upstream_retries: retries,
         };
@@ -644,6 +715,28 @@ mod tests {
             .route(
                 "/authorize",
                 get(|| async { (StatusCode::OK, Json(json!({"status":"challenge_required"}))) }),
+            );
+        spawn_server(app).await
+    }
+
+    async fn spawn_vc_stub() -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/v1/vc/issue",
+                post(|| async { (StatusCode::OK, Json(json!({"jwt":"vc"}))) }),
+            )
+            .route(
+                "/v1/vc/verify",
+                post(|| async { (StatusCode::OK, Json(json!({"valid": true}))) }),
+            )
+            .route(
+                "/v1/vc/revoke",
+                post(|| async { (StatusCode::OK, Json(json!({"revoked": true}))) }),
+            )
+            .route(
+                "/v1/vc/status/{credential_id}",
+                get(|| async { (StatusCode::OK, Json(json!({"revoked": false}))) }),
             );
         spawn_server(app).await
     }

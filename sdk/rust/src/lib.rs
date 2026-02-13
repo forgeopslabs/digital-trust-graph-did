@@ -3,7 +3,8 @@ use std::time::Duration;
 use did_api_types::{
     ChallengeRequest, ChallengeResponse, CreateDidRequest, DeactivateDidRequest, ErrorResponse,
     RecoverDidRequest, RotateKeyRequest, TokenRequest, TokenResponse, UpdateDidRequest,
-    VerifyRequest, VerifyResponse,
+    VcIssueRequest, VcIssueResponse, VcRevokeRequest, VcRevokeResponse, VcStatusResponse,
+    VcVerifyRequest, VcVerifyResponse, VerifyRequest, VerifyResponse,
 };
 use did_core::{DidDocument, DidEvent};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -250,6 +251,56 @@ impl DidClient {
             &RequestOptions::default(),
             || self.http.post(self.endpoint("/v1/auth/token")),
         )
+        .await
+    }
+
+    pub async fn issue_vc(
+        &self,
+        request: &VcIssueRequest,
+    ) -> Result<VcIssueResponse, DidClientError> {
+        self.send_json_with_options(
+            "issue_vc",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || self.http.post(self.endpoint("/v1/vc/issue")),
+        )
+        .await
+    }
+
+    pub async fn verify_vc(
+        &self,
+        request: &VcVerifyRequest,
+    ) -> Result<VcVerifyResponse, DidClientError> {
+        self.send_json_with_options(
+            "verify_vc",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || self.http.post(self.endpoint("/v1/vc/verify")),
+        )
+        .await
+    }
+
+    pub async fn revoke_vc(
+        &self,
+        request: &VcRevokeRequest,
+    ) -> Result<VcRevokeResponse, DidClientError> {
+        self.send_json_with_options(
+            "revoke_vc",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || self.http.post(self.endpoint("/v1/vc/revoke")),
+        )
+        .await
+    }
+
+    pub async fn vc_status(&self, credential_id: &str) -> Result<VcStatusResponse, DidClientError> {
+        self.send_json("vc_status", true, || {
+            self.http
+                .get(self.endpoint(&format!("/v1/vc/status/{credential_id}")))
+        })
         .await
     }
 
@@ -640,6 +691,129 @@ mod tests {
 
         assert_eq!(challenge.nonce, "nonce-1");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn vc_endpoints_are_typed() {
+        let app = Router::new()
+            .route(
+                "/v1/vc/issue",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jwt": "header.payload.signature",
+                            "credentialId": "urn:uuid:vc-1",
+                            "issuerDid": "did:dtg:issuer:kyc-authority",
+                            "schemaId": "schema:dtg:kyc:v1",
+                            "issuedAt": "2026-01-01T00:00:00Z",
+                            "expiresAt": "2026-01-02T00:00:00Z"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/vc/verify",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "valid": true,
+                            "revoked": false,
+                            "statusKnown": true,
+                            "issuerDid": "did:dtg:issuer:kyc-authority",
+                            "credentialId": "urn:uuid:vc-1",
+                            "schemaId": "schema:dtg:kyc:v1",
+                            "reason": null
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/vc/revoke",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "credentialId": "urn:uuid:vc-1",
+                            "revoked": true,
+                            "revokedAt": "2026-01-01T00:30:00Z",
+                            "anchorIndex": 1,
+                            "anchorHash": "abc123"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/vc/status/{credential_id}",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "credentialId": "urn:uuid:vc-1",
+                            "issuerDid": "did:dtg:issuer:kyc-authority",
+                            "schemaId": "schema:dtg:kyc:v1",
+                            "issuedAt": "2026-01-01T00:00:00Z",
+                            "expiresAt": "2026-01-02T00:00:00Z",
+                            "revoked": true,
+                            "revokedAt": "2026-01-01T00:30:00Z",
+                            "revocationReason": "policy update",
+                            "revocationAnchorIndex": 1,
+                            "revocationAnchorHash": "abc123",
+                            "anchorHeadIndex": 1,
+                            "anchorHeadHash": "abc123"
+                        })),
+                    )
+                }),
+            );
+        let (base_url, server_handle) = spawn_server(app).await;
+
+        let client = DidClient::new(base_url);
+        let issue = client
+            .issue_vc(&VcIssueRequest {
+                issuer_did: "did:dtg:issuer:kyc-authority".to_string(),
+                verification_method_id: "did:dtg:issuer:kyc-authority#keys-1".to_string(),
+                issuer_secret_key_multibase: "zSecret".to_string(),
+                schema_id: "schema:dtg:kyc:v1".to_string(),
+                credential_subject: json!({
+                    "id": "did:dtg:subject:alice",
+                    "givenName": "Alice",
+                    "familyName": "Ng"
+                }),
+                additional_context: Vec::new(),
+                credential_id: Some("urn:uuid:vc-1".to_string()),
+                expires_in_seconds: Some(600),
+            })
+            .await
+            .expect("issue vc");
+        assert_eq!(issue.credential_id, "urn:uuid:vc-1");
+
+        let verify = client
+            .verify_vc(&VcVerifyRequest {
+                jwt: issue.jwt.clone(),
+                check_revocation: Some(true),
+            })
+            .await
+            .expect("verify vc");
+        assert!(verify.valid);
+
+        let revoke = client
+            .revoke_vc(&VcRevokeRequest {
+                credential_id: "urn:uuid:vc-1".to_string(),
+                issuer_did: "did:dtg:issuer:kyc-authority".to_string(),
+                verification_method_id: "did:dtg:issuer:kyc-authority#keys-1".to_string(),
+                issuer_secret_key_multibase: "zSecret".to_string(),
+                reason: Some("policy update".to_string()),
+            })
+            .await
+            .expect("revoke vc");
+        assert!(revoke.revoked);
+
+        let status = client.vc_status("urn:uuid:vc-1").await.expect("vc status");
+        assert!(status.revoked);
+        assert_eq!(status.revocation_anchor_index, Some(1));
+
         server_handle.abort();
     }
 

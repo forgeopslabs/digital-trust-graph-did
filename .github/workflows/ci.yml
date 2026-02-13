@@ -42,6 +42,7 @@ jobs:
           - resolver-service
           - oidc-bridge-service
           - api-gateway
+          - vc-service
           - did-sdk-rust
     steps:
       - name: Checkout

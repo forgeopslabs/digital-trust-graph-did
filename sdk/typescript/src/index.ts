@@ -154,6 +154,72 @@ export interface TokenResponse {
   expiresIn: number;
 }
 
+export interface VcIssueRequest {
+  issuerDid: string;
+  verificationMethodId: string;
+  issuerSecretKeyMultibase: string;
+  schemaId: string;
+  credentialSubject: Record<string, unknown>;
+  additionalContext?: string[];
+  credentialId?: string;
+  expiresInSeconds?: number;
+}
+
+export interface VcIssueResponse {
+  jwt: string;
+  credentialId: string;
+  issuerDid: string;
+  schemaId: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface VcVerifyRequest {
+  jwt: string;
+  checkRevocation?: boolean;
+}
+
+export interface VcVerifyResponse {
+  valid: boolean;
+  revoked: boolean;
+  statusKnown: boolean;
+  issuerDid?: string | null;
+  credentialId?: string | null;
+  schemaId?: string | null;
+  reason?: string | null;
+}
+
+export interface VcRevokeRequest {
+  credentialId: string;
+  issuerDid: string;
+  verificationMethodId: string;
+  issuerSecretKeyMultibase: string;
+  reason?: string;
+}
+
+export interface VcRevokeResponse {
+  credentialId: string;
+  revoked: boolean;
+  revokedAt: string;
+  anchorIndex: number;
+  anchorHash: string;
+}
+
+export interface VcStatusResponse {
+  credentialId: string;
+  issuerDid?: string | null;
+  schemaId?: string | null;
+  issuedAt?: string | null;
+  expiresAt?: string | null;
+  revoked: boolean;
+  revokedAt?: string | null;
+  revocationReason?: string | null;
+  revocationAnchorIndex?: number | null;
+  revocationAnchorHash?: string | null;
+  anchorHeadIndex?: number | null;
+  anchorHeadHash?: string | null;
+}
+
 export interface AuthorizeRequest {
   responseType?: "code";
   clientId: string;
@@ -271,6 +337,22 @@ export class DidSdk {
 
   exchangeToken(payload: TokenRequest): Promise<TokenResponse> {
     return this.request<TokenResponse>("v1/auth/token", "POST", { body: payload });
+  }
+
+  issueVc(payload: VcIssueRequest): Promise<VcIssueResponse> {
+    return this.request<VcIssueResponse>("v1/vc/issue", "POST", { body: payload });
+  }
+
+  verifyVc(payload: VcVerifyRequest): Promise<VcVerifyResponse> {
+    return this.request<VcVerifyResponse>("v1/vc/verify", "POST", { body: payload });
+  }
+
+  revokeVc(payload: VcRevokeRequest): Promise<VcRevokeResponse> {
+    return this.request<VcRevokeResponse>("v1/vc/revoke", "POST", { body: payload });
+  }
+
+  vcStatus(credentialId: string): Promise<VcStatusResponse> {
+    return this.request<VcStatusResponse>(`v1/vc/status/${encodeURIComponent(credentialId)}`, "GET");
   }
 
   authorize(payload: AuthorizeRequest): Promise<AuthorizeResponse> {

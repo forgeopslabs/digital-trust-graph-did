@@ -9,6 +9,7 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 - `crates/did-resolver`: resolver logic and in-memory DID store
 - `services/resolver-service`: REST service for DID create/resolve/history/deactivate
 - `services/oidc-bridge-service`: DID challenge + verify + OIDC bridge skeleton
+- `services/vc-service`: JWT VC issue/verify/revoke with DID-key verification and revocation anchoring
 - `services/api-gateway`: REST + GraphQL integration gateway
 - `sdk/rust`: Rust client SDK for integrations
 - `sdk/typescript`: TypeScript SDK starter for browser/mobile integrations
@@ -62,9 +63,13 @@ Runtime-backed resolver uses event replay reconstruction (`replay_did_record_at`
 ```bash
 cargo run -p oidc-bridge-service
 ```
-3. Run API gateway:
+3. Run VC service:
 ```bash
-RESOLVER_BASE_URL=http://127.0.0.1:8081 OIDC_BASE_URL=http://127.0.0.1:8082 cargo run -p api-gateway
+cargo run -p vc-service
+```
+4. Run API gateway:
+```bash
+RESOLVER_BASE_URL=http://127.0.0.1:8081 OIDC_BASE_URL=http://127.0.0.1:8082 VC_BASE_URL=http://127.0.0.1:8083 cargo run -p api-gateway
 ```
 
 ## Test

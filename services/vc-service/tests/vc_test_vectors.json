@@ -1,0 +1,30 @@
+{
+  "valid": {
+    "credentialId": "urn:uuid:test-vector-valid-001",
+    "schemaId": "schema:dtg:kyc:v1",
+    "credentialSubject": {
+      "id": "did:dtg:subject:alice",
+      "givenName": "Alice",
+      "familyName": "Ng"
+    }
+  },
+  "invalidMissingClaim": {
+    "credentialId": "urn:uuid:test-vector-invalid-001",
+    "schemaId": "schema:dtg:kyc:v1",
+    "credentialSubject": {
+      "id": "did:dtg:subject:delta",
+      "familyName": "Tan"
+    },
+    "expectedMissingClaim": "givenName"
+  },
+  "revoked": {
+    "credentialId": "urn:uuid:test-vector-revoked-001",
+    "schemaId": "schema:dtg:kyc:v1",
+    "credentialSubject": {
+      "id": "did:dtg:subject:charlie",
+      "givenName": "Charlie",
+      "familyName": "Kim"
+    },
+    "revokeReason": "subject requested deletion"
+  }
+}

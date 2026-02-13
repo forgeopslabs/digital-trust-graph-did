@@ -23,6 +23,11 @@ The TypeScript SDK package is `@digital-trust-graph/did-sdk` (`sdk/typescript`).
   - `requestChallenge`
   - `verifyChallenge`
   - `exchangeToken`
+- VC methods:
+  - `issueVc`
+  - `verifyVc`
+  - `revokeVc`
+  - `vcStatus`
 
 ## Integration Examples
 

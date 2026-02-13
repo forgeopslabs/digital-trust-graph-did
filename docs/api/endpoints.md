@@ -71,5 +71,39 @@ Resolver backend mode:
 - `POST /v1/auth/challenge`
 - `POST /v1/auth/verify`
 - `POST /v1/auth/token`
+- `POST /v1/vc/issue`
+- `POST /v1/vc/verify`
+- `POST /v1/vc/revoke`
+- `GET /v1/vc/status/{credential_id}`
 - `POST /graphql`
 - `GET /graphql/playground`
+
+## VC Service (`:8083`)
+
+- `GET /healthz`
+- `GET /readyz`
+- `POST /v1/vc/issue`
+- `POST /v1/vc/verify`
+- `POST /v1/vc/revoke`
+- `GET /v1/vc/status/{credential_id}`
+
+`POST /v1/vc/issue` request fields:
+- `issuerDid`
+- `verificationMethodId`
+- `issuerSecretKeyMultibase`
+- `schemaId`
+- `credentialSubject`
+- `additionalContext` (optional)
+- `credentialId` (optional)
+- `expiresInSeconds` (optional)
+
+`POST /v1/vc/verify` request fields:
+- `jwt`
+- `checkRevocation` (optional; defaults to `true`)
+
+`POST /v1/vc/revoke` request fields:
+- `credentialId`
+- `issuerDid`
+- `verificationMethodId`
+- `issuerSecretKeyMultibase`
+- `reason` (optional)

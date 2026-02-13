@@ -9,4 +9,5 @@ authors.workspace = true
 chrono.workspace = true
 did-core = { path = "../did-core" }
 serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
