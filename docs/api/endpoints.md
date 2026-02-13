@@ -40,6 +40,11 @@ Resolver backend mode:
 - `domain` (required when initiating DID-auth bootstrap)
 - `code` (optional; when present, endpoint returns redirect response)
 
+Wire-format notes:
+- `/authorize` accepts query parameters only (HTTP `GET`); do not send JSON request body.
+- `/authorize` field names are snake_case (`client_id`, `redirect_uri`).
+- `/did/challenge`, `/did/verify`, and `/token` expect JSON with camelCase fields (`clientId`, `redirectUri`, etc.).
+
 `POST /did/challenge` request fields:
 - `did`
 - `clientId`

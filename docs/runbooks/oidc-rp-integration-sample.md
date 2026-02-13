@@ -45,3 +45,211 @@ Expected output includes:
 - Invalid or expired authorization code must fail at `/token`.
 - Mismatched `client_id` or `redirect_uri` at `/token` must fail.
 - Replay or DID mismatch at `/did/verify` must fail.
+
+## Manual API Flow (curl + OpenSSL)
+
+This section shows the same flow manually, including how to generate a DID Ed25519 private key and use it to sign the challenge.
+
+### Prerequisites
+
+- `curl`
+- `jq`
+- `openssl` (with Ed25519 support)
+- resolver (`:8081`), OIDC bridge (`:8082`), and API gateway (`:8080`) running
+
+### 1. Define environment variables
+
+```bash
+export BASE_RESOLVER="http://127.0.0.1:8081"
+export BASE_AUTH="http://127.0.0.1:8080/v1/auth"
+export DID="did:dtg:dev:alice"
+export VERIFICATION_METHOD_ID="${DID}#key-1"
+export CLIENT_ID="wallet-ui"
+export REDIRECT_URI="http://localhost:3000/callback"
+export DOMAIN="wallet.local"
+export SCOPE="openid did_auth"
+export STATE="state-123"
+export NONCE="nonce-123"
+export KEY_DIR=".local/keys/alice"
+mkdir -p "${KEY_DIR}"
+```
+
+### 2. Generate Ed25519 DID key pair
+
+The DID private key is the wallet-held Ed25519 secret used to sign DID-auth challenges. The public key is anchored in the DID document.
+
+```bash
+openssl genpkey -algorithm Ed25519 -out "${KEY_DIR}/did_ed25519_private.pem"
+openssl pkey -in "${KEY_DIR}/did_ed25519_private.pem" -pubout -out "${KEY_DIR}/did_ed25519_public.pem"
+```
+
+Derive 32-byte public key material and encode as `base64:<value>` for DID registration:
+
+```bash
+PUBLIC_KEY_B64="$(
+  openssl pkey -in "${KEY_DIR}/did_ed25519_private.pem" -pubout -outform DER 2>/dev/null \
+    | tail -c 32 \
+    | base64 \
+    | tr -d '\n'
+)"
+PUBLIC_KEY_MULTIBASE="base64:${PUBLIC_KEY_B64}"
+```
+
+### 3. Register DID in resolver
+
+```bash
+curl -sS "${BASE_RESOLVER}/v1/dids" \
+  -H 'content-type: application/json' \
+  --data "$(
+    jq -n \
+      --arg did "${DID}" \
+      --arg vmid "${VERIFICATION_METHOD_ID}" \
+      --arg publicKeyMultibase "${PUBLIC_KEY_MULTIBASE}" \
+      '{
+        did: $did,
+        verificationMethod: [
+          {
+            id: $vmid,
+            controller: $did,
+            keyType: "ed25519",
+            publicKeyMultibase: $publicKeyMultibase
+          }
+        ],
+        authentication: [$vmid],
+        assertionMethod: [$vmid],
+        service: [],
+        actor: $did
+      }'
+  )" | jq .
+```
+
+### 4. Start authorization bootstrap
+
+Important: `/authorize` is `GET` with query parameters (`client_id`, `redirect_uri`, etc.). Do not send JSON body for this endpoint.
+
+```bash
+curl -sS -G "${BASE_AUTH}/authorize" \
+  --data-urlencode "response_type=code" \
+  --data-urlencode "client_id=${CLIENT_ID}" \
+  --data-urlencode "redirect_uri=${REDIRECT_URI}" \
+  --data-urlencode "scope=${SCOPE}" \
+  --data-urlencode "nonce=${NONCE}" \
+  --data-urlencode "domain=${DOMAIN}" \
+  --data-urlencode "did=${DID}" \
+  --data-urlencode "state=${STATE}" | jq .
+```
+
+### 5. Request DID challenge
+
+```bash
+CHALLENGE_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/challenge" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg did "${DID}" \
+        --arg clientId "${CLIENT_ID}" \
+        --arg domain "${DOMAIN}" \
+        --arg audience "${CLIENT_ID}" \
+        --arg redirectUri "${REDIRECT_URI}" \
+        --arg scope "${SCOPE}" \
+        --arg state "${STATE}" \
+        --arg nonce "${NONCE}" \
+        '{
+          did: $did,
+          clientId: $clientId,
+          domain: $domain,
+          audience: $audience,
+          redirectUri: $redirectUri,
+          scope: $scope,
+          state: $state,
+          nonce: $nonce
+        }'
+    )"
+)"
+printf '%s' "${CHALLENGE_RESPONSE}" | jq .
+
+CHALLENGE_ID="$(printf '%s' "${CHALLENGE_RESPONSE}" | jq -r '.challengeId')"
+CHALLENGE_MESSAGE="$(printf '%s' "${CHALLENGE_RESPONSE}" | jq -r '.message')"
+```
+
+### 6. Sign challenge with DID private key
+
+```bash
+printf '%s' "${CHALLENGE_MESSAGE}" > "${KEY_DIR}/challenge.txt"
+openssl pkeyutl -sign -rawin \
+  -inkey "${KEY_DIR}/did_ed25519_private.pem" \
+  -in "${KEY_DIR}/challenge.txt" \
+  -out "${KEY_DIR}/challenge.sig"
+
+SIGNATURE_BASE64="$(base64 < "${KEY_DIR}/challenge.sig" | tr -d '\n')"
+```
+
+### 7. Verify challenge and obtain authorization code
+
+```bash
+VERIFY_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/verify" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg challengeId "${CHALLENGE_ID}" \
+        --arg did "${DID}" \
+        --arg signatureBase64 "${SIGNATURE_BASE64}" \
+        --arg verificationMethodId "${VERIFICATION_METHOD_ID}" \
+        '{
+          challengeId: $challengeId,
+          did: $did,
+          signatureBase64: $signatureBase64,
+          verificationMethodId: $verificationMethodId
+        }'
+    )"
+)"
+printf '%s' "${VERIFY_RESPONSE}" | jq .
+
+AUTHORIZATION_CODE="$(printf '%s' "${VERIFY_RESPONSE}" | jq -r '.authorizationCode')"
+```
+
+### 8. Get redirect semantics from `/authorize` with code
+
+```bash
+curl -i -sS -G "${BASE_AUTH}/authorize" \
+  --data-urlencode "response_type=code" \
+  --data-urlencode "client_id=${CLIENT_ID}" \
+  --data-urlencode "redirect_uri=${REDIRECT_URI}" \
+  --data-urlencode "scope=${SCOPE}" \
+  --data-urlencode "nonce=${NONCE}" \
+  --data-urlencode "domain=${DOMAIN}" \
+  --data-urlencode "did=${DID}" \
+  --data-urlencode "state=${STATE}" \
+  --data-urlencode "code=${AUTHORIZATION_CODE}"
+```
+
+Expected: `307 Temporary Redirect` with a `Location` containing `code` and `state`.
+
+### 9. Exchange authorization code for tokens
+
+```bash
+curl -sS "${BASE_AUTH}/token" \
+  -H 'content-type: application/json' \
+  --data "$(
+    jq -n \
+      --arg grantType "authorization_code" \
+      --arg code "${AUTHORIZATION_CODE}" \
+      --arg clientId "${CLIENT_ID}" \
+      --arg redirectUri "${REDIRECT_URI}" \
+      '{
+        grantType: $grantType,
+        code: $code,
+        clientId: $clientId,
+        redirectUri: $redirectUri
+      }'
+  )" | jq .
+```
+
+### Troubleshooting
+
+- `missing field client_id`: this happens when `/authorize` parameters are sent in request body. Use `GET` + `-G` + `--data-urlencode` query params.
+- `zsh: parse error near ')'`: usually caused by mixing JSON body syntax into a `GET` curl command. Keep `/authorize` as query params only.
+- `jq: parse error ... control characters`: use `printf '%s' "$JSON"` instead of `echo "$JSON"` when piping stored JSON responses to `jq` in `zsh`.
+- Key safety: never commit `did_ed25519_private.pem`; use HSM/KMS or wallet secure enclave for production custody.

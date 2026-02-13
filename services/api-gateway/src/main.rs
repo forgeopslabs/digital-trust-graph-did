@@ -17,7 +17,7 @@ use did_api_types::{
     ChallengeRequest, ErrorResponse, TokenRequest, VcIssueRequest, VcRevokeRequest,
     VcVerifyRequest, VerifyRequest,
 };
-use reqwest::Client;
+use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::{
@@ -38,6 +38,13 @@ struct AppState {
 }
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
+
+fn build_http_client() -> Client {
+    Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .expect("build api gateway http client")
+}
 
 type GatewaySchema = Schema<QueryRoot, EmptyMutation, EmptySubscription>;
 
@@ -123,7 +130,7 @@ async fn main() {
         .unwrap_or(1);
 
     let state = AppState {
-        http: Client::new(),
+        http: build_http_client(),
         resolver_base_url: std::env::var("RESOLVER_BASE_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8081".to_string()),
         oidc_base_url: std::env::var("OIDC_BASE_URL")
@@ -646,6 +653,69 @@ mod tests {
         resolver_handle.abort();
     }
 
+    #[tokio::test]
+    async fn gateway_forwards_upstream_authorize_redirect() {
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:alice",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 1,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+
+        let expected_location = "http://localhost:3000/callback?code=test-code&state=state-123";
+        let oidc_redirect_app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/authorize",
+                get(move || async move {
+                    Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header(LOCATION, expected_location)
+                        .body(Body::empty())
+                        .expect("build authorize redirect response")
+                }),
+            );
+        let (oidc_url, oidc_handle) = spawn_server(oidc_redirect_app).await;
+
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
+
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .expect("build test client");
+        let response = client
+            .get(format!("{gateway_url}/v1/auth/authorize"))
+            .query(&[
+                ("response_type", "code"),
+                ("client_id", "wallet-ui"),
+                ("redirect_uri", "http://localhost:3000/callback"),
+            ])
+            .send()
+            .await
+            .expect("gateway request");
+
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("location header should be present");
+        assert_eq!(location, expected_location);
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
     async fn spawn_gateway(
         resolver_base_url: String,
         oidc_base_url: String,
@@ -654,7 +724,7 @@ mod tests {
         retries: usize,
     ) -> (String, tokio::task::JoinHandle<()>) {
         let state = AppState {
-            http: Client::new(),
+            http: build_http_client(),
             resolver_base_url,
             oidc_base_url,
             vc_base_url,
