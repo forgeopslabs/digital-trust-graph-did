@@ -58,6 +58,10 @@ pub struct ChallengeRequest {
     pub client_id: String,
     pub domain: String,
     pub audience: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub state: Option<String>,
+    pub scope: Option<String>,
+    pub nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +95,7 @@ pub struct TokenRequest {
     pub grant_type: String,
     pub code: String,
     pub client_id: String,
+    pub redirect_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

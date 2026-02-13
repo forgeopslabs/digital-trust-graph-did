@@ -5,6 +5,10 @@ export interface ChallengeRequest {
   clientId: string;
   domain: string;
   audience?: string;
+  redirectUri?: string;
+  state?: string;
+  scope?: string;
+  nonce?: string;
 }
 
 export interface VerifyRequest {

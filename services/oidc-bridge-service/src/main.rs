@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::{Query, State},
     http::{HeaderName, Request, StatusCode},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use base64::Engine;
@@ -24,6 +24,7 @@ use tower_http::{
     trace::TraceLayer,
 };
 use tracing::{error, info, warn};
+use url::Url;
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -32,6 +33,10 @@ struct ChallengeRecord {
     client_id: String,
     domain: String,
     audience: String,
+    redirect_uri: Option<String>,
+    state: Option<String>,
+    scope: Option<String>,
+    nonce: Option<String>,
     message: String,
     expires_at: chrono::DateTime<Utc>,
     used: bool,
@@ -41,6 +46,11 @@ struct ChallengeRecord {
 struct AuthCodeRecord {
     did: String,
     client_id: String,
+    redirect_uri: Option<String>,
+    state: Option<String>,
+    scope: Option<String>,
+    nonce: Option<String>,
+    expires_at: chrono::DateTime<Utc>,
 }
 
 #[derive(Clone)]
@@ -50,16 +60,22 @@ struct AppState {
     http: Client,
     resolver_base_url: String,
     challenge_ttl_seconds: i64,
+    auth_code_ttl_seconds: i64,
 }
 
 impl AppState {
-    fn new(resolver_base_url: String, challenge_ttl_seconds: i64) -> Self {
+    fn new(
+        resolver_base_url: String,
+        challenge_ttl_seconds: i64,
+        auth_code_ttl_seconds: i64,
+    ) -> Self {
         Self {
             challenges: Arc::new(RwLock::new(HashMap::new())),
             auth_codes: Arc::new(RwLock::new(HashMap::new())),
             http: Client::new(),
             resolver_base_url,
             challenge_ttl_seconds,
+            auth_code_ttl_seconds,
         }
     }
 }
@@ -96,6 +112,7 @@ struct ResolverVerificationMethod {
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
+const DEFAULT_AUTH_CODE_TTL_SECONDS: i64 = 120;
 
 #[tokio::main]
 async fn main() {
@@ -112,8 +129,16 @@ async fn main() {
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(DEFAULT_CHALLENGE_TTL_SECONDS);
+    let auth_code_ttl_seconds = std::env::var("AUTH_CODE_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_AUTH_CODE_TTL_SECONDS);
 
-    let state = AppState::new(resolver_base_url.clone(), challenge_ttl_seconds);
+    let state = AppState::new(
+        resolver_base_url.clone(),
+        challenge_ttl_seconds,
+        auth_code_ttl_seconds,
+    );
 
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -159,6 +184,7 @@ async fn main() {
         %addr,
         resolver_base_url = resolver_base_url,
         challenge_ttl_seconds = challenge_ttl_seconds,
+        auth_code_ttl_seconds = auth_code_ttl_seconds,
         "starting oidc bridge service"
     );
 
@@ -183,6 +209,8 @@ async fn readyz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "status": "ready",
         "challengeStoreSize": challenge_count,
         "authCodeStoreSize": auth_code_count,
+        "challengeTtlSeconds": state.challenge_ttl_seconds,
+        "authCodeTtlSeconds": state.auth_code_ttl_seconds,
         "resolverBaseUrl": state.resolver_base_url
     }))
 }
@@ -194,29 +222,143 @@ async fn openid_configuration() -> Json<serde_json::Value> {
         "token_endpoint": "/token",
         "jwks_uri": "/jwks.json",
         "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
         "subject_types_supported": ["public"],
+        "scopes_supported": ["openid", "profile", "did_auth"],
+        "claims_supported": ["sub", "did", "client_id"],
         "id_token_signing_alg_values_supported": ["EdDSA"]
     }))
 }
 
 async fn jwks() -> Json<serde_json::Value> {
-    Json(json!({"keys": []}))
+    Json(json!({
+        "keys": [],
+        "note": "JWKS publication will be populated in M2-02 follow-up with signing material management."
+    }))
 }
 
 #[derive(Debug, Deserialize)]
 struct AuthorizeQuery {
+    #[serde(default = "default_response_type")]
+    response_type: String,
     client_id: String,
-    redirect_uri: Option<String>,
+    redirect_uri: String,
     state: Option<String>,
+    scope: Option<String>,
+    nonce: Option<String>,
+    did: Option<String>,
+    domain: Option<String>,
+    code: Option<String>,
 }
 
-async fn authorize(Query(query): Query<AuthorizeQuery>) -> Json<serde_json::Value> {
-    Json(json!({
-        "message": "Use /did/challenge and /did/verify for DID-native proof, then exchange code at /token.",
+fn default_response_type() -> String {
+    "code".to_string()
+}
+
+async fn authorize(
+    State(state): State<AppState>,
+    Query(query): Query<AuthorizeQuery>,
+) -> Result<Response, ApiError> {
+    if query.response_type != "code" {
+        return Err(ApiError::BadRequest(
+            "unsupported response_type, expected code".to_string(),
+        ));
+    }
+    if query.client_id.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "client_id must not be empty".to_string(),
+        ));
+    }
+    validate_redirect_uri(&query.redirect_uri)?;
+
+    if let Some(code) = query.code.as_deref() {
+        return authorize_with_code(state, &query, code).await;
+    }
+
+    let (did, domain) = match (&query.did, &query.domain) {
+        (Some(did), Some(domain)) if !did.trim().is_empty() && !domain.trim().is_empty() => {
+            (did.clone(), domain.clone())
+        }
+        _ => {
+            return Err(ApiError::BadRequest(
+                "did and domain are required to initiate DID-auth challenge".to_string(),
+            ));
+        }
+    };
+
+    let did_auth_request = json!({
+        "did": did,
+        "clientId": query.client_id,
+        "domain": domain,
+        "audience": query.client_id,
+        "redirectUri": query.redirect_uri,
+        "state": query.state,
+        "scope": query.scope,
+        "nonce": query.nonce
+    });
+
+    Ok(Json(json!({
+        "status": "challenge_required",
+        "responseType": query.response_type,
         "clientId": query.client_id,
         "redirectUri": query.redirect_uri,
-        "state": query.state
+        "state": query.state,
+        "scope": query.scope,
+        "nonce": query.nonce,
+        "didAuthRequest": did_auth_request,
+        "next": {
+            "challengeEndpoint": "/did/challenge",
+            "verifyEndpoint": "/did/verify",
+            "tokenEndpoint": "/token"
+        }
     }))
+    .into_response())
+}
+
+async fn authorize_with_code(
+    state: AppState,
+    query: &AuthorizeQuery,
+    code: &str,
+) -> Result<Response, ApiError> {
+    let auth_code = {
+        let codes = state.auth_codes.read().await;
+        codes.get(code).cloned()
+    }
+    .ok_or_else(|| ApiError::BadRequest("invalid authorization code".to_string()))?;
+
+    if Utc::now() > auth_code.expires_at {
+        state.auth_codes.write().await.remove(code);
+        return Err(ApiError::BadRequest(
+            "authorization code has expired".to_string(),
+        ));
+    }
+
+    if auth_code.client_id != query.client_id {
+        return Err(ApiError::BadRequest(
+            "client_id does not match authorization code".to_string(),
+        ));
+    }
+
+    if let Some(expected_redirect_uri) = auth_code.redirect_uri.as_deref()
+        && expected_redirect_uri != query.redirect_uri
+    {
+        return Err(ApiError::BadRequest(
+            "redirect_uri does not match authorization code".to_string(),
+        ));
+    }
+
+    let state_value = query.state.as_deref().or(auth_code.state.as_deref());
+    let redirect_url = build_redirect_url(&query.redirect_uri, code, state_value)?;
+    info!(
+        event = "oidc_authorize_redirect",
+        result = "success",
+        reason = "authorization_code_redirect",
+        client_id = %query.client_id,
+        did = %auth_code.did,
+        redirect_uri = %query.redirect_uri,
+        "issuing authorization redirect"
+    );
+    Ok(Redirect::temporary(&redirect_url).into_response())
 }
 
 async fn create_challenge(
@@ -238,6 +380,32 @@ async fn create_challenge(
         return Err(ApiError::BadRequest("domain must not be empty".to_string()));
     }
 
+    if let Some(redirect_uri) = request.redirect_uri.as_deref() {
+        validate_redirect_uri(redirect_uri)?;
+    }
+
+    if request
+        .scope
+        .as_deref()
+        .is_some_and(|scope| scope.trim().is_empty())
+    {
+        return Err(ApiError::BadRequest("scope must not be empty".to_string()));
+    }
+    if request
+        .nonce
+        .as_deref()
+        .is_some_and(|nonce| nonce.trim().is_empty())
+    {
+        return Err(ApiError::BadRequest("nonce must not be empty".to_string()));
+    }
+    if request
+        .state
+        .as_deref()
+        .is_some_and(|state| state.trim().is_empty())
+    {
+        return Err(ApiError::BadRequest("state must not be empty".to_string()));
+    }
+
     let audience = request
         .audience
         .clone()
@@ -251,21 +419,36 @@ async fn create_challenge(
     let challenge_id = Uuid::new_v4();
     let nonce = Uuid::new_v4().to_string();
     let expires_at = Utc::now() + Duration::seconds(state.challenge_ttl_seconds);
-    let message = format!(
-        "did-auth\ndid={did}\nnonce={nonce}\naudience={audience}\nclient_id={client_id}\ndomain={domain}\nexp={exp}",
-        did = request.did,
-        nonce = nonce,
-        audience = audience,
-        client_id = request.client_id,
-        domain = request.domain,
-        exp = expires_at.timestamp(),
-    );
+
+    let mut message_lines = vec![
+        "did-auth".to_string(),
+        format!("did={}", request.did),
+        format!("nonce={nonce}"),
+        format!("audience={audience}"),
+        format!("client_id={}", request.client_id),
+        format!("domain={}", request.domain),
+    ];
+    if let Some(redirect_uri) = request.redirect_uri.as_deref() {
+        message_lines.push(format!("redirect_uri={redirect_uri}"));
+    }
+    if let Some(scope) = request.scope.as_deref() {
+        message_lines.push(format!("scope={scope}"));
+    }
+    if let Some(oidc_nonce) = request.nonce.as_deref() {
+        message_lines.push(format!("oidc_nonce={oidc_nonce}"));
+    }
+    message_lines.push(format!("exp={}", expires_at.timestamp()));
+    let message = message_lines.join("\n");
 
     let record = ChallengeRecord {
         did: request.did.clone(),
         client_id: request.client_id.clone(),
         domain: request.domain.clone(),
         audience: audience.clone(),
+        redirect_uri: request.redirect_uri.clone(),
+        state: request.state.clone(),
+        scope: request.scope.clone(),
+        nonce: request.nonce.clone(),
         message: message.clone(),
         expires_at,
         used: false,
@@ -402,11 +585,17 @@ async fn verify_challenge(
     }
 
     let authorization_code = Uuid::new_v4().to_string();
+    let auth_code_expires_at = Utc::now() + Duration::seconds(state.auth_code_ttl_seconds);
     state.auth_codes.write().await.insert(
         authorization_code.clone(),
         AuthCodeRecord {
             did: challenge.did.clone(),
             client_id: challenge.client_id.clone(),
+            redirect_uri: challenge.redirect_uri.clone(),
+            state: challenge.state.clone(),
+            scope: challenge.scope.clone(),
+            nonce: challenge.nonce.clone(),
+            expires_at: auth_code_expires_at,
         },
     );
 
@@ -418,6 +607,7 @@ async fn verify_challenge(
         audience = %challenge.audience,
         domain = %challenge.domain,
         verification_method_id = %request.verification_method_id,
+        auth_code_expires_at = %auth_code_expires_at,
         "did auth verification succeeded"
     );
     Ok(Json(VerifyResponse {
@@ -431,6 +621,12 @@ async fn token(
     Json(request): Json<TokenRequest>,
 ) -> Result<Json<TokenResponse>, ApiError> {
     if request.grant_type != "authorization_code" {
+        log_token_decision(
+            "rejected",
+            "unsupported_grant_type",
+            &request.client_id,
+            None,
+        );
         return Err(ApiError::BadRequest(
             "unsupported grant_type, expected authorization_code".to_string(),
         ));
@@ -443,9 +639,41 @@ async fn token(
         .remove(&request.code)
         .ok_or_else(|| ApiError::BadRequest("invalid authorization code".to_string()))?;
 
+    if Utc::now() > code_record.expires_at {
+        log_token_decision(
+            "rejected",
+            "authorization_code_expired",
+            &request.client_id,
+            Some(&code_record.did),
+        );
+        return Err(ApiError::BadRequest(
+            "authorization code has expired".to_string(),
+        ));
+    }
+
     if code_record.client_id != request.client_id {
+        log_token_decision(
+            "rejected",
+            "client_id_mismatch",
+            &request.client_id,
+            Some(&code_record.did),
+        );
         return Err(ApiError::BadRequest(
             "client_id does not match authorization code".to_string(),
+        ));
+    }
+
+    if let Some(expected_redirect_uri) = code_record.redirect_uri.as_deref()
+        && request.redirect_uri.as_deref() != Some(expected_redirect_uri)
+    {
+        log_token_decision(
+            "rejected",
+            "redirect_uri_mismatch",
+            &request.client_id,
+            Some(&code_record.did),
+        );
+        return Err(ApiError::BadRequest(
+            "redirect_uri does not match authorization code".to_string(),
         ));
     }
 
@@ -456,6 +684,22 @@ async fn token(
         expires_in: 3600,
     };
 
+    info!(
+        event = "oidc_token_exchange",
+        result = "success",
+        reason = "authorization_code_exchanged",
+        client_id = %request.client_id,
+        did = %code_record.did,
+        scope = ?code_record.scope,
+        nonce = ?code_record.nonce,
+        "token exchange succeeded"
+    );
+    log_token_decision(
+        "success",
+        "authorization_code_exchanged",
+        &request.client_id,
+        Some(&code_record.did),
+    );
     Ok(Json(token))
 }
 
@@ -578,6 +822,39 @@ fn decode_public_key_material(public_key_multibase: &str) -> Result<[u8; 32], Ap
         .map_err(|_| ApiError::BadRequest("public key must be 32 bytes".to_string()))
 }
 
+fn validate_redirect_uri(redirect_uri: &str) -> Result<(), ApiError> {
+    let parsed = Url::parse(redirect_uri)
+        .map_err(|_| ApiError::BadRequest("redirect_uri is invalid".to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::BadRequest(
+            "redirect_uri must use http or https scheme".to_string(),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(ApiError::BadRequest(
+            "redirect_uri must include host".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_redirect_url(
+    redirect_uri: &str,
+    code: &str,
+    state: Option<&str>,
+) -> Result<String, ApiError> {
+    let mut parsed = Url::parse(redirect_uri)
+        .map_err(|_| ApiError::BadRequest("redirect_uri is invalid".to_string()))?;
+    {
+        let mut query = parsed.query_pairs_mut();
+        query.append_pair("code", code);
+        if let Some(state) = state {
+            query.append_pair("state", state);
+        }
+    }
+    Ok(parsed.to_string())
+}
+
 fn log_auth_decision(result: &str, reason: &str, did: &str, challenge_id: Uuid) {
     if result == "success" {
         info!(
@@ -596,6 +873,28 @@ fn log_auth_decision(result: &str, reason: &str, did: &str, challenge_id: Uuid) 
             did = did,
             challenge_id = %challenge_id,
             "auth decision"
+        );
+    }
+}
+
+fn log_token_decision(result: &str, reason: &str, client_id: &str, did: Option<&str>) {
+    if result == "success" {
+        info!(
+            event = "oidc_token_decision",
+            result = result,
+            reason = reason,
+            client_id = client_id,
+            did = did.unwrap_or("unknown"),
+            "token decision"
+        );
+    } else {
+        warn!(
+            event = "oidc_token_decision",
+            result = result,
+            reason = reason,
+            client_id = client_id,
+            did = did.unwrap_or("unknown"),
+            "token decision"
         );
     }
 }
@@ -658,6 +957,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorize_rejects_unsupported_response_type() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120);
+        let error = authorize(
+            State(state),
+            Query(AuthorizeQuery {
+                response_type: "token".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: "http://localhost:3000/callback".to_string(),
+                state: None,
+                scope: None,
+                nonce: None,
+                did: Some("did:dtg:dev:alice".to_string()),
+                domain: Some("wallet.local".to_string()),
+                code: None,
+            }),
+        )
+        .await
+        .expect_err("unsupported response_type should fail");
+
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("response_type"), "{message}");
+            }
+            _ => panic!("expected bad request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_redirects_with_code_and_state() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120);
+        let code = "auth-code-123";
+        state.auth_codes.write().await.insert(
+            code.to_string(),
+            AuthCodeRecord {
+                did: "did:dtg:dev:alice".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: Some("xyz".to_string()),
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-1".to_string()),
+                expires_at: Utc::now() + Duration::seconds(60),
+            },
+        );
+
+        let response = authorize(
+            State(state),
+            Query(AuthorizeQuery {
+                response_type: "code".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: "http://localhost:3000/callback".to_string(),
+                state: Some("xyz".to_string()),
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-1".to_string()),
+                did: Some("did:dtg:dev:alice".to_string()),
+                domain: Some("wallet.local".to_string()),
+                code: Some(code.to_string()),
+            }),
+        )
+        .await
+        .expect("redirect should be produced");
+
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let location = response
+            .headers()
+            .get("location")
+            .expect("location header")
+            .to_str()
+            .expect("location utf8");
+        assert!(location.contains("code=auth-code-123"), "{location}");
+        assert!(location.contains("state=xyz"), "{location}");
+    }
+
+    #[tokio::test]
     async fn verify_challenge_uses_resolved_key_and_rejects_replay() {
         let did = "did:dtg:dev:alice";
         let verification_method_id = format!("{did}#key-1");
@@ -683,7 +1055,7 @@ mod tests {
         });
 
         let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload).await;
-        let state = AppState::new(resolver_base_url, DEFAULT_CHALLENGE_TTL_SECONDS);
+        let state = AppState::new(resolver_base_url, DEFAULT_CHALLENGE_TTL_SECONDS, 120);
 
         let challenge_response = create_challenge(
             State(state.clone()),
@@ -692,6 +1064,10 @@ mod tests {
                 client_id: "wallet-ui".to_string(),
                 domain: "wallet.local".to_string(),
                 audience: Some("wallet-audience".to_string()),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: Some("state-1".to_string()),
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-oidc".to_string()),
             }),
         )
         .await
@@ -725,6 +1101,7 @@ mod tests {
                 grant_type: "authorization_code".to_string(),
                 code: auth_code,
                 client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
             }),
         )
         .await
@@ -746,6 +1123,7 @@ mod tests {
         let state = AppState::new(
             "http://127.0.0.1:1".to_string(),
             DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
         );
 
         let did = "did:dtg:dev:bob";
@@ -756,6 +1134,10 @@ mod tests {
                 client_id: "wallet-ui".to_string(),
                 domain: "wallet.local".to_string(),
                 audience: None,
+                redirect_uri: None,
+                state: None,
+                scope: None,
+                nonce: None,
             }),
         )
         .await
@@ -834,7 +1216,7 @@ mod tests {
         });
 
         let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload).await;
-        let state = AppState::new(resolver_base_url, DEFAULT_CHALLENGE_TTL_SECONDS);
+        let state = AppState::new(resolver_base_url, DEFAULT_CHALLENGE_TTL_SECONDS, 120);
 
         let challenge_response = create_challenge(
             State(state.clone()),
@@ -843,6 +1225,10 @@ mod tests {
                 client_id: "trusted-rp".to_string(),
                 domain: "trusted.example".to_string(),
                 audience: Some("trusted-rp".to_string()),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: None,
+                scope: None,
+                nonce: None,
             }),
         )
         .await
@@ -874,6 +1260,7 @@ mod tests {
                 grant_type: "authorization_code".to_string(),
                 code,
                 client_id: "untrusted-rp".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
             }),
         )
         .await
@@ -881,6 +1268,42 @@ mod tests {
 
         assert!(matches!(token_error, ApiError::BadRequest(_)));
         resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn token_exchange_rejects_expired_authorization_code() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120);
+        state.auth_codes.write().await.insert(
+            "expired-code".to_string(),
+            AuthCodeRecord {
+                did: "did:dtg:dev:expired".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: Some("abc".to_string()),
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-1".to_string()),
+                expires_at: Utc::now() - Duration::seconds(1),
+            },
+        );
+
+        let token_error = token(
+            State(state),
+            Json(TokenRequest {
+                grant_type: "authorization_code".to_string(),
+                code: "expired-code".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+            }),
+        )
+        .await
+        .expect_err("expired code should fail");
+
+        match token_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("expired"), "{message}");
+            }
+            _ => panic!("expected bad request"),
+        }
     }
 
     async fn spawn_resolver_stub(

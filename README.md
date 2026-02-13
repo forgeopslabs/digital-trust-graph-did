@@ -36,6 +36,12 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 - `docs/runbooks/polkadot-template-bootstrap.md`
 - `docs/runbooks/ci-quality-gates.md`
 - `docs/runbooks/observability-baseline.md`
+- `docs/runbooks/oidc-rp-integration-sample.md`
+
+## API Docs
+
+- `docs/api/endpoints.md`
+- `docs/api/oidc-did-auth-mapping.md`
 
 ## Quick Start
 

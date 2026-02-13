@@ -29,17 +29,38 @@ Resolver backend mode:
 - `POST /did/challenge`
 - `POST /did/verify`
 
+`GET /authorize` query fields:
+- `response_type` (must be `code`)
+- `client_id`
+- `redirect_uri`
+- `state` (optional)
+- `scope` (optional)
+- `nonce` (optional)
+- `did` (required when initiating DID-auth bootstrap)
+- `domain` (required when initiating DID-auth bootstrap)
+- `code` (optional; when present, endpoint returns redirect response)
+
 `POST /did/challenge` request fields:
 - `did`
 - `clientId`
 - `domain`
 - `audience` (optional; defaults to `clientId`)
+- `redirectUri` (optional)
+- `state` (optional)
+- `scope` (optional)
+- `nonce` (optional)
 
 `POST /did/verify` request fields:
 - `challengeId`
 - `did`
 - `signatureBase64`
 - `verificationMethodId`
+
+`POST /token` request fields:
+- `grantType` (must be `authorization_code`)
+- `code`
+- `clientId`
+- `redirectUri` (required when code was minted with redirect URI binding)
 
 ## API Gateway (`:8080`)
 
