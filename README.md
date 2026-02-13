@@ -26,6 +26,17 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 - `docs/adr/0002-custody-and-auth.md`
 - `docs/adr/0003-chain-topology.md`
 
+## Engineering Standards
+
+- `docs/standards/repository-standards.md`
+- `docs/standards/error-taxonomy-and-versioning.md`
+
+## Runbooks
+
+- `docs/runbooks/polkadot-template-bootstrap.md`
+- `docs/runbooks/ci-quality-gates.md`
+- `docs/runbooks/observability-baseline.md`
+
 ## Quick Start
 
 1. Run resolver service:
@@ -57,3 +68,10 @@ cargo test --workspace
 ## Polkadot SDK integration path
 
 This implementation provides the service/domain backbone and lifecycle semantics. To integrate with an actual chain runtime and Wasm node, use `scripts/bootstrap_parachain_template.sh` and follow `docs/runbooks/polkadot-template-bootstrap.md`.
+
+Quick commands:
+
+```bash
+./scripts/bootstrap_parachain_template.sh
+./scripts/run_local_devnet.sh start dev
+```

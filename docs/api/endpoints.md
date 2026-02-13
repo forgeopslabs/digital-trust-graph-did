@@ -3,6 +3,7 @@
 ## Resolver Service (`:8081`)
 
 - `GET /healthz`
+- `GET /readyz`
 - `POST /v1/dids`
 - `GET /v1/dids/{did}`
 - `GET /v1/dids/{did}?atBlock={n}` (runtime backend only)
@@ -20,6 +21,7 @@ Resolver backend mode:
 ## OIDC Bridge Service (`:8082`)
 
 - `GET /healthz`
+- `GET /readyz`
 - `GET /.well-known/openid-configuration`
 - `GET /jwks.json`
 - `GET /authorize`
@@ -30,6 +32,7 @@ Resolver backend mode:
 ## API Gateway (`:8080`)
 
 - `GET /healthz`
+- `GET /readyz`
 - `GET /v1/dids/{did}`
 - `POST /v1/auth/challenge`
 - `POST /v1/auth/verify`

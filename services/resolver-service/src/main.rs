@@ -3,7 +3,7 @@ use std::{net::SocketAddr, sync::Arc};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderName, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -18,7 +18,11 @@ use did_runtime::{DidRuntime, RuntimeErrorCode};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::CorsLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::TraceLayer,
+};
 use tracing::{error, info};
 
 #[derive(Clone)]
@@ -47,6 +51,8 @@ struct AppState {
 struct BlockQuery {
     at_block: Option<u64>,
 }
+
+const REQUEST_ID_HEADER: &str = "x-request-id";
 
 #[tokio::main]
 async fn main() {
@@ -81,6 +87,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/v1/dids", post(create_did))
         .route("/v1/dids/{did}", get(resolve_did).patch(update_did))
         .route("/v1/dids/{did}/history", get(get_history))
@@ -88,7 +95,25 @@ async fn main() {
         .route("/v1/dids/{did}/deactivate", post(deactivate_did))
         .route("/v1/dids/{did}/recover", post(recover_did))
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(PropagateRequestIdLayer::new(request_id_header()))
+        .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
+                let request_id = request
+                    .headers()
+                    .get(REQUEST_ID_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("missing")
+                    .to_string();
+
+                tracing::info_span!(
+                    "http_request",
+                    method = %request.method(),
+                    uri = %request.uri(),
+                    request_id = %request_id
+                )
+            }),
+        )
         .with_state(state.clone());
 
     let port = std::env::var("PORT")
@@ -115,6 +140,25 @@ async fn main() {
 
 async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({"status": "ok", "backend": state.backend.as_str()}))
+}
+
+async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let payload = match &state.backend {
+        ResolverBackend::InMemory(_) => json!({"status": "ready", "backend": "inmemory"}),
+        ResolverBackend::Runtime(engine) => {
+            let finalized_block = engine
+                .finalized_block_number()
+                .await
+                .map_err(ApiError::from)?;
+            json!({
+                "status": "ready",
+                "backend": "runtime",
+                "finalizedBlock": finalized_block
+            })
+        }
+    };
+
+    Ok(Json(payload))
 }
 
 async fn create_did(
@@ -348,4 +392,8 @@ impl IntoResponse for ApiError {
 
         (status, Json(body)).into_response()
     }
+}
+
+fn request_id_header() -> HeaderName {
+    HeaderName::from_static(REQUEST_ID_HEADER)
 }

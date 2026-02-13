@@ -5,3 +5,7 @@
 .vscode
 node_modules
 sdk/typescript/dist
+.local/devnet
+.local/bin
+chain/parachain-template
+chain_spec.json

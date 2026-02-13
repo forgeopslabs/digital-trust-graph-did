@@ -3,7 +3,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderName, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -17,7 +17,11 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::CorsLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::TraceLayer,
+};
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -35,6 +39,8 @@ struct AppState {
     auth_codes: Arc<RwLock<HashMap<String, String>>>,
 }
 
+const REQUEST_ID_HEADER: &str = "x-request-id";
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -46,6 +52,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route(
             "/.well-known/openid-configuration",
             get(openid_configuration),
@@ -56,7 +63,25 @@ async fn main() {
         .route("/did/challenge", post(create_challenge))
         .route("/did/verify", post(verify_challenge))
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(PropagateRequestIdLayer::new(request_id_header()))
+        .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
+                let request_id = request
+                    .headers()
+                    .get(REQUEST_ID_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("missing")
+                    .to_string();
+
+                tracing::info_span!(
+                    "http_request",
+                    method = %request.method(),
+                    uri = %request.uri(),
+                    request_id = %request_id
+                )
+            }),
+        )
         .with_state(AppState::default());
 
     let port = std::env::var("PORT")
@@ -78,6 +103,17 @@ async fn main() {
 
 async fn healthz() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
+}
+
+async fn readyz(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let challenge_count = state.challenges.read().await.len();
+    let auth_code_count = state.auth_codes.read().await.len();
+
+    Json(json!({
+        "status": "ready",
+        "challengeStoreSize": challenge_count,
+        "authCodeStoreSize": auth_code_count
+    }))
 }
 
 async fn openid_configuration() -> Json<serde_json::Value> {
@@ -282,6 +318,10 @@ impl IntoResponse for ApiError {
 
         (status, Json(body)).into_response()
     }
+}
+
+fn request_id_header() -> HeaderName {
+    HeaderName::from_static(REQUEST_ID_HEADER)
 }
 
 #[cfg(test)]

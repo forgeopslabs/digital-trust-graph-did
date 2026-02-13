@@ -1,15 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TARGET_DIR="${1:-chain/parachain-template}"
-REPO_URL="https://github.com/paritytech/polkadot-sdk-parachain-template.git"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET_DIR="${1:-${ROOT_DIR}/chain/parachain-template}"
+REPO_URL="${PARACHAIN_TEMPLATE_REPO:-https://github.com/paritytech/polkadot-sdk-parachain-template.git}"
+PINNED_REF="${PARACHAIN_TEMPLATE_REF:-ab8a5f2c78653ffcc0b5b1a0e752a6ee49087b6a}"
+RUNTIME_PACKAGE="${PARACHAIN_RUNTIME_PACKAGE:-parachain-template-runtime}"
 
-if [ -d "${TARGET_DIR}/.git" ]; then
-  echo "Template already exists at ${TARGET_DIR}"
-  exit 0
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "missing required command: $1" >&2
+    exit 1
+  fi
+}
+
+require_cmd git
+require_cmd cargo
+
+if [ ! -d "${TARGET_DIR}/.git" ]; then
+  mkdir -p "$(dirname "${TARGET_DIR}")"
+  git clone "${REPO_URL}" "${TARGET_DIR}"
 fi
 
-mkdir -p "$(dirname "${TARGET_DIR}")"
-git clone --depth 1 "${REPO_URL}" "${TARGET_DIR}"
+(
+  cd "${TARGET_DIR}"
+  git fetch origin "${PINNED_REF}" --depth 1
+  git checkout --detach "${PINNED_REF}"
+)
 
-echo "Parachain template cloned to ${TARGET_DIR}"
+echo "Pinned parachain template to ${PINNED_REF}"
+
+(
+  cd "${TARGET_DIR}"
+  cargo build --release -p "${RUNTIME_PACKAGE}"
+)
+
+wasm_path="${TARGET_DIR}/target/release/wbuild/parachain-template-runtime/parachain_template_runtime.wasm"
+if [ ! -f "${wasm_path}" ]; then
+  echo "runtime Wasm artifact not found at ${wasm_path}" >&2
+  exit 1
+fi
+
+echo "Runtime Wasm artifact verified: ${wasm_path}"
+echo "Bootstrap complete for ${TARGET_DIR}"

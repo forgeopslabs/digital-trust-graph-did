@@ -1,11 +1,11 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Schema, SimpleObject};
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderName, Request, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -13,7 +13,11 @@ use did_api_types::{ChallengeRequest, ErrorResponse, VerifyRequest};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::CorsLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::TraceLayer,
+};
 use tracing::{error, info};
 
 #[derive(Clone)]
@@ -22,6 +26,8 @@ struct AppState {
     resolver_base_url: String,
     oidc_base_url: String,
 }
+
+const REQUEST_ID_HEADER: &str = "x-request-id";
 
 type GatewaySchema = Schema<QueryRoot, EmptyMutation, EmptySubscription>;
 
@@ -109,6 +115,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/v1/dids/{did}", get(proxy_resolve_did))
         .route("/v1/auth/challenge", post(proxy_challenge))
         .route("/v1/auth/verify", post(proxy_verify))
@@ -118,7 +125,25 @@ async fn main() {
         .with_state(state)
         .layer(axum::Extension(Arc::new(schema)))
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http());
+        .layer(PropagateRequestIdLayer::new(request_id_header()))
+        .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
+                let request_id = request
+                    .headers()
+                    .get(REQUEST_ID_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("missing")
+                    .to_string();
+
+                tracing::info_span!(
+                    "http_request",
+                    method = %request.method(),
+                    uri = %request.uri(),
+                    request_id = %request_id
+                )
+            }),
+        );
 
     let port = std::env::var("PORT")
         .ok()
@@ -139,28 +164,66 @@ async fn healthz() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
+async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    check_upstream_health(&state.http, &state.resolver_base_url, "resolver").await?;
+    check_upstream_health(&state.http, &state.oidc_base_url, "oidc").await?;
+
+    Ok(Json(json!({
+        "status": "ready",
+        "resolverBaseUrl": state.resolver_base_url,
+        "oidcBaseUrl": state.oidc_base_url
+    })))
+}
+
 async fn proxy_resolve_did(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(did): Path<String>,
 ) -> Result<Response, ApiError> {
     let endpoint = format!("{}/v1/dids/{}", state.resolver_base_url, did);
-    forward_json(state.http.get(endpoint).send().await).await
+    let request_id = request_id_from_headers(&headers);
+    forward_json(
+        with_request_id(state.http.get(endpoint), request_id.as_deref())
+            .send()
+            .await,
+    )
+    .await
 }
 
 async fn proxy_challenge(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<ChallengeRequest>,
 ) -> Result<Response, ApiError> {
     let endpoint = format!("{}/did/challenge", state.oidc_base_url);
-    forward_json(state.http.post(endpoint).json(&payload).send().await).await
+    let request_id = request_id_from_headers(&headers);
+    forward_json(
+        with_request_id(
+            state.http.post(endpoint).json(&payload),
+            request_id.as_deref(),
+        )
+        .send()
+        .await,
+    )
+    .await
 }
 
 async fn proxy_verify(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Response, ApiError> {
     let endpoint = format!("{}/did/verify", state.oidc_base_url);
-    forward_json(state.http.post(endpoint).json(&payload).send().await).await
+    let request_id = request_id_from_headers(&headers);
+    forward_json(
+        with_request_id(
+            state.http.post(endpoint).json(&payload),
+            request_id.as_deref(),
+        )
+        .send()
+        .await,
+    )
+    .await
 }
 
 async fn forward_json(
@@ -193,12 +256,14 @@ async fn graphql_playground() -> impl IntoResponse {
 #[derive(Debug)]
 enum ApiError {
     Upstream(String),
+    NotReady(String),
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             ApiError::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
+            ApiError::NotReady(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
         };
 
         if status.is_server_error() {
@@ -212,4 +277,53 @@ impl IntoResponse for ApiError {
 
         (status, Json(body)).into_response()
     }
+}
+
+async fn check_upstream_health(
+    http: &Client,
+    base_url: &str,
+    service_name: &str,
+) -> Result<(), ApiError> {
+    let endpoint = format!("{base_url}/healthz");
+    let response = http
+        .get(&endpoint)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map_err(|error| {
+            ApiError::NotReady(format!(
+                "upstream {service_name} health check failed: {error}"
+            ))
+        })?;
+
+    if !response.status().is_success() {
+        return Err(ApiError::NotReady(format!(
+            "upstream {service_name} is unhealthy: status={}",
+            response.status()
+        )));
+    }
+
+    Ok(())
+}
+
+fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+fn with_request_id(
+    builder: reqwest::RequestBuilder,
+    request_id: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if let Some(request_id) = request_id {
+        builder.header(REQUEST_ID_HEADER, request_id)
+    } else {
+        builder
+    }
+}
+
+fn request_id_header() -> HeaderName {
+    HeaderName::from_static(REQUEST_ID_HEADER)
 }
