@@ -9,3 +9,5 @@ sdk/typescript/dist
 .local/bin
 chain/parachain-template
 chain_spec.json
+
+sdk/typescript/dist-examples
