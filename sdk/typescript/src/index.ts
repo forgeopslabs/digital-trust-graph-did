@@ -4,13 +4,14 @@ export interface ChallengeRequest {
   did: string;
   clientId: string;
   domain: string;
+  audience?: string;
 }
 
 export interface VerifyRequest {
   challengeId: string;
   did: string;
   signatureBase64: string;
-  publicKeyBase64: string;
+  verificationMethodId: string;
 }
 
 export class DidSdk {

@@ -57,6 +57,7 @@ pub struct ChallengeRequest {
     pub did: String,
     pub client_id: String,
     pub domain: String,
+    pub audience: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,7 +75,7 @@ pub struct VerifyRequest {
     pub challenge_id: Uuid,
     pub did: String,
     pub signature_base64: String,
-    pub public_key_base64: String,
+    pub verification_method_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

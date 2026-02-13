@@ -29,6 +29,18 @@ Resolver backend mode:
 - `POST /did/challenge`
 - `POST /did/verify`
 
+`POST /did/challenge` request fields:
+- `did`
+- `clientId`
+- `domain`
+- `audience` (optional; defaults to `clientId`)
+
+`POST /did/verify` request fields:
+- `challengeId`
+- `did`
+- `signatureBase64`
+- `verificationMethodId`
+
 ## API Gateway (`:8080`)
 
 - `GET /healthz`
