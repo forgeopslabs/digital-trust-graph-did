@@ -42,6 +42,7 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 
 - `docs/api/endpoints.md`
 - `docs/api/oidc-did-auth-mapping.md`
+- `docs/api/rust-sdk.md`
 
 ## Quick Start
 
