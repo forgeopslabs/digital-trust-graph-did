@@ -1,0 +1,31 @@
+{
+  "generatedAt": "2026-02-13T15:29:06.855657+00:00",
+  "resolverBaseUrl": "http://127.0.0.1:18081",
+  "oidcBaseUrl": "http://127.0.0.1:18082",
+  "concurrency": 25,
+  "iterations": 250,
+  "resolverScenario": {
+    "name": "resolver_did_resolution",
+    "totalRequests": 250,
+    "successfulRequests": 250,
+    "successRate": 100.0,
+    "durationMs": 12,
+    "throughputRps": 20833.333333333332,
+    "latencyP50Ms": 0.0,
+    "latencyP95Ms": 3.0,
+    "latencyP99Ms": 4.0,
+    "latencyAvgMs": 0.416
+  },
+  "authScenario": {
+    "name": "oidc_did_auth_challenge_verify",
+    "totalRequests": 250,
+    "successfulRequests": 250,
+    "successRate": 100.0,
+    "durationMs": 44,
+    "throughputRps": 5681.818181818182,
+    "latencyP50Ms": 3.0,
+    "latencyP95Ms": 8.0,
+    "latencyP99Ms": 9.0,
+    "latencyAvgMs": 3.76
+  }
+}

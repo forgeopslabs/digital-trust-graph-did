@@ -11,3 +11,4 @@ chain/parachain-template
 chain_spec.json
 
 sdk/typescript/dist-examples
+docs/runbooks/load-test-artifacts/*.log

@@ -64,3 +64,10 @@ flowchart LR
 - Threat model: `docs/architecture/security-threat-model.md`
 - Abuse controls: `docs/runbooks/abuse-mitigation-policy.md`
 - Incident response: `docs/runbooks/security-incident-response.md`
+
+## Operations References
+
+- SLO and alerting: `docs/runbooks/slo-and-alerting.md`
+- Load testing: `docs/runbooks/load-testing.md`
+- Release checklist: `docs/runbooks/release-checklist.md`
+- Rollback playbook: `docs/runbooks/rollback-playbook.md`

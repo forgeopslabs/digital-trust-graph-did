@@ -1,0 +1,39 @@
+{
+  "title": "Digital Trust Graph SLO Dashboard",
+  "description": "Latency, error, replay, and availability views for M3 operations.",
+  "tags": ["did", "oidc", "slo", "security"],
+  "timezone": "utc",
+  "refresh": "30s",
+  "panels": [
+    {
+      "title": "Resolver p95 Latency (ms)",
+      "type": "timeseries",
+      "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_ms_bucket{service=\"resolver\",route=\"/v1/dids/{did}\",method=\"GET\"}[5m])) by (le))"
+    },
+    {
+      "title": "OIDC DID-Auth Success Rate (%)",
+      "type": "timeseries",
+      "expr": "100 * sum(rate(auth_verify_total{service=\"oidc\",result=\"success\"}[5m])) / clamp_min(sum(rate(auth_verify_total{service=\"oidc\"}[5m])), 1)"
+    },
+    {
+      "title": "Gateway Availability (%)",
+      "type": "timeseries",
+      "expr": "100 * sum(rate(http_requests_total{service=\"gateway\",status!~\"5..\"}[5m])) / clamp_min(sum(rate(http_requests_total{service=\"gateway\"}[5m])), 1)"
+    },
+    {
+      "title": "Replay Denials (per min)",
+      "type": "timeseries",
+      "expr": "60 * sum(rate(did_replay_denials_total{service=\"oidc\"}[1m]))"
+    },
+    {
+      "title": "Abuse Control Rejections (per min)",
+      "type": "timeseries",
+      "expr": "60 * sum(rate(abuse_control_total{result=\"rejected\"}[1m]))"
+    },
+    {
+      "title": "VC Verify p95 Latency (ms)",
+      "type": "timeseries",
+      "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_ms_bucket{service=\"vc\",route=\"/v1/vc/verify\",method=\"POST\"}[5m])) by (le))"
+    }
+  ]
+}

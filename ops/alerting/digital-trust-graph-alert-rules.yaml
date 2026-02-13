@@ -1,0 +1,52 @@
+groups:
+  - name: digital-trust-graph-slo
+    interval: 1m
+    rules:
+      - alert: ResolverLatencyP95High
+        expr: histogram_quantile(0.95, sum(rate(http_request_duration_ms_bucket{service="resolver",route="/v1/dids/{did}",method="GET"}[5m])) by (le)) > 250
+        for: 10m
+        labels:
+          severity: page
+          service: resolver
+        annotations:
+          summary: "Resolver p95 latency above 250ms"
+          runbook: "docs/runbooks/slo-and-alerting.md#alerts"
+
+      - alert: OidcAuthSuccessRateLow
+        expr: (sum(rate(auth_verify_total{service="oidc",result="success"}[5m])) / clamp_min(sum(rate(auth_verify_total{service="oidc"}[5m])), 1)) < 0.995
+        for: 10m
+        labels:
+          severity: page
+          service: oidc
+        annotations:
+          summary: "OIDC DID-auth success rate below 99.5%"
+          runbook: "docs/runbooks/slo-and-alerting.md#alerts"
+
+      - alert: GatewayAvailabilityLow
+        expr: (sum(rate(http_requests_total{service="gateway",status!~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total{service="gateway"}[5m])), 1)) < 0.999
+        for: 10m
+        labels:
+          severity: page
+          service: gateway
+        annotations:
+          summary: "Gateway availability below 99.9%"
+          runbook: "docs/runbooks/slo-and-alerting.md#alerts"
+
+      - alert: ReplayDenialsSpike
+        expr: sum(rate(did_replay_denials_total{service="oidc"}[5m])) > 2
+        for: 5m
+        labels:
+          severity: warn
+          service: oidc
+        annotations:
+          summary: "Replay denial rate spike detected"
+          runbook: "docs/runbooks/security-incident-response.md"
+
+      - alert: AbuseRejectionsSpike
+        expr: sum(rate(abuse_control_total{result="rejected"}[5m])) > 5
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Rate-limit rejections are spiking"
+          runbook: "docs/runbooks/abuse-mitigation-policy.md"

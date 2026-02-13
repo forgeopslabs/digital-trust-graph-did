@@ -31,6 +31,7 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 
 - `docs/standards/repository-standards.md`
 - `docs/standards/error-taxonomy-and-versioning.md`
+- `docs/standards/environment-matrix-and-config-sot.md`
 
 ## Runbooks
 
@@ -40,6 +41,12 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 - `docs/runbooks/oidc-rp-integration-sample.md`
 - `docs/runbooks/abuse-mitigation-policy.md`
 - `docs/runbooks/security-incident-response.md`
+- `docs/runbooks/slo-and-alerting.md`
+- `docs/runbooks/load-testing.md`
+- `docs/runbooks/load-test-baselines.md`
+- `docs/runbooks/release-checklist.md`
+- `docs/runbooks/rollback-playbook.md`
+- `docs/runbooks/contributor-onboarding.md`
 
 ## API Docs
 

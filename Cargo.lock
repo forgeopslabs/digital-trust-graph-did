@@ -1559,6 +1559,7 @@ dependencies = [
  "base64",
  "chrono",
  "did-api-types",
+ "did-core",
  "ed25519-dalek",
  "multibase",
  "reqwest",

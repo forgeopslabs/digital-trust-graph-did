@@ -17,6 +17,7 @@ Additional checks:
 - matrix `cargo check -p` for service binaries and Rust SDK
 - security regression suite (`cargo test -p oidc-bridge-service security_`, `cargo test -p resolver-service security_`)
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
+- load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
 
 ## Required Checks for Protected Branch
 

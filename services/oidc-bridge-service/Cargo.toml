@@ -10,6 +10,7 @@ axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 did-api-types = { path = "../../crates/did-api-types" }
+did-core = { path = "../../crates/did-core" }
 ed25519-dalek.workspace = true
 multibase.workspace = true
 reqwest.workspace = true
