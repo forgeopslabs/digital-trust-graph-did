@@ -107,3 +107,14 @@ Resolver backend mode:
 - `verificationMethodId`
 - `issuerSecretKeyMultibase`
 - `reason` (optional)
+
+## Abuse Control Behavior
+
+Public mutation/auth endpoints are rate-limited via fixed-window controls.
+
+- configuration:
+  - `RATE_LIMIT_WINDOW_SECONDS`
+  - `RATE_LIMIT_MAX_REQUESTS`
+- rejection contract:
+  - HTTP `429`
+  - `{ "code": "429", "message": "rate limit exceeded for <scope>; retry in <window> seconds" }`

@@ -46,6 +46,7 @@ Metrics are defined as operational baselines for dashboards/alerts:
 - `did_replay_denials_total{reason}`
 - `auth_challenge_total{result,reason}`
 - `auth_verify_total{result,reason}`
+- `abuse_control_total{service,scope,result,reason}`
 
 Minimum label set:
 
@@ -83,3 +84,5 @@ Minimum label set:
   - runtime actor account lacks required balance.
 - OIDC `409 Conflict` for challenge:
   - challenge replay attempt detected.
+- OIDC/Resolver `429 Too Many Requests`:
+  - abuse control rate limit threshold exceeded for client identity/scope.

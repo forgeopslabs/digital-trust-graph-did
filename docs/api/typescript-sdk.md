@@ -39,7 +39,7 @@ The TypeScript SDK package is `@digital-trust-graph/did-sdk` (`sdk/typescript`).
 Build examples:
 
 ```bash
-npm run build:examples --prefix sdk/typescript
+pnpm --dir sdk/typescript run build:examples
 ```
 
 ## Semver and Stability Policy

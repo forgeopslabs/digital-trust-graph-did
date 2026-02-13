@@ -15,7 +15,8 @@ Primary quality gates:
 Additional checks:
 
 - matrix `cargo check -p` for service binaries and Rust SDK
-- TypeScript SDK build (`npm ci`, `npm run build` in `sdk/typescript`)
+- security regression suite (`cargo test -p oidc-bridge-service security_`, `cargo test -p resolver-service security_`)
+- TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
 
 ## Required Checks for Protected Branch
 
@@ -23,6 +24,7 @@ Configure these checks as required status checks on `main`/`master`:
 
 - `rust-quality`
 - `rust-package-check`
+- `security-regression`
 - `typescript-sdk-check`
 
 Recommended additional branch protection settings:
@@ -43,7 +45,7 @@ Rust cache strategy:
 
 Node cache strategy:
 
-- `actions/setup-node@v4` with `cache: npm` and lockfile path `sdk/typescript/package-lock.json`.
+- `pnpm/action-setup@v4` plus `actions/setup-node@v4` with `cache: pnpm` and lockfile path `sdk/typescript/pnpm-lock.yaml`.
 - Goal: stable dependency resolution and faster TypeScript SDK build jobs.
 
 ## Failure Triage
@@ -55,9 +57,12 @@ Node cache strategy:
    - `cargo test --workspace`
 2. `rust-package-check` fails:
    - Run `cargo check -p <package>` for failing matrix package.
-3. `typescript-sdk-check` fails:
-   - Run `npm ci --prefix sdk/typescript`
-   - Run `npm run build --prefix sdk/typescript`
+3. `security-regression` fails:
+   - Run `cargo test -p oidc-bridge-service security_`
+   - Run `cargo test -p resolver-service security_`
+4. `typescript-sdk-check` fails:
+   - Run `pnpm --dir sdk/typescript install --frozen-lockfile`
+   - Run `pnpm --dir sdk/typescript run build`
 
 ## Updating Required Checks
 

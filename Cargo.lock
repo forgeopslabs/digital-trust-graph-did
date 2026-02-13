@@ -1983,9 +1983,11 @@ name = "resolver-service"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "did-api-types",
  "did-resolver",
  "did-runtime",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

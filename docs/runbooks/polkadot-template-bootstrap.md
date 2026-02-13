@@ -33,7 +33,7 @@ rustup target add wasm32-unknown-unknown
 ```
 3. Install zombienet CLI:
 ```bash
-npm install -g @zombienet/cli
+pnpm add -g @zombienet/cli
 ```
 4. Install Polkadot binaries (`polkadot`, `polkadot-omni-node`, workers) on `PATH`.
 5. Ensure required commands exist: `git`, `cargo`, `curl`, `zombienet`, `polkadot`, `polkadot-omni-node`.
@@ -52,7 +52,7 @@ rustup target add wasm32-unknown-unknown
 ```
 3. Install zombienet CLI:
 ```bash
-npm install -g @zombienet/cli
+pnpm add -g @zombienet/cli
 ```
 4. Install Polkadot binaries (`polkadot`, `polkadot-omni-node`, workers) on `PATH`.
 

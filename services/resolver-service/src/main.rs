@@ -1,12 +1,14 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderName, Request, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use chrono::Utc;
 use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, ErrorResponse, RecoverDidRequest, RotateKeyRequest,
     UpdateDidRequest,
@@ -44,6 +46,54 @@ impl ResolverBackend {
 struct AppState {
     backend: ResolverBackend,
     runtime_min_balance: u128,
+    rate_limiter: RateLimiter,
+}
+
+#[derive(Clone, Debug)]
+struct RateLimiter {
+    entries: Arc<RwLock<HashMap<String, RateLimitEntry>>>,
+    window_seconds: i64,
+    max_requests: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RateLimitEntry {
+    window_start: chrono::DateTime<Utc>,
+    count: u32,
+}
+
+impl RateLimiter {
+    fn new(window_seconds: i64, max_requests: u32) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            window_seconds,
+            max_requests,
+        }
+    }
+
+    async fn allow(&self, key: &str) -> bool {
+        let now = Utc::now();
+        let mut entries = self.entries.write().await;
+        let entry = entries
+            .entry(key.to_string())
+            .or_insert_with(|| RateLimitEntry {
+                window_start: now,
+                count: 0,
+            });
+
+        let elapsed = (now - entry.window_start).num_seconds();
+        if elapsed >= self.window_seconds {
+            entry.window_start = now;
+            entry.count = 0;
+        }
+
+        if entry.count >= self.max_requests {
+            return false;
+        }
+
+        entry.count += 1;
+        true
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -53,6 +103,8 @@ struct BlockQuery {
 }
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
+const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
+const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
 
 #[tokio::main]
 async fn main() {
@@ -79,13 +131,50 @@ async fn main() {
         .ok()
         .and_then(|value| value.parse::<u128>().ok())
         .unwrap_or(1_000);
+    let rate_limit_window_seconds = std::env::var("RATE_LIMIT_WINDOW_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_RATE_LIMIT_WINDOW_SECONDS)
+        .max(1);
+    let rate_limit_max_requests = std::env::var("RATE_LIMIT_MAX_REQUESTS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_RATE_LIMIT_MAX_REQUESTS)
+        .max(1);
 
     let state = AppState {
         backend,
         runtime_min_balance,
+        rate_limiter: RateLimiter::new(rate_limit_window_seconds, rate_limit_max_requests),
     };
+    let app = build_app(state.clone());
 
-    let app = Router::new()
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(8081);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    info!(
+        %addr,
+        backend = state.backend.as_str(),
+        runtime_min_balance = state.runtime_min_balance,
+        rate_limit_window_seconds = rate_limit_window_seconds,
+        rate_limit_max_requests = rate_limit_max_requests,
+        "starting resolver service"
+    );
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind resolver service listener");
+
+    axum::serve(listener, app)
+        .await
+        .expect("run resolver service");
+}
+
+fn build_app(state: AppState) -> Router {
+    Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/dids", post(create_did))
@@ -97,6 +186,10 @@ async fn main() {
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
         .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
                 let request_id = request
@@ -114,28 +207,7 @@ async fn main() {
                 )
             }),
         )
-        .with_state(state.clone());
-
-    let port = std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(8081);
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    info!(
-        %addr,
-        backend = state.backend.as_str(),
-        runtime_min_balance = state.runtime_min_balance,
-        "starting resolver service"
-    );
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("bind resolver service listener");
-
-    axum::serve(listener, app)
-        .await
-        .expect("run resolver service");
+        .with_state(state)
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -144,7 +216,12 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
 
 async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let payload = match &state.backend {
-        ResolverBackend::InMemory(_) => json!({"status": "ready", "backend": "inmemory"}),
+        ResolverBackend::InMemory(_) => json!({
+            "status": "ready",
+            "backend": "inmemory",
+            "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
+            "rateLimitMaxRequests": state.rate_limiter.max_requests
+        }),
         ResolverBackend::Runtime(engine) => {
             let finalized_block = engine
                 .finalized_block_number()
@@ -153,12 +230,46 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
             json!({
                 "status": "ready",
                 "backend": "runtime",
-                "finalizedBlock": finalized_block
+                "finalizedBlock": finalized_block,
+                "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
+                "rateLimitMaxRequests": state.rate_limiter.max_requests
             })
         }
     };
 
     Ok(Json(payload))
+}
+
+async fn rate_limit_middleware(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let method = request.method().clone();
+    let scope = rate_limit_scope(&method, &path);
+
+    if let Some(scope) = scope {
+        let identity = rate_limit_identity(request.headers());
+        let key = format!("{scope}:{identity}");
+        if !state.rate_limiter.allow(&key).await {
+            tracing::warn!(
+                event = "abuse_control_decision",
+                result = "rejected",
+                reason = "rate_limit_exceeded",
+                scope = scope,
+                identity = %identity,
+                "request rejected by rate limiter"
+            );
+            return ApiError::TooManyRequests(format!(
+                "rate limit exceeded for {scope}; retry in {} seconds",
+                state.rate_limiter.window_seconds
+            ))
+            .into_response();
+        }
+    }
+
+    next.run(request).await
 }
 
 async fn create_did(
@@ -341,6 +452,41 @@ async fn recover_did(
     ))
 }
 
+fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
+    match (method.as_str(), path) {
+        (_, "/healthz") | (_, "/readyz") => None,
+        ("POST", "/v1/dids") => Some("did_create"),
+        ("PATCH", value) if value.starts_with("/v1/dids/") && !value.ends_with("/history") => {
+            Some("did_update")
+        }
+        ("POST", value) if value.ends_with("/rotate-key") => Some("did_rotate_key"),
+        ("POST", value) if value.ends_with("/deactivate") => Some("did_deactivate"),
+        ("POST", value) if value.ends_with("/recover") => Some("did_recover"),
+        _ => None,
+    }
+}
+
+fn rate_limit_identity(headers: &axum::http::HeaderMap) -> String {
+    for header in ["x-forwarded-for", "x-real-ip"] {
+        let value = headers
+            .get(header)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .trim();
+        if !value.is_empty() {
+            return value
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|candidate| !candidate.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
+        }
+    }
+
+    "unknown".to_string()
+}
+
 #[derive(Debug)]
 enum ApiError {
     BadRequest(String),
@@ -348,6 +494,7 @@ enum ApiError {
     Conflict(String),
     Forbidden(String),
     PaymentRequired(String),
+    TooManyRequests(String),
     Internal(String),
 }
 
@@ -378,6 +525,7 @@ impl IntoResponse for ApiError {
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::PaymentRequired(message) => (StatusCode::PAYMENT_REQUIRED, message),
+            ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
             ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
 
@@ -396,4 +544,77 @@ impl IntoResponse for ApiError {
 
 fn request_id_header() -> HeaderName {
     HeaderName::from_static(REQUEST_ID_HEADER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use reqwest::Client;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn security_rate_limit_blocks_repeated_mutation_requests() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 1),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+
+        let first = client
+            .post(format!("{base_url}/v1/dids"))
+            .header("x-forwarded-for", "203.0.113.24")
+            .json(&create_request_payload("did:dtg:dev:ratelimit-1"))
+            .send()
+            .await
+            .expect("first create request");
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = client
+            .post(format!("{base_url}/v1/dids"))
+            .header("x-forwarded-for", "203.0.113.24")
+            .json(&create_request_payload("did:dtg:dev:ratelimit-2"))
+            .send()
+            .await
+            .expect("second create request");
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: ErrorResponse = second.json().await.expect("rate limit response");
+        assert_eq!(body.code, "429");
+
+        handle.abort();
+    }
+
+    fn create_request_payload(did: &str) -> serde_json::Value {
+        json!({
+            "did": did,
+            "controller": did,
+            "verificationMethod": [{
+                "id": format!("{did}#key-1"),
+                "controller": did,
+                "keyType": "ed25519",
+                "publicKeyMultibase": "z6MkoDummyPublicKeyMaterial"
+            }],
+            "authentication": [format!("{did}#key-1")],
+            "assertionMethod": [format!("{did}#key-1")],
+            "service": [],
+            "recoveryCommitment": "recovery-proof",
+            "actor": "did:dtg:actor:tester"
+        })
+    }
+
+    async fn spawn_test_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server listener");
+        let addr = listener.local_addr().expect("test server local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test server should run");
+        });
+
+        (format!("http://{}", addr), handle)
+    }
 }

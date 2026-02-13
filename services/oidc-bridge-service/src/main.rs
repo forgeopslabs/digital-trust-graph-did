@@ -4,6 +4,7 @@ use axum::{
     Json, Router,
     extract::{Query, State},
     http::{HeaderName, Request, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -57,6 +58,7 @@ struct AuthCodeRecord {
 struct AppState {
     challenges: Arc<RwLock<HashMap<Uuid, ChallengeRecord>>>,
     auth_codes: Arc<RwLock<HashMap<String, AuthCodeRecord>>>,
+    rate_limiter: RateLimiter,
     http: Client,
     resolver_base_url: String,
     challenge_ttl_seconds: i64,
@@ -68,15 +70,65 @@ impl AppState {
         resolver_base_url: String,
         challenge_ttl_seconds: i64,
         auth_code_ttl_seconds: i64,
+        rate_limit_window_seconds: i64,
+        rate_limit_max_requests: u32,
     ) -> Self {
         Self {
             challenges: Arc::new(RwLock::new(HashMap::new())),
             auth_codes: Arc::new(RwLock::new(HashMap::new())),
+            rate_limiter: RateLimiter::new(rate_limit_window_seconds, rate_limit_max_requests),
             http: Client::new(),
             resolver_base_url,
             challenge_ttl_seconds,
             auth_code_ttl_seconds,
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RateLimiter {
+    entries: Arc<RwLock<HashMap<String, RateLimitEntry>>>,
+    window_seconds: i64,
+    max_requests: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RateLimitEntry {
+    window_start: chrono::DateTime<Utc>,
+    count: u32,
+}
+
+impl RateLimiter {
+    fn new(window_seconds: i64, max_requests: u32) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            window_seconds,
+            max_requests,
+        }
+    }
+
+    async fn allow(&self, key: &str) -> bool {
+        let now = Utc::now();
+        let mut entries = self.entries.write().await;
+        let entry = entries
+            .entry(key.to_string())
+            .or_insert_with(|| RateLimitEntry {
+                window_start: now,
+                count: 0,
+            });
+
+        let elapsed = (now - entry.window_start).num_seconds();
+        if elapsed >= self.window_seconds {
+            entry.window_start = now;
+            entry.count = 0;
+        }
+
+        if entry.count >= self.max_requests {
+            return false;
+        }
+
+        entry.count += 1;
+        true
     }
 }
 
@@ -113,6 +165,8 @@ struct ResolverVerificationMethod {
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
 const DEFAULT_AUTH_CODE_TTL_SECONDS: i64 = 120;
+const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
+const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
 
 #[tokio::main]
 async fn main() {
@@ -133,14 +187,53 @@ async fn main() {
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(DEFAULT_AUTH_CODE_TTL_SECONDS);
+    let rate_limit_window_seconds = std::env::var("RATE_LIMIT_WINDOW_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_RATE_LIMIT_WINDOW_SECONDS)
+        .max(1);
+    let rate_limit_max_requests = std::env::var("RATE_LIMIT_MAX_REQUESTS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_RATE_LIMIT_MAX_REQUESTS)
+        .max(1);
 
     let state = AppState::new(
         resolver_base_url.clone(),
         challenge_ttl_seconds,
         auth_code_ttl_seconds,
+        rate_limit_window_seconds,
+        rate_limit_max_requests,
+    );
+    let app = build_app(state.clone());
+
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(8082);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    info!(
+        %addr,
+        resolver_base_url = resolver_base_url,
+        challenge_ttl_seconds = challenge_ttl_seconds,
+        auth_code_ttl_seconds = auth_code_ttl_seconds,
+        rate_limit_window_seconds = rate_limit_window_seconds,
+        rate_limit_max_requests = rate_limit_max_requests,
+        "starting oidc bridge service"
     );
 
-    let app = Router::new()
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind oidc bridge listener");
+
+    axum::serve(listener, app)
+        .await
+        .expect("run oidc bridge service");
+}
+
+fn build_app(state: AppState) -> Router {
+    Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route(
@@ -155,6 +248,10 @@ async fn main() {
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
         .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
                 let request_id = request
@@ -172,29 +269,7 @@ async fn main() {
                 )
             }),
         )
-        .with_state(state.clone());
-
-    let port = std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(8082);
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    info!(
-        %addr,
-        resolver_base_url = resolver_base_url,
-        challenge_ttl_seconds = challenge_ttl_seconds,
-        auth_code_ttl_seconds = auth_code_ttl_seconds,
-        "starting oidc bridge service"
-    );
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("bind oidc bridge listener");
-
-    axum::serve(listener, app)
-        .await
-        .expect("run oidc bridge service");
+        .with_state(state)
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -211,8 +286,42 @@ async fn readyz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "authCodeStoreSize": auth_code_count,
         "challengeTtlSeconds": state.challenge_ttl_seconds,
         "authCodeTtlSeconds": state.auth_code_ttl_seconds,
+        "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
+        "rateLimitMaxRequests": state.rate_limiter.max_requests,
         "resolverBaseUrl": state.resolver_base_url
     }))
+}
+
+async fn rate_limit_middleware(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let method = request.method().clone();
+    let scope = rate_limit_scope(&method, &path);
+
+    if let Some(scope) = scope {
+        let identity = rate_limit_identity(request.headers());
+        let key = format!("{scope}:{identity}");
+        if !state.rate_limiter.allow(&key).await {
+            warn!(
+                event = "abuse_control_decision",
+                result = "rejected",
+                reason = "rate_limit_exceeded",
+                scope = scope,
+                identity = %identity,
+                "request rejected by rate limiter"
+            );
+            return ApiError::TooManyRequests(format!(
+                "rate limit exceeded for {scope}; retry in {} seconds",
+                state.rate_limiter.window_seconds
+            ))
+            .into_response();
+        }
+    }
+
+    next.run(request).await
 }
 
 async fn openid_configuration() -> Json<serde_json::Value> {
@@ -899,11 +1008,47 @@ fn log_token_decision(result: &str, reason: &str, client_id: &str, did: Option<&
     }
 }
 
+fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
+    match (method.as_str(), path) {
+        (_, "/healthz")
+        | (_, "/readyz")
+        | (_, "/.well-known/openid-configuration")
+        | (_, "/jwks.json") => None,
+        ("GET", "/authorize") => Some("authorize"),
+        ("POST", "/token") => Some("token_exchange"),
+        ("POST", "/did/challenge") => Some("did_challenge"),
+        ("POST", "/did/verify") => Some("did_verify"),
+        _ => None,
+    }
+}
+
+fn rate_limit_identity(headers: &axum::http::HeaderMap) -> String {
+    for header in ["x-forwarded-for", "x-real-ip"] {
+        let value = headers
+            .get(header)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .trim();
+        if !value.is_empty() {
+            return value
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|candidate| !candidate.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
+        }
+    }
+
+    "unknown".to_string()
+}
+
 #[derive(Debug)]
 enum ApiError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    TooManyRequests(String),
     Upstream(String),
 }
 
@@ -913,6 +1058,7 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
             ApiError::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
         };
 
@@ -958,7 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn authorize_rejects_unsupported_response_type() {
-        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120);
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
         let error = authorize(
             State(state),
             Query(AuthorizeQuery {
@@ -986,7 +1132,7 @@ mod tests {
 
     #[tokio::test]
     async fn authorize_redirects_with_code_and_state() {
-        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120);
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
         let code = "auth-code-123";
         state.auth_codes.write().await.insert(
             code.to_string(),
@@ -1055,7 +1201,13 @@ mod tests {
         });
 
         let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload).await;
-        let state = AppState::new(resolver_base_url, DEFAULT_CHALLENGE_TTL_SECONDS, 120);
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
 
         let challenge_response = create_challenge(
             State(state.clone()),
@@ -1123,6 +1275,8 @@ mod tests {
         let state = AppState::new(
             "http://127.0.0.1:1".to_string(),
             DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
             120,
         );
 
@@ -1216,7 +1370,13 @@ mod tests {
         });
 
         let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload).await;
-        let state = AppState::new(resolver_base_url, DEFAULT_CHALLENGE_TTL_SECONDS, 120);
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
 
         let challenge_response = create_challenge(
             State(state.clone()),
@@ -1272,7 +1432,7 @@ mod tests {
 
     #[tokio::test]
     async fn token_exchange_rejects_expired_authorization_code() {
-        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120);
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
         state.auth_codes.write().await.insert(
             "expired-code".to_string(),
             AuthCodeRecord {
@@ -1306,6 +1466,187 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn security_signature_substitution_is_rejected() {
+        let did = "did:dtg:dev:substitute";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[3u8; 32]);
+        let attacker_signing_key = SigningKey::from_bytes(&[4u8; 32]);
+
+        let resolver_payload = json!({
+            "document": {
+                "id": did,
+                "verificationMethod": [{
+                    "id": verification_method_id,
+                    "keyType": "ed25519",
+                    "publicKeyMultibase": multibase::encode(
+                        multibase::Base::Base58Btc,
+                        resolver_signing_key.verifying_key().to_bytes()
+                    )
+                }]
+            },
+            "metadata": {
+                "deactivated": false
+            }
+        });
+
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload).await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
+
+        let challenge = create_challenge(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: None,
+                redirect_uri: None,
+                state: None,
+                scope: None,
+                nonce: None,
+            }),
+        )
+        .await
+        .expect("challenge creation")
+        .0;
+
+        let attacker_signature = attacker_signing_key.sign(challenge.message.as_bytes());
+        let signature_base64 =
+            base64::engine::general_purpose::STANDARD.encode(attacker_signature.to_bytes());
+        let verify_response = verify_challenge(
+            State(state),
+            Json(VerifyRequest {
+                challenge_id: challenge.challenge_id,
+                did: did.to_string(),
+                signature_base64,
+                verification_method_id,
+            }),
+        )
+        .await
+        .expect("verification should return result")
+        .0;
+
+        assert!(!verify_response.valid);
+        assert!(verify_response.authorization_code.is_none());
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn security_nonce_replay_is_rejected() {
+        let did = "did:dtg:dev:replay";
+        let verification_method_id = format!("{did}#key-1");
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let resolver_payload = json!({
+            "document": {
+                "id": did,
+                "verificationMethod": [{
+                    "id": verification_method_id,
+                    "keyType": "ed25519",
+                    "publicKeyMultibase": multibase::encode(
+                        multibase::Base::Base58Btc,
+                        signing_key.verifying_key().to_bytes()
+                    )
+                }]
+            },
+            "metadata": {
+                "deactivated": false
+            }
+        });
+
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload).await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
+
+        let challenge = create_challenge(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: None,
+                redirect_uri: None,
+                state: None,
+                scope: None,
+                nonce: None,
+            }),
+        )
+        .await
+        .expect("challenge creation")
+        .0;
+
+        let signature = signing_key.sign(challenge.message.as_bytes());
+        let signature_base64 =
+            base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+        let request = VerifyRequest {
+            challenge_id: challenge.challenge_id,
+            did: did.to_string(),
+            signature_base64,
+            verification_method_id,
+        };
+
+        let first = verify_challenge(State(state.clone()), Json(request.clone()))
+            .await
+            .expect("first verification succeeds")
+            .0;
+        assert!(first.valid);
+
+        let replay = verify_challenge(State(state), Json(request))
+            .await
+            .expect_err("replay must be rejected");
+        assert!(matches!(replay, ApiError::Conflict(_)));
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn security_rate_limit_blocks_repeated_challenge_requests() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 1);
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+        let payload = ChallengeRequest {
+            did: "did:dtg:dev:limited".to_string(),
+            client_id: "wallet-ui".to_string(),
+            domain: "wallet.local".to_string(),
+            audience: None,
+            redirect_uri: None,
+            state: None,
+            scope: None,
+            nonce: None,
+        };
+
+        let first = client
+            .post(format!("{base_url}/did/challenge"))
+            .header("x-forwarded-for", "203.0.113.5")
+            .json(&payload)
+            .send()
+            .await
+            .expect("first request");
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = client
+            .post(format!("{base_url}/did/challenge"))
+            .header("x-forwarded-for", "203.0.113.5")
+            .json(&payload)
+            .send()
+            .await
+            .expect("second request");
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: ErrorResponse = second.json().await.expect("rate limit body");
+        assert_eq!(body.code, "429");
+
+        handle.abort();
+    }
+
     async fn spawn_resolver_stub(
         response_payload: serde_json::Value,
     ) -> (String, tokio::task::JoinHandle<()>) {
@@ -1329,6 +1670,20 @@ mod tests {
             axum::serve(listener, app)
                 .await
                 .expect("resolver stub should run");
+        });
+
+        (format!("http://{}", addr), handle)
+    }
+
+    async fn spawn_test_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test server should run");
         });
 
         (format!("http://{}", addr), handle)
