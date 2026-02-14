@@ -5,6 +5,7 @@ This runbook defines the deterministic local workflow for bootstrapping the pinn
 ## Scope
 
 - Bootstrap and pin `chain/parachain-template` to a known commit.
+- Apply tracked project overlay (`chain/overlays/parachain-template`) after pinning.
 - Verify runtime Wasm artifact path.
 - Start/stop/reset local devnet profiles.
 - Validate finalized heads through JSON-RPC.
@@ -78,8 +79,15 @@ Expected result:
 
 - Template exists at `chain/parachain-template`.
 - Template is pinned to commit `ab8a5f2c78653ffcc0b5b1a0e752a6ee49087b6a`.
+- Overlay is applied from `chain/overlays/parachain-template` (unless explicitly disabled).
 - Runtime Wasm artifact exists at:
   - `chain/parachain-template/target/release/wbuild/parachain-template-runtime/parachain_template_runtime.wasm`
+
+To skip applying the overlay:
+
+```bash
+PARACHAIN_TEMPLATE_APPLY_OVERLAY=false ./scripts/bootstrap_parachain_template.sh
+```
 
 ## Local Devnet Lifecycle
 

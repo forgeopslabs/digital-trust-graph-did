@@ -25,8 +25,6 @@ flowchart LR
     NODE[Polkadot SDK Node]
     RT[Runtime Wasm]
     PDID[pallet_did]
-    POPS[pallet_did_ops]
-    PFEES[pallet_did_fees]
   end
 
   W --> TSDK
@@ -41,8 +39,6 @@ flowchart LR
   OIDC --> NODE
   VC --> NODE
   NODE --> RT --> PDID
-  RT --> POPS
-  RT --> PFEES
 ```
 
 ## Service Layout
@@ -55,9 +51,10 @@ flowchart LR
 
 ## Chain Integration Status
 
-- Runtime-level pallet integration is staged via bootstrap runbook and scripts.
-- Service/domain logic already enforces lifecycle/version semantics required for chain extrinsics.
-- Runtime simulation with dispatch handlers and storage/event model is implemented in `crates/did-runtime`.
+- `pallet_did` implementation is now tracked as a reproducible overlay under `chain/overlays/parachain-template/pallets/did`.
+- Runtime wiring changes are tracked under `chain/overlays/parachain-template/runtime`.
+- Bootstrap applies overlays automatically via `scripts/apply_parachain_overlay.sh`.
+- Runtime simulation with dispatch handlers and storage/event model remains available in `crates/did-runtime` for non-chain test paths.
 
 ## Security References
 
