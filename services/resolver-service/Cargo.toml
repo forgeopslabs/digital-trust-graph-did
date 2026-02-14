@@ -9,6 +9,7 @@ authors.workspace = true
 axum.workspace = true
 chrono.workspace = true
 did-api-types = { path = "../../crates/did-api-types" }
+did-core = { path = "../../crates/did-core" }
 did-resolver = { path = "../../crates/did-resolver" }
 did-runtime = { path = "../../crates/did-runtime" }
 serde.workspace = true

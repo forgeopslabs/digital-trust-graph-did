@@ -132,6 +132,8 @@ async fn ensure_did(
     let request = CreateDidRequest {
         did: did.to_string(),
         controller: Some(did.to_string()),
+        controllers: vec![],
+        also_known_as: vec![],
         verification_method: vec![VerificationMethod {
             id: method_id.to_string(),
             controller: did.to_string(),
@@ -140,6 +142,9 @@ async fn ensure_did(
         }],
         authentication: vec![method_id.to_string()],
         assertion_method: vec![method_id.to_string()],
+        key_agreement: vec![],
+        capability_invocation: vec![],
+        capability_delegation: vec![],
         service: vec![],
         recovery_commitment: Some("perf-recovery-commitment".to_string()),
         actor: did.to_string(),

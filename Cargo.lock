@@ -1986,6 +1986,7 @@ dependencies = [
  "axum",
  "chrono",
  "did-api-types",
+ "did-core",
  "did-resolver",
  "did-runtime",
  "reqwest",

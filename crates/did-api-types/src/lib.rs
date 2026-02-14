@@ -9,9 +9,19 @@ use uuid::Uuid;
 pub struct CreateDidRequest {
     pub did: String,
     pub controller: Option<String>,
+    #[serde(default)]
+    pub controllers: Vec<String>,
+    #[serde(default)]
+    pub also_known_as: Vec<String>,
     pub verification_method: Vec<VerificationMethod>,
     pub authentication: Vec<String>,
     pub assertion_method: Vec<String>,
+    #[serde(default)]
+    pub key_agreement: Vec<String>,
+    #[serde(default)]
+    pub capability_invocation: Vec<String>,
+    #[serde(default)]
+    pub capability_delegation: Vec<String>,
     pub service: Vec<ServiceEndpoint>,
     pub recovery_commitment: Option<String>,
     pub actor: String,
@@ -47,6 +57,17 @@ pub struct RecoverDidRequest {
     pub replacement_methods: Vec<VerificationMethod>,
     pub authentication: Vec<String>,
     pub assertion_method: Vec<String>,
+    #[serde(default)]
+    pub key_agreement: Vec<String>,
+    #[serde(default)]
+    pub capability_invocation: Vec<String>,
+    #[serde(default)]
+    pub capability_delegation: Vec<String>,
+    #[serde(default)]
+    pub also_known_as: Vec<String>,
+    pub controller: Option<String>,
+    #[serde(default)]
+    pub controllers: Vec<String>,
     pub prev_version: u64,
     pub recovery_proof: String,
     pub actor: String,

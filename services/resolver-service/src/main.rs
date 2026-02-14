@@ -13,12 +13,13 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, ErrorResponse, RecoverDidRequest, RotateKeyRequest,
     UpdateDidRequest,
 };
+use did_core::validate_did;
 use did_resolver::{
     InMemoryDidStore, ResolverEngine, ResolverError, RuntimeResolverEngine, StoreError,
 };
 use did_runtime::{DidRuntime, RuntimeErrorCode};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tower_http::{
     cors::CorsLayer,
@@ -179,6 +180,8 @@ fn build_app(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/v1/dids", post(create_did))
         .route("/v1/dids/{did}", get(resolve_did).patch(update_did))
+        .route("/v1/identifiers/{did}", get(resolve_did_envelope))
+        .route("/v1/dereference", get(dereference_did_url))
         .route("/v1/dids/{did}/history", get(get_history))
         .route("/v1/dids/{did}/rotate-key", post(rotate_key))
         .route("/v1/dids/{did}/deactivate", post(deactivate_did))
@@ -298,20 +301,7 @@ async fn resolve_did(
     Path(did): Path<String>,
     Query(query): Query<BlockQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let resolution = match &state.backend {
-        ResolverBackend::InMemory(engine) => {
-            if query.at_block.is_some() {
-                return Err(ApiError::BadRequest(
-                    "atBlock is supported only with runtime backend".to_string(),
-                ));
-            }
-            engine.resolve(&did).await.map_err(ApiError::from)?
-        }
-        ResolverBackend::Runtime(engine) => engine
-            .resolve(&did, query.at_block)
-            .await
-            .map_err(ApiError::from)?,
-    };
+    let resolution = resolve_with_backend(&state, &did, query.at_block).await?;
 
     let Some(resolution) = resolution else {
         return Err(ApiError::NotFound(format!("did not found: {did}")));
@@ -320,6 +310,295 @@ async fn resolve_did(
     Ok(Json(
         json!({ "document": resolution.document, "metadata": resolution.metadata }),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DereferenceQuery {
+    did_url: String,
+    #[serde(default)]
+    at_block: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DidResolutionEnvelope {
+    did_document: Option<did_core::DidDocument>,
+    did_resolution_metadata: DidResolutionMetadataEnvelope,
+    did_document_metadata: DidDocumentMetadataEnvelope,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DidResolutionMetadataEnvelope {
+    content_type: Option<String>,
+    error: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DidDocumentMetadataEnvelope {
+    version_id: Option<String>,
+    deactivated: Option<bool>,
+    created: Option<chrono::DateTime<Utc>>,
+    updated: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DidDereferencingEnvelope {
+    dereferencing_metadata: DidResolutionMetadataEnvelope,
+    content_stream: Option<Value>,
+    content_metadata: Value,
+}
+
+async fn resolve_did_envelope(
+    State(state): State<AppState>,
+    Path(did): Path<String>,
+    Query(query): Query<BlockQuery>,
+) -> Response {
+    if validate_did(&did).is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(resolution_error_envelope("invalid-did", "invalid did")),
+        )
+            .into_response();
+    }
+
+    let resolution = match resolve_with_backend(&state, &did, query.at_block).await {
+        Ok(result) => result,
+        Err(ApiError::BadRequest(message)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(resolution_error_envelope("invalid-did", &message)),
+            )
+                .into_response();
+        }
+        Err(error) => return error.into_response(),
+    };
+
+    let Some(resolution) = resolution else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(resolution_error_envelope("not-found", "did not found")),
+        )
+            .into_response();
+    };
+
+    if resolution.metadata.deactivated {
+        let payload = DidResolutionEnvelope {
+            did_document: Some(resolution.document.clone()),
+            did_resolution_metadata: DidResolutionMetadataEnvelope {
+                content_type: Some("application/did+json".to_string()),
+                error: Some("deactivated".to_string()),
+                message: Some("did is deactivated".to_string()),
+            },
+            did_document_metadata: DidDocumentMetadataEnvelope {
+                version_id: Some(resolution.metadata.version.to_string()),
+                deactivated: Some(true),
+                created: Some(resolution.document.created_at),
+                updated: Some(resolution.document.updated_at),
+            },
+        };
+        return (StatusCode::GONE, Json(payload)).into_response();
+    }
+
+    let payload = DidResolutionEnvelope {
+        did_document: Some(resolution.document.clone()),
+        did_resolution_metadata: DidResolutionMetadataEnvelope {
+            content_type: Some("application/did+json".to_string()),
+            error: None,
+            message: None,
+        },
+        did_document_metadata: DidDocumentMetadataEnvelope {
+            version_id: Some(resolution.metadata.version.to_string()),
+            deactivated: Some(resolution.metadata.deactivated),
+            created: Some(resolution.document.created_at),
+            updated: Some(resolution.document.updated_at),
+        },
+    };
+
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
+async fn dereference_did_url(
+    State(state): State<AppState>,
+    Query(query): Query<DereferenceQuery>,
+) -> Response {
+    let parsed = match parse_did_url(&query.did_url) {
+        Ok(value) => value,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(DidDereferencingEnvelope {
+                    dereferencing_metadata: DidResolutionMetadataEnvelope {
+                        content_type: None,
+                        error: Some("invalid-did-url".to_string()),
+                        message: Some(message),
+                    },
+                    content_stream: None,
+                    content_metadata: json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let resolution = match resolve_with_backend(&state, &parsed.did, query.at_block).await {
+        Ok(result) => result,
+        Err(error) => return error.into_response(),
+    };
+    let Some(resolution) = resolution else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(DidDereferencingEnvelope {
+                dereferencing_metadata: DidResolutionMetadataEnvelope {
+                    content_type: None,
+                    error: Some("not-found".to_string()),
+                    message: Some("did not found".to_string()),
+                },
+                content_stream: None,
+                content_metadata: json!({}),
+            }),
+        )
+            .into_response();
+    };
+
+    if resolution.metadata.deactivated {
+        return (
+            StatusCode::GONE,
+            Json(DidDereferencingEnvelope {
+                dereferencing_metadata: DidResolutionMetadataEnvelope {
+                    content_type: None,
+                    error: Some("deactivated".to_string()),
+                    message: Some("did is deactivated".to_string()),
+                },
+                content_stream: None,
+                content_metadata: json!({}),
+            }),
+        )
+            .into_response();
+    }
+
+    let content = if let Some(fragment) = parsed.fragment {
+        let absolute_id = format!("{}#{fragment}", parsed.did);
+        if let Some(method) = resolution
+            .document
+            .verification_method
+            .iter()
+            .find(|item| item.id == absolute_id)
+        {
+            Some(json!(method))
+        } else if let Some(service) = resolution
+            .document
+            .service
+            .iter()
+            .find(|item| item.id == absolute_id)
+        {
+            Some(json!(service))
+        } else {
+            None
+        }
+    } else {
+        Some(json!(resolution.document))
+    };
+
+    let Some(content_stream) = content else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(DidDereferencingEnvelope {
+                dereferencing_metadata: DidResolutionMetadataEnvelope {
+                    content_type: None,
+                    error: Some("not-found".to_string()),
+                    message: Some("dereference target not found".to_string()),
+                },
+                content_stream: None,
+                content_metadata: json!({}),
+            }),
+        )
+            .into_response();
+    };
+
+    (
+        StatusCode::OK,
+        Json(DidDereferencingEnvelope {
+            dereferencing_metadata: DidResolutionMetadataEnvelope {
+                content_type: Some("application/did+json".to_string()),
+                error: None,
+                message: None,
+            },
+            content_stream: Some(content_stream),
+            content_metadata: json!({}),
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Debug)]
+struct ParsedDidUrl {
+    did: String,
+    fragment: Option<String>,
+}
+
+fn parse_did_url(value: &str) -> Result<ParsedDidUrl, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("didUrl must not be empty".to_string());
+    }
+    let (did, fragment) = match trimmed.split_once('#') {
+        Some((did, fragment)) => {
+            if fragment.trim().is_empty() {
+                return Err("didUrl fragment must not be empty".to_string());
+            }
+            (did, Some(fragment.to_string()))
+        }
+        None => (trimmed, None),
+    };
+    if validate_did(did).is_err() {
+        return Err("didUrl must include a valid did:dtg identifier".to_string());
+    }
+    Ok(ParsedDidUrl {
+        did: did.to_string(),
+        fragment,
+    })
+}
+
+fn resolution_error_envelope(error: &str, message: &str) -> DidResolutionEnvelope {
+    DidResolutionEnvelope {
+        did_document: None,
+        did_resolution_metadata: DidResolutionMetadataEnvelope {
+            content_type: None,
+            error: Some(error.to_string()),
+            message: Some(message.to_string()),
+        },
+        did_document_metadata: DidDocumentMetadataEnvelope {
+            version_id: None,
+            deactivated: None,
+            created: None,
+            updated: None,
+        },
+    }
+}
+
+async fn resolve_with_backend(
+    state: &AppState,
+    did: &str,
+    at_block: Option<u64>,
+) -> Result<Option<did_resolver::ResolutionResult>, ApiError> {
+    match &state.backend {
+        ResolverBackend::InMemory(engine) => {
+            if at_block.is_some() {
+                return Err(ApiError::BadRequest(
+                    "atBlock is supported only with runtime backend".to_string(),
+                ));
+            }
+            engine.resolve(did).await.map_err(ApiError::from)
+        }
+        ResolverBackend::Runtime(engine) => {
+            engine.resolve(did, at_block).await.map_err(ApiError::from)
+        }
+    }
 }
 
 async fn get_history(
@@ -582,6 +861,180 @@ mod tests {
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         let body: ErrorResponse = second.json().await.expect("rate limit response");
         assert_eq!(body.code, "429");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn resolution_envelope_and_dereference_return_expected_shapes() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+        let did = "did:dtg:dev:resolver-e2e";
+
+        let create = client
+            .post(format!("{base_url}/v1/dids"))
+            .json(&create_request_payload(did))
+            .send()
+            .await
+            .expect("create did request");
+        assert_eq!(create.status(), StatusCode::OK);
+
+        let envelope = client
+            .get(format!("{base_url}/v1/identifiers/{did}"))
+            .send()
+            .await
+            .expect("resolve envelope request");
+        assert_eq!(envelope.status(), StatusCode::OK);
+        let envelope_body: serde_json::Value = envelope.json().await.expect("envelope body");
+        assert_eq!(envelope_body["didDocument"]["id"], json!(did));
+        assert_eq!(
+            envelope_body["didResolutionMetadata"]["contentType"],
+            json!("application/did+json")
+        );
+        assert_eq!(
+            envelope_body["didResolutionMetadata"]["error"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            envelope_body["didDocumentMetadata"]["versionId"],
+            json!("1")
+        );
+
+        let dereference = client
+            .get(format!("{base_url}/v1/dereference"))
+            .query(&[("didUrl", format!("{did}#key-1"))])
+            .send()
+            .await
+            .expect("dereference request");
+        assert_eq!(dereference.status(), StatusCode::OK);
+        let dereference_body: serde_json::Value = dereference.json().await.expect("dereference");
+        assert_eq!(
+            dereference_body["contentStream"]["id"],
+            json!(format!("{did}#key-1"))
+        );
+
+        let missing_fragment = client
+            .get(format!("{base_url}/v1/dereference"))
+            .query(&[("didUrl", format!("{did}#missing"))])
+            .send()
+            .await
+            .expect("missing fragment request");
+        assert_eq!(missing_fragment.status(), StatusCode::NOT_FOUND);
+        let missing_body: serde_json::Value = missing_fragment
+            .json()
+            .await
+            .expect("missing fragment body");
+        assert_eq!(
+            missing_body["dereferencingMetadata"]["error"],
+            json!("not-found")
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn resolution_envelope_maps_invalid_not_found_and_deactivated_errors() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+
+        let invalid_did = client
+            .get(format!("{base_url}/v1/identifiers/not-a-did"))
+            .send()
+            .await
+            .expect("invalid did request");
+        assert_eq!(invalid_did.status(), StatusCode::BAD_REQUEST);
+        let invalid_did_body: serde_json::Value = invalid_did.json().await.expect("invalid body");
+        assert_eq!(
+            invalid_did_body["didResolutionMetadata"]["error"],
+            json!("invalid-did")
+        );
+
+        let missing_did = client
+            .get(format!("{base_url}/v1/identifiers/did:dtg:dev:missing"))
+            .send()
+            .await
+            .expect("missing did request");
+        assert_eq!(missing_did.status(), StatusCode::NOT_FOUND);
+        let missing_did_body: serde_json::Value = missing_did.json().await.expect("missing body");
+        assert_eq!(
+            missing_did_body["didResolutionMetadata"]["error"],
+            json!("not-found")
+        );
+
+        let invalid_did_url = client
+            .get(format!("{base_url}/v1/dereference"))
+            .query(&[("didUrl", "not-a-did#key-1")])
+            .send()
+            .await
+            .expect("invalid didUrl request");
+        assert_eq!(invalid_did_url.status(), StatusCode::BAD_REQUEST);
+        let invalid_did_url_body: serde_json::Value =
+            invalid_did_url.json().await.expect("invalid didUrl body");
+        assert_eq!(
+            invalid_did_url_body["dereferencingMetadata"]["error"],
+            json!("invalid-did-url")
+        );
+
+        let did = "did:dtg:dev:deactivated";
+        let create = client
+            .post(format!("{base_url}/v1/dids"))
+            .json(&create_request_payload(did))
+            .send()
+            .await
+            .expect("create deactivated did");
+        assert_eq!(create.status(), StatusCode::OK);
+
+        let deactivate = client
+            .post(format!("{base_url}/v1/dids/{did}/deactivate"))
+            .json(&json!({
+                "prevVersion": 1,
+                "actor": "did:dtg:actor:tester"
+            }))
+            .send()
+            .await
+            .expect("deactivate did");
+        assert_eq!(deactivate.status(), StatusCode::OK);
+
+        let deactivated_envelope = client
+            .get(format!("{base_url}/v1/identifiers/{did}"))
+            .send()
+            .await
+            .expect("deactivated envelope");
+        assert_eq!(deactivated_envelope.status(), StatusCode::GONE);
+        let deactivated_envelope_body: serde_json::Value = deactivated_envelope
+            .json()
+            .await
+            .expect("deactivated envelope body");
+        assert_eq!(
+            deactivated_envelope_body["didResolutionMetadata"]["error"],
+            json!("deactivated")
+        );
+
+        let deactivated_dereference = client
+            .get(format!("{base_url}/v1/dereference"))
+            .query(&[("didUrl", format!("{did}#key-1"))])
+            .send()
+            .await
+            .expect("deactivated dereference");
+        assert_eq!(deactivated_dereference.status(), StatusCode::GONE);
+        let deactivated_dereference_body: serde_json::Value = deactivated_dereference
+            .json()
+            .await
+            .expect("deactivated dereference body");
+        assert_eq!(
+            deactivated_dereference_body["dereferencingMetadata"]["error"],
+            json!("deactivated")
+        );
 
         handle.abort();
     }

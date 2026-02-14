@@ -33,9 +33,19 @@ pub struct ServiceEndpoint {
 pub struct DidDocument {
     pub id: String,
     pub controller: Option<String>,
+    #[serde(default)]
+    pub controllers: Vec<String>,
+    #[serde(default)]
+    pub also_known_as: Vec<String>,
     pub verification_method: Vec<VerificationMethod>,
     pub authentication: Vec<String>,
     pub assertion_method: Vec<String>,
+    #[serde(default)]
+    pub key_agreement: Vec<String>,
+    #[serde(default)]
+    pub capability_invocation: Vec<String>,
+    #[serde(default)]
+    pub capability_delegation: Vec<String>,
     pub service: Vec<ServiceEndpoint>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -68,6 +78,10 @@ pub struct DidEvent {
 #[serde(rename_all = "camelCase")]
 pub struct DidPatch {
     pub controller: Option<Option<String>>,
+    pub add_controllers: Vec<String>,
+    pub remove_controllers: Vec<String>,
+    pub add_also_known_as: Vec<String>,
+    pub remove_also_known_as: Vec<String>,
     pub add_verification_methods: Vec<VerificationMethod>,
     pub remove_verification_method_ids: Vec<String>,
     pub add_services: Vec<ServiceEndpoint>,
@@ -76,6 +90,12 @@ pub struct DidPatch {
     pub remove_authentication: Vec<String>,
     pub add_assertion_methods: Vec<String>,
     pub remove_assertion_methods: Vec<String>,
+    pub add_key_agreement: Vec<String>,
+    pub remove_key_agreement: Vec<String>,
+    pub add_capability_invocation: Vec<String>,
+    pub remove_capability_invocation: Vec<String>,
+    pub add_capability_delegation: Vec<String>,
+    pub remove_capability_delegation: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,9 +110,19 @@ pub struct DidRecord {
 pub struct CreateDidInput {
     pub did: String,
     pub controller: Option<String>,
+    #[serde(default)]
+    pub controllers: Vec<String>,
+    #[serde(default)]
+    pub also_known_as: Vec<String>,
     pub verification_method: Vec<VerificationMethod>,
     pub authentication: Vec<String>,
     pub assertion_method: Vec<String>,
+    #[serde(default)]
+    pub key_agreement: Vec<String>,
+    #[serde(default)]
+    pub capability_invocation: Vec<String>,
+    #[serde(default)]
+    pub capability_delegation: Vec<String>,
     pub service: Vec<ServiceEndpoint>,
     pub recovery_commitment: Option<String>,
     pub actor: String,
@@ -104,6 +134,12 @@ pub enum DidError {
     InvalidDid(String),
     #[error("controller must be a valid DID if present")]
     InvalidController,
+    #[error("alsoKnownAs entry must be a valid URI: {0}")]
+    InvalidAlsoKnownAs(String),
+    #[error("invalid verification relationship reference in {field}: {reference}")]
+    InvalidRelationshipReference { field: String, reference: String },
+    #[error("invalid verification method id: {0}")]
+    InvalidVerificationMethodId(String),
     #[error("at least one verification method is required")]
     EmptyVerificationMethods,
     #[error("duplicate verification method id: {0}")]
@@ -127,9 +163,14 @@ impl DidRecord {
         let CreateDidInput {
             did,
             controller,
+            controllers,
+            also_known_as,
             verification_method,
             authentication,
             assertion_method,
+            key_agreement,
+            capability_invocation,
+            capability_delegation,
             service,
             recovery_commitment,
             actor,
@@ -144,14 +185,20 @@ impl DidRecord {
         }
         ensure_unique_methods(&verification_method)?;
         ensure_unique_services(&service)?;
+        validate_verification_methods(&verification_method)?;
 
         let now = Utc::now();
-        let document = DidDocument {
+        let mut document = DidDocument {
             id: did,
             controller,
+            controllers,
+            also_known_as,
             verification_method,
             authentication,
             assertion_method,
+            key_agreement,
+            capability_invocation,
+            capability_delegation,
             service,
             created_at: now,
             updated_at: now,
@@ -159,6 +206,7 @@ impl DidRecord {
             deactivated: false,
             recovery_commitment,
         };
+        normalize_document(&mut document)?;
 
         Ok(Self {
             document,
@@ -187,6 +235,11 @@ impl DidRecord {
             }
             self.document.controller = controller;
         }
+        apply_list_patch(
+            &mut self.document.controllers,
+            patch.add_controllers,
+            patch.remove_controllers,
+        );
 
         for method in patch.remove_verification_method_ids {
             remove_by_id(&mut self.document.verification_method, &method, |item| {
@@ -198,6 +251,21 @@ impl DidRecord {
             self.document
                 .assertion_method
                 .retain(|entry| entry != &method);
+            remove_reference_from_relationships(
+                &mut self.document.key_agreement,
+                &self.document.id,
+                &method,
+            );
+            remove_reference_from_relationships(
+                &mut self.document.capability_invocation,
+                &self.document.id,
+                &method,
+            );
+            remove_reference_from_relationships(
+                &mut self.document.capability_delegation,
+                &self.document.id,
+                &method,
+            );
         }
 
         for method in patch.add_verification_methods {
@@ -238,9 +306,31 @@ impl DidRecord {
             patch.add_assertion_methods,
             patch.remove_assertion_methods,
         );
+        apply_list_patch(
+            &mut self.document.also_known_as,
+            patch.add_also_known_as,
+            patch.remove_also_known_as,
+        );
+        apply_list_patch(
+            &mut self.document.key_agreement,
+            patch.add_key_agreement,
+            patch.remove_key_agreement,
+        );
+        apply_list_patch(
+            &mut self.document.capability_invocation,
+            patch.add_capability_invocation,
+            patch.remove_capability_invocation,
+        );
+        apply_list_patch(
+            &mut self.document.capability_delegation,
+            patch.add_capability_delegation,
+            patch.remove_capability_delegation,
+        );
 
         ensure_unique_methods(&self.document.verification_method)?;
         ensure_unique_services(&self.document.service)?;
+        validate_verification_methods(&self.document.verification_method)?;
+        normalize_document(&mut self.document)?;
         self.bump(DidAction::Updated, actor, "did updated");
         Ok(())
     }
@@ -267,6 +357,21 @@ impl DidRecord {
         self.document
             .assertion_method
             .retain(|entry| entry != previous_key_id);
+        remove_reference_from_relationships(
+            &mut self.document.key_agreement,
+            &self.document.id,
+            previous_key_id,
+        );
+        remove_reference_from_relationships(
+            &mut self.document.capability_invocation,
+            &self.document.id,
+            previous_key_id,
+        );
+        remove_reference_from_relationships(
+            &mut self.document.capability_delegation,
+            &self.document.id,
+            previous_key_id,
+        );
 
         let replacement_id = replacement.id.clone();
         self.document.verification_method.push(replacement);
@@ -289,6 +394,8 @@ impl DidRecord {
         }
 
         ensure_unique_methods(&self.document.verification_method)?;
+        validate_verification_methods(&self.document.verification_method)?;
+        normalize_document(&mut self.document)?;
         self.bump(DidAction::KeyRotated, actor, "verification method rotated");
         Ok(())
     }
@@ -306,6 +413,12 @@ impl DidRecord {
         replacement_methods: Vec<VerificationMethod>,
         authentication: Vec<String>,
         assertion_method: Vec<String>,
+        key_agreement: Vec<String>,
+        capability_invocation: Vec<String>,
+        capability_delegation: Vec<String>,
+        also_known_as: Vec<String>,
+        controller: Option<String>,
+        controllers: Vec<String>,
         prev_version: u64,
         recovery_proof: &str,
         actor: String,
@@ -326,10 +439,78 @@ impl DidRecord {
         }
 
         ensure_unique_methods(&replacement_methods)?;
+        let recovered_method_ids: std::collections::BTreeSet<String> = replacement_methods
+            .iter()
+            .map(|method| method.id.clone())
+            .collect();
+        let key_agreement_was_supplied = !key_agreement.is_empty();
+        let capability_invocation_was_supplied = !capability_invocation.is_empty();
+        let capability_delegation_was_supplied = !capability_delegation.is_empty();
+        let mut next_key_agreement = if key_agreement_was_supplied {
+            key_agreement
+        } else {
+            self.document.key_agreement.clone()
+        };
+        let mut next_capability_invocation = if capability_invocation_was_supplied {
+            capability_invocation
+        } else {
+            self.document.capability_invocation.clone()
+        };
+        let mut next_capability_delegation = if capability_delegation_was_supplied {
+            capability_delegation
+        } else {
+            self.document.capability_delegation.clone()
+        };
+        let next_also_known_as = if also_known_as.is_empty() {
+            self.document.also_known_as.clone()
+        } else {
+            also_known_as
+        };
+        let controller_was_supplied = controller.is_some() || !controllers.is_empty();
+        let next_controller = if controller_was_supplied {
+            controller
+        } else {
+            self.document.controller.clone()
+        };
+        let next_controllers = if controller_was_supplied {
+            controllers
+        } else {
+            self.document.controllers.clone()
+        };
+        if !key_agreement_was_supplied {
+            retain_relationship_references(
+                &mut next_key_agreement,
+                &self.document.id,
+                &recovered_method_ids,
+            );
+        }
+        if !capability_invocation_was_supplied {
+            retain_relationship_references(
+                &mut next_capability_invocation,
+                &self.document.id,
+                &recovered_method_ids,
+            );
+        }
+        if !capability_delegation_was_supplied {
+            retain_relationship_references(
+                &mut next_capability_delegation,
+                &self.document.id,
+                &recovered_method_ids,
+            );
+        }
+
         self.document.verification_method = replacement_methods;
         self.document.authentication = authentication;
         self.document.assertion_method = assertion_method;
+        self.document.key_agreement = next_key_agreement;
+        self.document.capability_invocation = next_capability_invocation;
+        self.document.capability_delegation = next_capability_delegation;
+        self.document.also_known_as = next_also_known_as;
+        self.document.controller = next_controller;
+        self.document.controllers = next_controllers;
         self.document.deactivated = false;
+        validate_verification_methods(&self.document.verification_method)?;
+        normalize_document(&mut self.document)?;
         self.bump(DidAction::Recovered, actor, "did recovered");
         Ok(())
     }
@@ -386,6 +567,24 @@ fn ensure_unique_methods(methods: &[VerificationMethod]) -> Result<(), DidError>
     Ok(())
 }
 
+fn validate_verification_methods(methods: &[VerificationMethod]) -> Result<(), DidError> {
+    for method in methods {
+        if method.id.trim().is_empty() {
+            return Err(DidError::InvalidVerificationMethodId(method.id.clone()));
+        }
+        if let Some((did, fragment)) = method.id.split_once('#') {
+            validate_did(did)?;
+            if fragment.trim().is_empty() {
+                return Err(DidError::InvalidVerificationMethodId(method.id.clone()));
+            }
+        } else {
+            return Err(DidError::InvalidVerificationMethodId(method.id.clone()));
+        }
+        validate_did(&method.controller).map_err(|_| DidError::InvalidController)?;
+    }
+    Ok(())
+}
+
 fn ensure_unique_services(services: &[ServiceEndpoint]) -> Result<(), DidError> {
     let mut unique_ids = std::collections::BTreeSet::new();
     for service in services {
@@ -417,6 +616,180 @@ fn apply_list_patch(list: &mut Vec<String>, add: Vec<String>, remove: Vec<String
     for item in remove {
         list.retain(|entry| entry != &item);
     }
+    dedup_sort_strings(list);
+}
+
+fn remove_reference_from_relationships(list: &mut Vec<String>, did: &str, method_id: &str) {
+    list.retain(|entry| {
+        if entry == method_id {
+            return false;
+        }
+        if let Some(fragment) = entry.strip_prefix('#')
+            && method_id == format!("{did}#{fragment}")
+        {
+            return false;
+        }
+        true
+    });
+    dedup_sort_strings(list);
+}
+
+fn normalize_document(document: &mut DidDocument) -> Result<(), DidError> {
+    dedup_sort_strings(&mut document.controllers);
+    dedup_sort_strings(&mut document.also_known_as);
+    dedup_sort_strings(&mut document.authentication);
+    dedup_sort_strings(&mut document.assertion_method);
+    dedup_sort_strings(&mut document.key_agreement);
+    dedup_sort_strings(&mut document.capability_invocation);
+    dedup_sort_strings(&mut document.capability_delegation);
+
+    if let Some(controller) = document.controller.as_ref() {
+        validate_did(controller).map_err(|_| DidError::InvalidController)?;
+    }
+    for controller in &document.controllers {
+        validate_did(controller).map_err(|_| DidError::InvalidController)?;
+    }
+
+    if let Some(primary_controller) = document.controller.clone()
+        && !document
+            .controllers
+            .iter()
+            .any(|entry| entry == &primary_controller)
+    {
+        document.controllers.push(primary_controller);
+        dedup_sort_strings(&mut document.controllers);
+    }
+    if document.controller.is_none() && !document.controllers.is_empty() {
+        document.controller = document.controllers.first().cloned();
+    }
+    if document.controllers.is_empty() {
+        document.controller = None;
+    }
+
+    for entry in &document.also_known_as {
+        if Url::parse(entry).is_err() {
+            return Err(DidError::InvalidAlsoKnownAs(entry.clone()));
+        }
+    }
+
+    let method_ids: std::collections::BTreeSet<String> = document
+        .verification_method
+        .iter()
+        .map(|method| method.id.clone())
+        .collect();
+    validate_relationship_reference_list(
+        "authentication",
+        &document.id,
+        &document.authentication,
+        &method_ids,
+    )?;
+    validate_relationship_reference_list(
+        "assertionMethod",
+        &document.id,
+        &document.assertion_method,
+        &method_ids,
+    )?;
+    validate_relationship_reference_list(
+        "keyAgreement",
+        &document.id,
+        &document.key_agreement,
+        &method_ids,
+    )?;
+    validate_relationship_reference_list(
+        "capabilityInvocation",
+        &document.id,
+        &document.capability_invocation,
+        &method_ids,
+    )?;
+    validate_relationship_reference_list(
+        "capabilityDelegation",
+        &document.id,
+        &document.capability_delegation,
+        &method_ids,
+    )?;
+    Ok(())
+}
+
+fn validate_relationship_reference_list(
+    field: &str,
+    document_did: &str,
+    references: &[String],
+    method_ids: &std::collections::BTreeSet<String>,
+) -> Result<(), DidError> {
+    for reference in references {
+        let local_reference = normalize_reference(reference, document_did).map_err(|_| {
+            DidError::InvalidRelationshipReference {
+                field: field.to_string(),
+                reference: reference.clone(),
+            }
+        })?;
+
+        if let Some(local_reference) = local_reference
+            && !method_ids.contains(&local_reference)
+        {
+            return Err(DidError::NotFound(local_reference));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_reference(reference: &str, document_did: &str) -> Result<Option<String>, DidError> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return Err(DidError::InvalidRelationshipReference {
+            field: "reference".to_string(),
+            reference: reference.to_string(),
+        });
+    }
+
+    if let Some(fragment) = trimmed.strip_prefix('#') {
+        if fragment.trim().is_empty() {
+            return Err(DidError::InvalidRelationshipReference {
+                field: "reference".to_string(),
+                reference: reference.to_string(),
+            });
+        }
+        return Ok(Some(format!("{document_did}#{fragment}")));
+    }
+
+    if let Some((did, fragment)) = trimmed.split_once('#') {
+        validate_did(did)?;
+        if fragment.trim().is_empty() {
+            return Err(DidError::InvalidRelationshipReference {
+                field: "reference".to_string(),
+                reference: reference.to_string(),
+            });
+        }
+        if did == document_did {
+            return Ok(Some(trimmed.to_string()));
+        }
+        return Ok(None);
+    }
+
+    Err(DidError::InvalidRelationshipReference {
+        field: "reference".to_string(),
+        reference: reference.to_string(),
+    })
+}
+
+fn dedup_sort_strings(list: &mut Vec<String>) {
+    list.sort();
+    list.dedup();
+}
+
+fn retain_relationship_references(
+    references: &mut Vec<String>,
+    document_did: &str,
+    method_ids: &std::collections::BTreeSet<String>,
+) {
+    references.retain(
+        |reference| match normalize_reference(reference, document_did) {
+            Ok(Some(local_reference)) => method_ids.contains(&local_reference),
+            Ok(None) => true,
+            Err(_) => false,
+        },
+    );
+    dedup_sort_strings(references);
 }
 
 #[cfg(test)]
@@ -437,9 +810,14 @@ mod tests {
         let mut record = DidRecord::create(CreateDidInput {
             did: "did:dtg:dev:alice".to_string(),
             controller: None,
+            controllers: vec![],
+            also_known_as: vec![],
             verification_method: vec![sample_method("did:dtg:dev:alice#key-1")],
             authentication: vec!["did:dtg:dev:alice#key-1".to_string()],
             assertion_method: vec!["did:dtg:dev:alice#key-1".to_string()],
+            key_agreement: vec![],
+            capability_invocation: vec![],
+            capability_delegation: vec![],
             service: vec![],
             recovery_commitment: Some("recovery-secret".to_string()),
             actor: "alice".to_string(),
@@ -484,9 +862,14 @@ mod tests {
         let mut record = DidRecord::create(CreateDidInput {
             did: "did:dtg:dev:alice".to_string(),
             controller: None,
+            controllers: vec![],
+            also_known_as: vec![],
             verification_method: vec![sample_method("did:dtg:dev:alice#key-1")],
             authentication: vec![],
             assertion_method: vec![],
+            key_agreement: vec![],
+            capability_invocation: vec![],
+            capability_delegation: vec![],
             service: vec![],
             recovery_commitment: None,
             actor: "alice".to_string(),
@@ -511,9 +894,14 @@ mod tests {
         let mut record = DidRecord::create(CreateDidInput {
             did: "did:dtg:dev:alice".to_string(),
             controller: None,
+            controllers: vec![],
+            also_known_as: vec![],
             verification_method: vec![sample_method("did:dtg:dev:alice#key-1")],
             authentication: vec![],
             assertion_method: vec![],
+            key_agreement: vec![],
+            capability_invocation: vec![],
+            capability_delegation: vec![],
             service: vec![],
             recovery_commitment: Some("correct-proof".to_string()),
             actor: "alice".to_string(),
@@ -524,6 +912,12 @@ mod tests {
             vec![sample_method("did:dtg:dev:alice#key-2")],
             vec!["did:dtg:dev:alice#key-2".to_string()],
             vec!["did:dtg:dev:alice#key-2".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            None,
+            vec![],
             1,
             "wrong-proof",
             "recovery-controller".to_string(),
@@ -534,6 +928,12 @@ mod tests {
             vec![sample_method("did:dtg:dev:alice#key-2")],
             vec!["did:dtg:dev:alice#key-2".to_string()],
             vec!["did:dtg:dev:alice#key-2".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            None,
+            vec![],
             1,
             "correct-proof",
             "recovery-controller".to_string(),
@@ -543,6 +943,168 @@ mod tests {
         assert_eq!(
             record.document.verification_method[0].id,
             "did:dtg:dev:alice#key-2"
+        );
+    }
+
+    #[test]
+    fn create_rejects_invalid_relationship_reference() {
+        let error = DidRecord::create(CreateDidInput {
+            did: "did:dtg:dev:alice".to_string(),
+            controller: None,
+            controllers: vec![],
+            also_known_as: vec![],
+            verification_method: vec![sample_method("did:dtg:dev:alice#key-1")],
+            authentication: vec!["#missing".to_string()],
+            assertion_method: vec![],
+            key_agreement: vec![],
+            capability_invocation: vec![],
+            capability_delegation: vec![],
+            service: vec![],
+            recovery_commitment: None,
+            actor: "alice".to_string(),
+        })
+        .expect_err("invalid relationship reference should fail");
+
+        assert_eq!(
+            error,
+            DidError::NotFound("did:dtg:dev:alice#missing".to_string())
+        );
+    }
+
+    #[test]
+    fn update_rejects_invalid_also_known_as_uri() {
+        let mut record = DidRecord::create(CreateDidInput {
+            did: "did:dtg:dev:alice".to_string(),
+            controller: None,
+            controllers: vec![],
+            also_known_as: vec![],
+            verification_method: vec![sample_method("did:dtg:dev:alice#key-1")],
+            authentication: vec!["did:dtg:dev:alice#key-1".to_string()],
+            assertion_method: vec!["did:dtg:dev:alice#key-1".to_string()],
+            key_agreement: vec![],
+            capability_invocation: vec![],
+            capability_delegation: vec![],
+            service: vec![],
+            recovery_commitment: None,
+            actor: "alice".to_string(),
+        })
+        .expect("create should pass");
+
+        let error = record
+            .apply_update(
+                DidPatch {
+                    add_also_known_as: vec!["not a valid uri".to_string()],
+                    ..DidPatch::default()
+                },
+                1,
+                "alice".to_string(),
+            )
+            .expect_err("invalid alsoKnownAs should fail");
+
+        assert_eq!(
+            error,
+            DidError::InvalidAlsoKnownAs("not a valid uri".to_string())
+        );
+    }
+
+    #[test]
+    fn recover_applies_extended_fields_and_legacy_fallback() {
+        let mut record = DidRecord::create(CreateDidInput {
+            did: "did:dtg:dev:alice".to_string(),
+            controller: Some("did:dtg:dev:controller-1".to_string()),
+            controllers: vec!["did:dtg:dev:controller-1".to_string()],
+            also_known_as: vec!["https://wallet.example/alice".to_string()],
+            verification_method: vec![sample_method("did:dtg:dev:alice#key-1")],
+            authentication: vec!["did:dtg:dev:alice#key-1".to_string()],
+            assertion_method: vec!["did:dtg:dev:alice#key-1".to_string()],
+            key_agreement: vec!["#key-1".to_string()],
+            capability_invocation: vec!["#key-1".to_string()],
+            capability_delegation: vec!["#key-1".to_string()],
+            service: vec![],
+            recovery_commitment: Some("proof-1".to_string()),
+            actor: "alice".to_string(),
+        })
+        .expect("create should pass");
+
+        record
+            .recover(
+                vec![sample_method("did:dtg:dev:alice#key-2")],
+                vec!["did:dtg:dev:alice#key-2".to_string()],
+                vec!["did:dtg:dev:alice#key-2".to_string()],
+                vec!["#key-2".to_string()],
+                vec!["#key-2".to_string()],
+                vec!["#key-2".to_string()],
+                vec!["https://wallet.example/alice-v2".to_string()],
+                Some("did:dtg:dev:controller-2".to_string()),
+                vec![
+                    "did:dtg:dev:controller-3".to_string(),
+                    "did:dtg:dev:controller-2".to_string(),
+                ],
+                1,
+                "proof-1",
+                "recovery-controller".to_string(),
+            )
+            .expect("recover with extended fields should pass");
+
+        assert_eq!(
+            record.document.also_known_as,
+            vec!["https://wallet.example/alice-v2".to_string()]
+        );
+        assert_eq!(record.document.key_agreement, vec!["#key-2".to_string()]);
+        assert_eq!(
+            record.document.capability_invocation,
+            vec!["#key-2".to_string()]
+        );
+        assert_eq!(
+            record.document.capability_delegation,
+            vec!["#key-2".to_string()]
+        );
+        assert_eq!(
+            record.document.controller,
+            Some("did:dtg:dev:controller-2".to_string())
+        );
+        assert_eq!(
+            record.document.controllers,
+            vec![
+                "did:dtg:dev:controller-2".to_string(),
+                "did:dtg:dev:controller-3".to_string(),
+            ]
+        );
+
+        record
+            .recover(
+                vec![sample_method("did:dtg:dev:alice#key-3")],
+                vec!["did:dtg:dev:alice#key-3".to_string()],
+                vec!["did:dtg:dev:alice#key-3".to_string()],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                None,
+                vec![],
+                2,
+                "proof-1",
+                "recovery-controller".to_string(),
+            )
+            .expect("legacy recover payload should preserve optional fields");
+
+        assert_eq!(
+            record.document.also_known_as,
+            vec!["https://wallet.example/alice-v2".to_string()]
+        );
+        assert!(record.document.key_agreement.is_empty());
+        assert!(record.document.capability_invocation.is_empty());
+        assert!(record.document.capability_delegation.is_empty());
+        assert_eq!(
+            record.document.controller,
+            Some("did:dtg:dev:controller-2".to_string())
+        );
+        assert_eq!(
+            record.document.controllers,
+            vec![
+                "did:dtg:dev:controller-2".to_string(),
+                "did:dtg:dev:controller-3".to_string(),
+            ]
         );
     }
 }

@@ -14,9 +14,9 @@ use did_api_types::{
     ChallengeRequest, ChallengeResponse, ErrorResponse, TokenRequest, TokenResponse, VerifyRequest,
     VerifyResponse,
 };
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
 use tower_http::{
@@ -61,6 +61,10 @@ struct AppState {
     rate_limiter: RateLimiter,
     http: Client,
     resolver_base_url: String,
+    issuer: String,
+    token_signing_keys: Arc<Vec<TokenSigningKey>>,
+    access_token_ttl_seconds: i64,
+    id_token_ttl_seconds: i64,
     challenge_ttl_seconds: i64,
     auth_code_ttl_seconds: i64,
 }
@@ -73,16 +77,83 @@ impl AppState {
         rate_limit_window_seconds: i64,
         rate_limit_max_requests: u32,
     ) -> Self {
+        let issuer = std::env::var("OIDC_ISSUER")
+            .unwrap_or_else(|_| "http://127.0.0.1:8082".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let access_token_ttl_seconds = std::env::var("ACCESS_TOKEN_TTL_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECONDS)
+            .max(1);
+        let id_token_ttl_seconds = std::env::var("ID_TOKEN_TTL_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_ID_TOKEN_TTL_SECONDS)
+            .max(1);
+
+        Self::with_token_signing(
+            resolver_base_url,
+            issuer,
+            load_token_signing_keys(),
+            access_token_ttl_seconds,
+            id_token_ttl_seconds,
+            challenge_ttl_seconds,
+            auth_code_ttl_seconds,
+            rate_limit_window_seconds,
+            rate_limit_max_requests,
+        )
+    }
+
+    fn with_token_signing(
+        resolver_base_url: String,
+        issuer: String,
+        token_signing_keys: Vec<TokenSigningKey>,
+        access_token_ttl_seconds: i64,
+        id_token_ttl_seconds: i64,
+        challenge_ttl_seconds: i64,
+        auth_code_ttl_seconds: i64,
+        rate_limit_window_seconds: i64,
+        rate_limit_max_requests: u32,
+    ) -> Self {
         Self {
             challenges: Arc::new(RwLock::new(HashMap::new())),
             auth_codes: Arc::new(RwLock::new(HashMap::new())),
             rate_limiter: RateLimiter::new(rate_limit_window_seconds, rate_limit_max_requests),
             http: Client::new(),
             resolver_base_url,
+            issuer,
+            token_signing_keys: Arc::new(token_signing_keys),
+            access_token_ttl_seconds,
+            id_token_ttl_seconds,
             challenge_ttl_seconds,
             auth_code_ttl_seconds,
         }
     }
+
+    fn active_signing_key(&self) -> Result<&TokenSigningKey, ApiError> {
+        self.token_signing_keys
+            .first()
+            .ok_or_else(|| ApiError::Internal("no active token signing key configured".to_string()))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TokenSigningKey {
+    kid: String,
+    signing_key: SigningKey,
+    jwk: JwkPublicKey,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct JwkPublicKey {
+    kty: String,
+    crv: String,
+    x: String,
+    kid: String,
+    alg: String,
+    #[serde(rename = "use")]
+    use_field: String,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +236,8 @@ struct ResolverVerificationMethod {
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
 const DEFAULT_AUTH_CODE_TTL_SECONDS: i64 = 120;
+const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
+const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 600;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
 
@@ -179,6 +252,20 @@ async fn main() {
 
     let resolver_base_url =
         std::env::var("RESOLVER_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".to_string());
+    let issuer = std::env::var("OIDC_ISSUER")
+        .unwrap_or_else(|_| "http://127.0.0.1:8082".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let access_token_ttl_seconds = std::env::var("ACCESS_TOKEN_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECONDS)
+        .max(1);
+    let id_token_ttl_seconds = std::env::var("ID_TOKEN_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_ID_TOKEN_TTL_SECONDS)
+        .max(1);
     let challenge_ttl_seconds = std::env::var("CHALLENGE_TTL_SECONDS")
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
@@ -197,9 +284,14 @@ async fn main() {
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(DEFAULT_RATE_LIMIT_MAX_REQUESTS)
         .max(1);
+    let token_signing_keys = load_token_signing_keys();
 
-    let state = AppState::new(
+    let state = AppState::with_token_signing(
         resolver_base_url.clone(),
+        issuer.clone(),
+        token_signing_keys,
+        access_token_ttl_seconds,
+        id_token_ttl_seconds,
         challenge_ttl_seconds,
         auth_code_ttl_seconds,
         rate_limit_window_seconds,
@@ -216,6 +308,9 @@ async fn main() {
     info!(
         %addr,
         resolver_base_url = resolver_base_url,
+        issuer = issuer,
+        access_token_ttl_seconds = access_token_ttl_seconds,
+        id_token_ttl_seconds = id_token_ttl_seconds,
         challenge_ttl_seconds = challenge_ttl_seconds,
         auth_code_ttl_seconds = auth_code_ttl_seconds,
         rate_limit_window_seconds = rate_limit_window_seconds,
@@ -279,11 +374,21 @@ async fn healthz() -> Json<serde_json::Value> {
 async fn readyz(State(state): State<AppState>) -> Json<serde_json::Value> {
     let challenge_count = state.challenges.read().await.len();
     let auth_code_count = state.auth_codes.read().await.len();
+    let active_signing_kid = state
+        .token_signing_keys
+        .first()
+        .map(|item| item.kid.clone())
+        .unwrap_or_else(|| "unconfigured".to_string());
 
     Json(json!({
         "status": "ready",
         "challengeStoreSize": challenge_count,
         "authCodeStoreSize": auth_code_count,
+        "issuer": state.issuer,
+        "activeSigningKid": active_signing_kid,
+        "publishedJwksKeyCount": state.token_signing_keys.len(),
+        "accessTokenTtlSeconds": state.access_token_ttl_seconds,
+        "idTokenTtlSeconds": state.id_token_ttl_seconds,
         "challengeTtlSeconds": state.challenge_ttl_seconds,
         "authCodeTtlSeconds": state.auth_code_ttl_seconds,
         "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
@@ -324,12 +429,12 @@ async fn rate_limit_middleware(
     next.run(request).await
 }
 
-async fn openid_configuration() -> Json<serde_json::Value> {
+async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
-        "issuer": "did:dtg:oidc-bridge",
-        "authorization_endpoint": "/authorize",
-        "token_endpoint": "/token",
-        "jwks_uri": "/jwks.json",
+        "issuer": state.issuer,
+        "authorization_endpoint": format!("{}/authorize", state.issuer),
+        "token_endpoint": format!("{}/token", state.issuer),
+        "jwks_uri": format!("{}/jwks.json", state.issuer),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
         "subject_types_supported": ["public"],
@@ -339,10 +444,14 @@ async fn openid_configuration() -> Json<serde_json::Value> {
     }))
 }
 
-async fn jwks() -> Json<serde_json::Value> {
+async fn jwks(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let keys: Vec<_> = state
+        .token_signing_keys
+        .iter()
+        .map(|item| item.jwk.clone())
+        .collect();
     Json(json!({
-        "keys": [],
-        "note": "JWKS publication will be populated in M2-02 follow-up with signing material management."
+        "keys": keys
     }))
 }
 
@@ -786,11 +895,48 @@ async fn token(
         ));
     }
 
+    let signing_key = state.active_signing_key()?;
+    let now = Utc::now();
+    let iat = now.timestamp();
+    let id_token_exp = (now + Duration::seconds(state.id_token_ttl_seconds)).timestamp();
+    let access_token_exp = (now + Duration::seconds(state.access_token_ttl_seconds)).timestamp();
+
+    let id_token = sign_jwt(
+        &IdTokenClaims {
+            iss: state.issuer.clone(),
+            sub: code_record.did.clone(),
+            aud: request.client_id.clone(),
+            iat,
+            exp: id_token_exp,
+            nonce: code_record.nonce.clone(),
+            did: code_record.did.clone(),
+            client_id: request.client_id.clone(),
+        },
+        "JWT",
+        signing_key,
+    )?;
+
+    let access_token = sign_jwt(
+        &AccessTokenClaims {
+            iss: state.issuer.clone(),
+            sub: code_record.did.clone(),
+            aud: request.client_id.clone(),
+            iat,
+            exp: access_token_exp,
+            jti: Uuid::new_v4().to_string(),
+            client_id: request.client_id.clone(),
+            scope: code_record.scope.clone(),
+            token_use: "access".to_string(),
+        },
+        "at+jwt",
+        signing_key,
+    )?;
+
     let token = TokenResponse {
-        access_token: Uuid::new_v4().to_string(),
-        id_token: format!("did-subject:{}", code_record.did),
+        access_token,
+        id_token,
         token_type: "Bearer".to_string(),
-        expires_in: 3600,
+        expires_in: state.access_token_ttl_seconds as u64,
     };
 
     info!(
@@ -931,6 +1077,141 @@ fn decode_public_key_material(public_key_multibase: &str) -> Result<[u8; 32], Ap
         .map_err(|_| ApiError::BadRequest("public key must be 32 bytes".to_string()))
 }
 
+#[derive(Debug, Serialize)]
+struct JwtHeader {
+    alg: String,
+    typ: String,
+    kid: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct IdTokenClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    iat: i64,
+    exp: i64,
+    nonce: Option<String>,
+    did: String,
+    client_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct AccessTokenClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    iat: i64,
+    exp: i64,
+    jti: String,
+    client_id: String,
+    scope: Option<String>,
+    token_use: String,
+}
+
+fn sign_jwt<T: Serialize>(
+    payload: &T,
+    typ: &str,
+    signing_key: &TokenSigningKey,
+) -> Result<String, ApiError> {
+    let header = JwtHeader {
+        alg: "EdDSA".to_string(),
+        typ: typ.to_string(),
+        kid: signing_key.kid.clone(),
+    };
+
+    let header_segment = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&header).map_err(|error| {
+            ApiError::Internal(format!("serialize JWT header failed: {error}"))
+        })?);
+    let payload_segment = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(payload).map_err(|error| {
+            ApiError::Internal(format!("serialize JWT payload failed: {error}"))
+        })?,
+    );
+    let signing_input = format!("{header_segment}.{payload_segment}");
+    let signature = signing_key.signing_key.sign(signing_input.as_bytes());
+    let signature_segment =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    Ok(format!("{signing_input}.{signature_segment}"))
+}
+
+fn load_token_signing_keys() -> Vec<TokenSigningKey> {
+    let primary_kid =
+        std::env::var("OIDC_SIGNING_KID").unwrap_or_else(|_| "dtg-signing-key-1".to_string());
+    let primary_material = std::env::var("OIDC_SIGNING_KEY_MULTIBASE").ok();
+    let primary_signing_key = match primary_material {
+        Some(value) => match decode_signing_key_material(&value) {
+            Ok(key) => key,
+            Err(error) => panic!("invalid OIDC_SIGNING_KEY_MULTIBASE: {error}"),
+        },
+        None => {
+            warn!(
+                "OIDC_SIGNING_KEY_MULTIBASE not set; using deterministic development signing key"
+            );
+            SigningKey::from_bytes(&[41u8; 32])
+        }
+    };
+    let primary_verifying_key = primary_signing_key.verifying_key();
+    let mut keys = vec![TokenSigningKey {
+        kid: primary_kid.clone(),
+        signing_key: primary_signing_key,
+        jwk: JwkPublicKey {
+            kty: "OKP".to_string(),
+            crv: "Ed25519".to_string(),
+            x: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(primary_verifying_key.to_bytes()),
+            kid: primary_kid,
+            alg: "EdDSA".to_string(),
+            use_field: "sig".to_string(),
+        },
+    }];
+
+    if let Some(next_material) = std::env::var("OIDC_NEXT_SIGNING_KEY_MULTIBASE").ok() {
+        let next_kid = std::env::var("OIDC_NEXT_SIGNING_KID")
+            .unwrap_or_else(|_| "dtg-signing-key-2".to_string());
+        let next_signing_key = match decode_signing_key_material(&next_material) {
+            Ok(key) => key,
+            Err(error) => panic!("invalid OIDC_NEXT_SIGNING_KEY_MULTIBASE: {error}"),
+        };
+        let next_verifying_key = next_signing_key.verifying_key();
+        keys.push(TokenSigningKey {
+            kid: next_kid.clone(),
+            signing_key: next_signing_key,
+            jwk: JwkPublicKey {
+                kty: "OKP".to_string(),
+                crv: "Ed25519".to_string(),
+                x: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(next_verifying_key.to_bytes()),
+                kid: next_kid,
+                alg: "EdDSA".to_string(),
+                use_field: "sig".to_string(),
+            },
+        });
+    }
+
+    keys
+}
+
+fn decode_signing_key_material(material: &str) -> Result<SigningKey, String> {
+    let decoded = if let Some(raw_base64) = material.strip_prefix("base64:") {
+        base64::engine::general_purpose::STANDARD
+            .decode(raw_base64)
+            .map_err(|_| "key base64 is invalid".to_string())?
+    } else {
+        multibase::decode(material)
+            .map(|(_, bytes)| bytes)
+            .map_err(|_| "key multibase is invalid".to_string())?
+    };
+    let key_bytes: [u8; 32] = decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_| "ed25519 signing key must be 32 bytes".to_string())?;
+    Ok(SigningKey::from_bytes(&key_bytes))
+}
+
 fn validate_redirect_uri(redirect_uri: &str) -> Result<(), ApiError> {
     let parsed = Url::parse(redirect_uri)
         .map_err(|_| ApiError::BadRequest("redirect_uri is invalid".to_string()))?;
@@ -1050,6 +1331,7 @@ enum ApiError {
     Conflict(String),
     TooManyRequests(String),
     Upstream(String),
+    Internal(String),
 }
 
 impl IntoResponse for ApiError {
@@ -1060,6 +1342,7 @@ impl IntoResponse for ApiError {
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
             ApiError::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
+            ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
 
         if status.is_server_error() {
@@ -1085,7 +1368,7 @@ mod tests {
 
     use super::*;
     use axum::{extract::Path, http::StatusCode, routing::get};
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 
     #[test]
     fn signature_verification_succeeds_for_valid_payload() {
@@ -1645,6 +1928,165 @@ mod tests {
         assert_eq!(body.code, "429");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn token_and_jwks_use_primary_signing_key_with_valid_claims() {
+        let primary = test_signing_key("kid-primary", [61u8; 32]);
+        let primary_verifier = primary.signing_key.verifying_key();
+        let primary_x = primary.jwk.x.clone();
+        let secondary = test_signing_key("kid-secondary", [62u8; 32]);
+        let issuer = "https://issuer.wallet.example".to_string();
+
+        let state = AppState::with_token_signing(
+            "http://127.0.0.1:1".to_string(),
+            issuer.clone(),
+            vec![primary, secondary],
+            900,
+            300,
+            300,
+            120,
+            60,
+            120,
+        );
+        state.auth_codes.write().await.insert(
+            "valid-code".to_string(),
+            AuthCodeRecord {
+                did: "did:dtg:dev:token-user".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: Some("state-1".to_string()),
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-123".to_string()),
+                expires_at: Utc::now() + Duration::seconds(60),
+            },
+        );
+
+        let token_response = token(
+            State(state.clone()),
+            Json(TokenRequest {
+                grant_type: "authorization_code".to_string(),
+                code: "valid-code".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+            }),
+        )
+        .await
+        .expect("token exchange should succeed")
+        .0;
+
+        assert_eq!(token_response.token_type, "Bearer");
+        assert_eq!(token_response.expires_in, 900);
+
+        let (id_header, id_claims, id_signing_input, id_signature) =
+            decode_jwt(&token_response.id_token);
+        assert_eq!(id_header["alg"], json!("EdDSA"));
+        assert_eq!(id_header["kid"], json!("kid-primary"));
+        assert_eq!(id_header["typ"], json!("JWT"));
+        assert_eq!(id_claims["iss"], json!(issuer));
+        assert_eq!(id_claims["sub"], json!("did:dtg:dev:token-user"));
+        assert_eq!(id_claims["aud"], json!("wallet-ui"));
+        assert_eq!(id_claims["did"], json!("did:dtg:dev:token-user"));
+        assert_eq!(id_claims["client_id"], json!("wallet-ui"));
+        assert_eq!(id_claims["nonce"], json!("nonce-123"));
+        assert!(
+            id_claims["exp"].as_i64().unwrap_or_default()
+                > id_claims["iat"].as_i64().unwrap_or_default()
+        );
+        let id_sig = Signature::from_slice(&id_signature).expect("id token signature length");
+        assert!(
+            primary_verifier
+                .verify(id_signing_input.as_bytes(), &id_sig)
+                .is_ok()
+        );
+
+        let (access_header, access_claims, access_signing_input, access_signature) =
+            decode_jwt(&token_response.access_token);
+        assert_eq!(access_header["alg"], json!("EdDSA"));
+        assert_eq!(access_header["kid"], json!("kid-primary"));
+        assert_eq!(access_header["typ"], json!("at+jwt"));
+        assert_eq!(access_claims["iss"], json!(issuer));
+        assert_eq!(access_claims["sub"], json!("did:dtg:dev:token-user"));
+        assert_eq!(access_claims["aud"], json!("wallet-ui"));
+        assert_eq!(access_claims["client_id"], json!("wallet-ui"));
+        assert_eq!(access_claims["scope"], json!("openid did_auth"));
+        assert_eq!(access_claims["token_use"], json!("access"));
+        assert!(
+            access_claims["exp"].as_i64().unwrap_or_default()
+                > access_claims["iat"].as_i64().unwrap_or_default()
+        );
+        assert!(
+            access_claims["jti"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        let access_sig =
+            Signature::from_slice(&access_signature).expect("access token signature length");
+        assert!(
+            primary_verifier
+                .verify(access_signing_input.as_bytes(), &access_sig)
+                .is_ok()
+        );
+
+        let jwks_payload = jwks(State(state.clone())).await.0;
+        let keys = jwks_payload["keys"].as_array().expect("jwks keys array");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0]["kid"], json!("kid-primary"));
+        assert_eq!(keys[0]["x"], json!(primary_x));
+        assert_eq!(keys[1]["kid"], json!("kid-secondary"));
+
+        let metadata = openid_configuration(State(state)).await.0;
+        assert_eq!(metadata["issuer"], json!("https://issuer.wallet.example"));
+        assert_eq!(
+            metadata["authorization_endpoint"],
+            json!("https://issuer.wallet.example/authorize")
+        );
+        assert_eq!(
+            metadata["token_endpoint"],
+            json!("https://issuer.wallet.example/token")
+        );
+        assert_eq!(
+            metadata["jwks_uri"],
+            json!("https://issuer.wallet.example/jwks.json")
+        );
+    }
+
+    fn test_signing_key(kid: &str, seed: [u8; 32]) -> TokenSigningKey {
+        let signing_key = SigningKey::from_bytes(&seed);
+        let verifying_key = signing_key.verifying_key();
+        TokenSigningKey {
+            kid: kid.to_string(),
+            signing_key,
+            jwk: JwkPublicKey {
+                kty: "OKP".to_string(),
+                crv: "Ed25519".to_string(),
+                x: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(verifying_key.to_bytes()),
+                kid: kid.to_string(),
+                alg: "EdDSA".to_string(),
+                use_field: "sig".to_string(),
+            },
+        }
+    }
+
+    fn decode_jwt(token: &str) -> (serde_json::Value, serde_json::Value, String, Vec<u8>) {
+        let segments: Vec<&str> = token.split('.').collect();
+        assert_eq!(segments.len(), 3, "jwt must contain 3 segments");
+        let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(segments[0])
+            .expect("decode header segment");
+        let claims_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(segments[1])
+            .expect("decode claim segment");
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(segments[2])
+            .expect("decode signature segment");
+        let header: serde_json::Value =
+            serde_json::from_slice(&header_bytes).expect("parse header json");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&claims_bytes).expect("parse claims json");
+        let signing_input = format!("{}.{}", segments[0], segments[1]);
+        (header, claims, signing_input, signature)
     }
 
     async fn spawn_resolver_stub(
