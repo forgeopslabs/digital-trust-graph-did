@@ -229,9 +229,71 @@ mod async_backing_params {
 }
 pub(crate) use async_backing_params::*;
 
+pub struct RuntimeConsensusHook<
+    T,
+    const RELAY_CHAIN_SLOT_DURATION_MILLIS: u32,
+    const V: u32,
+    const C: u32,
+>(core::marker::PhantomData<T>);
+
+impl<T, const RELAY_CHAIN_SLOT_DURATION_MILLIS: u32, const V: u32, const C: u32>
+    cumulus_pallet_parachain_system::consensus_hook::ConsensusHook
+    for RuntimeConsensusHook<T, RELAY_CHAIN_SLOT_DURATION_MILLIS, V, C>
+where
+    T: cumulus_pallet_aura_ext::Config,
+    <T as pallet_timestamp::Config>::Moment: Into<u64>,
+{
+    fn on_state_proof(
+        state_proof: &cumulus_pallet_parachain_system::relay_state_snapshot::RelayChainStateProof,
+    ) -> (
+        Weight,
+        cumulus_pallet_parachain_system::consensus_hook::UnincludedSegmentCapacity,
+    ) {
+        #[cfg(feature = "omni-dev-relaxed-consensus")]
+        {
+            cumulus_pallet_parachain_system::consensus_hook::FixedCapacityUnincludedSegment::<C>::on_state_proof(state_proof)
+        }
+        #[cfg(not(feature = "omni-dev-relaxed-consensus"))]
+        {
+            cumulus_pallet_aura_ext::FixedVelocityConsensusHook::<
+                T,
+                RELAY_CHAIN_SLOT_DURATION_MILLIS,
+                V,
+                C,
+            >::on_state_proof(state_proof)
+        }
+    }
+}
+
+impl<T, const RELAY_CHAIN_SLOT_DURATION_MILLIS: u32, const V: u32, const C: u32>
+    RuntimeConsensusHook<T, RELAY_CHAIN_SLOT_DURATION_MILLIS, V, C>
+where
+    T: cumulus_pallet_aura_ext::Config + cumulus_pallet_parachain_system::Config,
+    <T as pallet_timestamp::Config>::Moment: Into<u64>,
+{
+    pub fn can_build_upon(included_hash: T::Hash, slot: cumulus_primitives_aura::Slot) -> bool {
+        #[cfg(feature = "omni-dev-relaxed-consensus")]
+        {
+            let _ = slot;
+            cumulus_pallet_parachain_system::Pallet::<T>::unincluded_segment_size_after(
+                included_hash,
+            ) < C.max(1)
+        }
+        #[cfg(not(feature = "omni-dev-relaxed-consensus"))]
+        {
+            cumulus_pallet_aura_ext::FixedVelocityConsensusHook::<
+                T,
+                RELAY_CHAIN_SLOT_DURATION_MILLIS,
+                V,
+                C,
+            >::can_build_upon(included_hash, slot)
+        }
+    }
+}
+
 #[docify::export]
 /// Aura consensus hook
-type ConsensusHook = cumulus_pallet_aura_ext::FixedVelocityConsensusHook<
+type ConsensusHook = RuntimeConsensusHook<
     Runtime,
     RELAY_CHAIN_SLOT_DURATION_MILLIS,
     BLOCK_PROCESSING_VELOCITY,

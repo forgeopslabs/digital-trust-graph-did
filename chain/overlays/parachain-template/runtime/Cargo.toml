@@ -54,6 +54,7 @@ try-runtime = [
 	"pallet-did/try-runtime",
 	"polkadot-sdk/try-runtime",
 ]
+omni-dev-relaxed-consensus = []
 
 # Enable the metadata hash generation.
 #

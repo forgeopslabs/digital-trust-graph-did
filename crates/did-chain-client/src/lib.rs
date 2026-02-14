@@ -677,6 +677,69 @@ fn to_hex_hash(hash: impl AsRef<[u8]>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sp_core::{Pair as _, sr25519};
+    use sp_runtime::{
+        MultiSignature as SpMultiSignature,
+        traits::{IdentifyAccount, Verify},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use subxt::{
+        Config,
+        config::substrate::{AccountId32, MultiSignature},
+    };
+
+    #[derive(Clone)]
+    struct Sr25519PairSigner {
+        account_id: <PolkadotConfig as Config>::AccountId,
+        signer: sr25519::Pair,
+    }
+
+    impl Sr25519PairSigner {
+        fn from_dev_uri(uri: &str) -> Self {
+            let signer = sr25519::Pair::from_string(uri, None).expect("valid dev signer URI");
+            let account_id =
+                <SpMultiSignature as Verify>::Signer::from(signer.public()).into_account();
+            Self {
+                account_id: AccountId32(account_id.into()),
+                signer,
+            }
+        }
+    }
+
+    impl subxt::tx::Signer<PolkadotConfig> for Sr25519PairSigner {
+        fn account_id(&self) -> <PolkadotConfig as Config>::AccountId {
+            self.account_id.clone()
+        }
+
+        fn sign(&self, signer_payload: &[u8]) -> <PolkadotConfig as Config>::Signature {
+            let signature = self.signer.sign(signer_payload);
+            MultiSignature::Sr25519(signature.0)
+        }
+    }
+
+    fn lifecycle_input(did: &str, method_id: &str, public_key_multibase: &str) -> DidDocumentInput {
+        DidDocumentInput {
+            did: did.to_string(),
+            verification_methods: vec![VerificationMethodInput {
+                id: method_id.to_string(),
+                controller: did.to_string(),
+                key_type: "ed25519".to_string(),
+                public_key_multibase: public_key_multibase.to_string(),
+            }],
+            authentication: vec![method_id.to_string()],
+            assertion_method: vec![method_id.to_string()],
+            services: vec![],
+            actor: did.to_string(),
+        }
+    }
+
+    fn unique_test_did() -> String {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after unix epoch")
+            .as_millis();
+        format!("did:dtg:dev:chain-client-{millis}")
+    }
 
     #[test]
     fn operation_mapping_matches_expected_actions() {
@@ -706,5 +769,99 @@ mod tests {
             .await
             .expect("read finalized block");
         let _ = finalized;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local devnet with did-enabled runtime"]
+    async fn integration_submits_did_lifecycle_extrinsics_on_devnet() {
+        let client = DidChainClient::connect(ChainClientConfig::default())
+            .await
+            .expect("connect chain client");
+        let signer = Sr25519PairSigner::from_dev_uri("//Alice");
+
+        let did = unique_test_did();
+        let method_v1 = format!("{did}#key-1");
+        let method_v2 = format!("{did}#key-2");
+
+        let create = client
+            .submit_create_did(
+                &signer,
+                lifecycle_input(&did, &method_v1, "z6MkCreateKey111"),
+            )
+            .await
+            .expect("create did");
+        let update = client
+            .submit_update_did(
+                &signer,
+                DidDocumentInput {
+                    services: vec![ServiceInput {
+                        id: format!("{did}#svc"),
+                        service_type: "LinkedDomains".to_string(),
+                        service_endpoint: "https://wallet.local".to_string(),
+                    }],
+                    ..lifecycle_input(&did, &method_v1, "z6MkUpdateKey222")
+                },
+            )
+            .await
+            .expect("update did");
+        let rotate = client
+            .submit_rotate_keys(
+                &signer,
+                did.clone(),
+                vec![VerificationMethodInput {
+                    id: method_v2.clone(),
+                    controller: did.clone(),
+                    key_type: "ed25519".to_string(),
+                    public_key_multibase: "z6MkRotateKey333".to_string(),
+                }],
+                vec![method_v2.clone()],
+                vec![method_v2.clone()],
+                did.clone(),
+            )
+            .await
+            .expect("rotate keys");
+        let deactivate = client
+            .submit_deactivate_did(&signer, did.clone(), did.clone())
+            .await
+            .expect("deactivate did");
+        let recover = client
+            .submit_recover_did(
+                &signer,
+                lifecycle_input(&did, &method_v2, "z6MkRecoverKey444"),
+            )
+            .await
+            .expect("recover did");
+
+        assert!(create.finalized);
+        assert!(update.finalized);
+        assert!(rotate.finalized);
+        assert!(deactivate.finalized);
+        assert!(recover.finalized);
+
+        let record = client
+            .fetch_did_record(&did, None)
+            .await
+            .expect("fetch did record")
+            .expect("did record should exist");
+        assert_eq!(record.document.id, did);
+        assert_eq!(record.document.version, 5);
+        assert!(!record.document.deactivated);
+
+        let events = client
+            .query_did_events(
+                create.block_number,
+                recover.block_number,
+                Some(&record.document.id),
+            )
+            .await
+            .expect("query did events");
+        assert!(events.len() >= 5);
+
+        let actions: Vec<DidAction> = record.history.iter().map(|entry| entry.action).collect();
+        assert!(actions.contains(&DidAction::Created));
+        assert!(actions.contains(&DidAction::Updated));
+        assert!(actions.contains(&DidAction::KeyRotated));
+        assert!(actions.contains(&DidAction::Deactivated));
+        assert!(actions.contains(&DidAction::Recovered));
     }
 }

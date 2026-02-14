@@ -27,6 +27,16 @@ require_cmd() {
 }
 
 load_profile() {
+  local env_profile_name="${PROFILE_NAME-}"
+  local env_devnet_backend="${DEVNET_BACKEND-}"
+  local env_rpc_port="${RPC_PORT-}"
+  local env_tmp_mode="${TMP_MODE-}"
+  local env_para_id="${PARA_ID-}"
+  local env_relay_chain_id="${RELAY_CHAIN_ID-}"
+  local env_chain_preset="${CHAIN_PRESET-}"
+  local env_dev_block_time_ms="${DEV_BLOCK_TIME_MS-}"
+  local env_omni_dev_runtime_features="${OMNI_DEV_RUNTIME_FEATURES-}"
+
   if [ ! -f "${PROFILE_PATH}" ]; then
     echo "profile not found: ${PROFILE_PATH}" >&2
     exit 1
@@ -45,6 +55,7 @@ load_profile() {
   RELAY_CHAIN_ID="${RELAY_CHAIN_ID:-rococo-local}"
   CHAIN_PRESET="${CHAIN_PRESET:-development}"
   DEV_BLOCK_TIME_MS="${DEV_BLOCK_TIME_MS:-1000}"
+  OMNI_DEV_RUNTIME_FEATURES="${OMNI_DEV_RUNTIME_FEATURES:-omni-dev-relaxed-consensus}"
   RPC_URL="http://127.0.0.1:${RPC_PORT}"
 
   # Zombienet settings.
@@ -56,6 +67,21 @@ load_profile() {
   CHAIN_SPEC_PATH="${CHAIN_SPEC_PATH:-${CHAIN_DIR}/dev_chain_spec.json}"
   ZOMBIENET_PROVIDER="${ZOMBIENET_PROVIDER:-native}"
   ZOMBIENET_LOG_TYPE="${ZOMBIENET_LOG_TYPE:-text}"
+
+  # Environment overrides take precedence over profile values.
+  if [ -n "${env_profile_name}" ]; then PROFILE_NAME="${env_profile_name}"; fi
+  if [ -n "${env_devnet_backend}" ]; then DEVNET_BACKEND="${env_devnet_backend}"; fi
+  if [ -n "${env_rpc_port}" ]; then RPC_PORT="${env_rpc_port}"; fi
+  if [ -n "${env_tmp_mode}" ]; then TMP_MODE="${env_tmp_mode}"; fi
+  if [ -n "${env_para_id}" ]; then PARA_ID="${env_para_id}"; fi
+  if [ -n "${env_relay_chain_id}" ]; then RELAY_CHAIN_ID="${env_relay_chain_id}"; fi
+  if [ -n "${env_chain_preset}" ]; then CHAIN_PRESET="${env_chain_preset}"; fi
+  if [ -n "${env_dev_block_time_ms}" ]; then DEV_BLOCK_TIME_MS="${env_dev_block_time_ms}"; fi
+  if [ -n "${env_omni_dev_runtime_features}" ]; then
+    OMNI_DEV_RUNTIME_FEATURES="${env_omni_dev_runtime_features}"
+  fi
+
+  RPC_URL="http://127.0.0.1:${RPC_PORT}"
 }
 
 is_running() {
@@ -98,6 +124,10 @@ wait_for_finalized_head() {
 
 bootstrap_template() {
   "${ROOT_DIR}/scripts/bootstrap_parachain_template.sh" "${CHAIN_DIR}"
+}
+
+apply_overlay() {
+  "${ROOT_DIR}/scripts/apply_parachain_overlay.sh" "${CHAIN_DIR}" >/dev/null
 }
 
 resolve_runtime_wasm() {
@@ -171,6 +201,16 @@ start_omni_dev() {
 
   if [ ! -d "${CHAIN_DIR}/.git" ]; then
     bootstrap_template
+  fi
+
+  apply_overlay
+
+  if [ -n "${OMNI_DEV_RUNTIME_FEATURES}" ]; then
+    echo "building runtime wasm for omni-dev (features=${OMNI_DEV_RUNTIME_FEATURES})"
+    (
+      cd "${CHAIN_DIR}"
+      cargo build -p parachain-template-runtime --release --features "${OMNI_DEV_RUNTIME_FEATURES}"
+    )
   fi
 
   if ! resolve_runtime_wasm; then
@@ -257,6 +297,8 @@ start_zombienet() {
   if [ ! -d "${CHAIN_DIR}/.git" ]; then
     bootstrap_template
   fi
+
+  apply_overlay
 
   rm -rf "${ZOMBIENET_DIR}"
   generate_zombienet_config

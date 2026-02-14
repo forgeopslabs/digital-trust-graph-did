@@ -17,7 +17,7 @@ This runbook defines the deterministic local workflow for bootstrapping the pinn
 - `zombienet` (default): relay + parachain topology managed by zombienet with monitored lifecycle.
 - `omni-dev` (fallback): single `polkadot-omni-node --dev` flow for local runtime iteration.
 
-Backend is selected per profile in `chain/config/*.env` via `DEVNET_BACKEND`.
+Backend is selected per profile in `chain/config/*.env` via `DEVNET_BACKEND`, and can be overridden per command with environment variables.
 
 ## Prerequisites
 
@@ -108,6 +108,7 @@ For `zombienet` backend, start does the following:
 - Generates a profile-scoped zombienet config under `.local/devnet`.
 - Spawns relay + parachain nodes with `spawn --monitor`.
 - Waits for finalized heads on relay and parachain RPC endpoints.
+- Reapplies tracked overlay files to `chain/parachain-template` before launch.
 
 ### Status
 
@@ -154,6 +155,12 @@ DEVNET_BACKEND=omni-dev ./scripts/run_local_devnet.sh start dev
 ```
 
 This mode uses `chain-spec-builder` + `polkadot-omni-node --dev` and is useful when zombienet dependencies are unavailable.
+
+In `omni-dev`, runtime Wasm is built with `omni-dev-relaxed-consensus` by default to avoid relay-slot panics in single-node mode. Override features when needed:
+
+```bash
+DEVNET_BACKEND=omni-dev OMNI_DEV_RUNTIME_FEATURES= ./scripts/run_local_devnet.sh start dev
+```
 
 ## Troubleshooting
 
