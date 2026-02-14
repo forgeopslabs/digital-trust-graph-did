@@ -1,0 +1,116 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oidc-bridge-service
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oidc-bridge-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oidc-bridge-service
+        app.kubernetes.io/component: auth
+    spec:
+      serviceAccountName: oidc-bridge-service
+      containers:
+        - name: oidc-bridge-service
+          image: ghcr.io/keaz/digital-trust-graph/oidc-bridge-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8082
+              name: http
+          env:
+            - name: PORT
+              value: "8082"
+            - name: RESOLVER_BASE_URL
+              value: "http://resolver-service:8081"
+            - name: OIDC_AUTH_STATE_BACKEND
+              value: "sqlite"
+            - name: OIDC_AUTH_STATE_SQLITE_PATH
+              value: "/var/lib/dtg/auth/oidc-auth-state.db"
+            - name: OIDC_SIGNING_KEY_MULTIBASE
+              valueFrom:
+                secretKeyRef:
+                  name: dtg-runtime-secrets
+                  key: oidcSigningKeyMultibase
+            - name: RUST_LOG
+              valueFrom:
+                configMapKeyRef:
+                  name: dtg-runtime-config
+                  key: rustLog
+          volumeMounts:
+            - name: dtg-state
+              mountPath: /var/lib/dtg
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: dtg-state
+          persistentVolumeClaim:
+            claimName: dtg-shared-state
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oidc-bridge-service
+spec:
+  selector:
+    app.kubernetes.io/name: oidc-bridge-service
+  ports:
+    - name: http
+      port: 8082
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: oidc-bridge-service
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oidc-bridge-service
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: oidc-bridge-service
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: oidc-bridge-service
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

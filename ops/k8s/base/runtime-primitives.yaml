@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dtg-runtime-config
+data:
+  rustLog: "info"
+  abuseLockdownProfile: "normal"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api-gateway
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: resolver-service
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: oidc-bridge-service
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vc-service
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dtg-shared-state
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 20Gi
+  storageClassName: standard-rwx

@@ -26,6 +26,8 @@ This checklist covers runtime-compatible service releases and operational readin
 1. Tag and artifacts
 - [ ] Create release tag and changelog entry.
 - [ ] Publish artifact references and commit SHA.
+- [ ] Trigger `.github/workflows/release-promotion.yml` with release image tag.
+- [ ] Promotion approvals configured for `staging`, `preprod`, and `production`.
 
 2. Service rollout order
 - [ ] `resolver-service`
@@ -37,6 +39,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] `GET /healthz` and `GET /readyz` pass for all services.
 - [ ] DID resolution, auth, and VC smoke tests pass.
 - [ ] Dashboard/alerts show expected baseline.
+- [ ] Kubernetes rollout checks pass (`kubectl rollout status`, HPA/PDB healthy).
 
 ## Release Completion
 
