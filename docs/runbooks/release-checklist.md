@@ -18,10 +18,12 @@ This checklist covers runtime-compatible service releases and operational readin
 
 3. Security and performance
 - [ ] `security-regression` suite passes.
+- [ ] `security-supply-chain` workflow passes (SCA + SBOM + attestation).
 - [ ] Latest load baseline captured (`docs/runbooks/load-test-baseline.latest.json`).
 - [ ] SLO/alerting review completed (`docs/runbooks/slo-and-alerting.md`).
 - [ ] Latest DR restore drill succeeded (`.github/workflows/dr-restore-drill.yml`).
 - [ ] DR evidence linked (`docs/runbooks/backup-and-disaster-recovery.md`).
+- [ ] Pen-test tracker reviewed (`docs/security/pentest-remediation-tracker.md`).
 
 ## Release Execution
 
