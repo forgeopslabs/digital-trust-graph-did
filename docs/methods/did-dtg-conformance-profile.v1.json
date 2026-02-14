@@ -4,6 +4,7 @@
   "didCoreBaseline": "1.0",
   "didCoreV11Tracking": {
     "tracked": true,
+    "policy": "docs/methods/did-v1.1-breaking-change-policy.md",
     "flags": {
       "did_v11.representation_profiles": false,
       "did_v11.document_metadata_ext": false,
@@ -41,6 +42,11 @@
   },
   "compatibility": {
     "additiveV1FieldsDefaultEmpty": true,
-    "legacyPayloadsSupported": true
+    "legacyPayloadsSupported": true,
+    "reporting": {
+      "workflow": ".github/workflows/w3c-interop-compatibility.yml",
+      "latestReportJson": "docs/methods/reports/compatibility-report.latest.json",
+      "nonConformanceTracker": "docs/methods/did-nonconformance-tracker.v1.json"
+    }
   }
 }

@@ -1,0 +1,43 @@
+name: W3C DID Compatibility
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 1 * * 2"
+
+jobs:
+  compatibility-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+          cache-dependency-path: sdk/typescript/pnpm-lock.yaml
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run compatibility pipeline
+        run: ./scripts/interop/run_compatibility_pipeline.sh
+
+      - name: Upload compatibility report artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: did-compatibility-report
+          path: artifacts/compatibility
+          retention-days: 30

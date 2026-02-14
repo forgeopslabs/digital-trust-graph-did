@@ -1,0 +1,26 @@
+{
+  "generatedAt": "2026-02-14T00:00:00Z",
+  "items": [
+    {
+      "id": "did_v11.representation_profiles",
+      "specReference": "https://www.w3.org/TR/did-1.1/#representations",
+      "status": "not_implemented",
+      "owner": "resolver-team",
+      "targetVersion": "v1.2.0"
+    },
+    {
+      "id": "did_v11.document_metadata_ext",
+      "specReference": "https://www.w3.org/TR/did-1.1/#did-document-metadata",
+      "status": "partially_implemented",
+      "owner": "resolver-team",
+      "targetVersion": "v1.2.0"
+    },
+    {
+      "id": "did_v11.multikey_material",
+      "specReference": "https://www.w3.org/TR/did-1.1/#verification-material",
+      "status": "planned",
+      "owner": "method-spec-team",
+      "targetVersion": "v1.3.0"
+    }
+  ]
+}

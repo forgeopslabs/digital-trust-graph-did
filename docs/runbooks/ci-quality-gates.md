@@ -22,6 +22,7 @@ Additional checks:
 - reliability qualification workflow (`.github/workflows/reliability-gates.yml`) runs soak, chaos, and regression checks.
 - DR restore drill workflow (`.github/workflows/dr-restore-drill.yml`) provides weekly recovery evidence.
 - supply-chain workflow (`.github/workflows/security-supply-chain.yml`) provides SCA, SBOM, and attestation artifacts.
+- DID compatibility workflow (`.github/workflows/w3c-interop-compatibility.yml`) publishes interoperability reports.
 
 ## Required Checks for Protected Branch
 

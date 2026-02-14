@@ -1,0 +1,69 @@
+{
+  "generatedAt": "2026-02-14T15:09:07Z",
+  "commitSha": "1ee41fbe7f113aff5efb68ce8f03a4677a7f1954",
+  "didCoreTargets": {
+    "baseline": "1.0",
+    "draft": "https://www.w3.org/TR/did-1.1/"
+  },
+  "overallStatus": "pass",
+  "checks": [
+    {
+      "name": "resolver_contract_tests",
+      "status": "pass",
+      "logFile": "resolver_contract_tests.log"
+    },
+    {
+      "name": "resolver_representation_tests",
+      "status": "pass",
+      "logFile": "resolver_representation_tests.log"
+    },
+    {
+      "name": "resolver_resolution_envelope_tests",
+      "status": "pass",
+      "logFile": "resolver_resolution_envelope_tests.log"
+    },
+    {
+      "name": "api_gateway_resolution_envelope_tests",
+      "status": "pass",
+      "logFile": "api_gateway_resolution_envelope_tests.log"
+    },
+    {
+      "name": "rust_sdk_interop_tests",
+      "status": "pass",
+      "logFile": "rust_sdk_interop_tests.log"
+    },
+    {
+      "name": "typescript_sdk_build",
+      "status": "pass",
+      "logFile": "typescript_sdk_build.log"
+    },
+    {
+      "name": "typescript_sdk_build_compile",
+      "status": "pass",
+      "logFile": "typescript_sdk_build_compile.log"
+    }
+  ],
+  "nonConformances": [
+    {
+      "id": "did_v11.representation_profiles",
+      "specReference": "https://www.w3.org/TR/did-1.1/#representations",
+      "status": "not_implemented",
+      "owner": "resolver-team",
+      "targetVersion": "v1.2.0"
+    },
+    {
+      "id": "did_v11.document_metadata_ext",
+      "specReference": "https://www.w3.org/TR/did-1.1/#did-document-metadata",
+      "status": "partially_implemented",
+      "owner": "resolver-team",
+      "targetVersion": "v1.2.0"
+    },
+    {
+      "id": "did_v11.multikey_material",
+      "specReference": "https://www.w3.org/TR/did-1.1/#verification-material",
+      "status": "planned",
+      "owner": "method-spec-team",
+      "targetVersion": "v1.3.0"
+    }
+  ]
+}
