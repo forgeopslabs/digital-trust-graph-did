@@ -1,4 +1,7 @@
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration as StdDuration};
+use std::{
+    collections::HashMap, fs, net::SocketAddr, path::PathBuf, sync::Arc,
+    time::Duration as StdDuration,
+};
 
 use axum::{
     Json, Router,
@@ -17,6 +20,7 @@ use did_api_types::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use reqwest::Client;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -29,7 +33,7 @@ use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ChallengeRecord {
     did: String,
     client_id: String,
@@ -44,7 +48,7 @@ struct ChallengeRecord {
     used: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuthCodeRecord {
     did: String,
     client_id: String,
@@ -63,6 +67,7 @@ struct AppRuntimeConfig {
     auth_code_ttl_seconds: i64,
     rate_limit_window_seconds: i64,
     rate_limit_max_requests: u32,
+    auth_state_cleanup_interval_seconds: i64,
 }
 
 impl AppRuntimeConfig {
@@ -104,14 +109,57 @@ impl AppRuntimeConfig {
                 1,
                 MAX_RATE_LIMIT_MAX_REQUESTS,
             ),
+            auth_state_cleanup_interval_seconds: parse_env_i64_in_range(
+                "OIDC_AUTH_STATE_CLEANUP_INTERVAL_SECONDS",
+                DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
+                1,
+                MAX_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
+            ),
         }
     }
 }
 
-#[derive(Clone)]
-struct AppState {
+#[derive(Clone, Debug, Default)]
+struct ExpiredCleanupSummary {
+    removed_challenges: usize,
+    removed_auth_codes: usize,
+}
+
+impl ExpiredCleanupSummary {
+    fn total_removed(&self) -> usize {
+        self.removed_challenges + self.removed_auth_codes
+    }
+}
+
+#[derive(Clone, Debug)]
+struct InMemoryAuthStateStore {
     challenges: Arc<RwLock<HashMap<Uuid, ChallengeRecord>>>,
     auth_codes: Arc<RwLock<HashMap<String, AuthCodeRecord>>>,
+}
+
+impl Default for InMemoryAuthStateStore {
+    fn default() -> Self {
+        Self {
+            challenges: Arc::new(RwLock::new(HashMap::new())),
+            auth_codes: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SqliteAuthStateStore {
+    db_path: Arc<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+enum AuthStateBackend {
+    Memory(InMemoryAuthStateStore),
+    Sqlite(SqliteAuthStateStore),
+}
+
+#[derive(Clone)]
+struct AppState {
+    auth_state_backend: AuthStateBackend,
     rate_limiter: RateLimiter,
     http: Client,
     resolver_base_url: String,
@@ -121,6 +169,564 @@ struct AppState {
     id_token_ttl_seconds: i64,
     challenge_ttl_seconds: i64,
     auth_code_ttl_seconds: i64,
+    auth_state_cleanup_interval_seconds: i64,
+    last_auth_state_cleanup_at: Arc<RwLock<chrono::DateTime<Utc>>>,
+}
+
+impl SqliteAuthStateStore {
+    fn new(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let db_path = path.into();
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "create sqlite auth-state parent directory {} failed: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        let connection = Connection::open(&db_path).map_err(|error| {
+            format!(
+                "open sqlite auth-state database {} failed: {error}",
+                db_path.display()
+            )
+        })?;
+        configure_sqlite_connection(&connection).map_err(|error| {
+            format!(
+                "configure sqlite auth-state database {} failed: {error}",
+                db_path.display()
+            )
+        })?;
+        initialize_sqlite_schema(&connection).map_err(|error| {
+            format!(
+                "initialize sqlite auth-state schema {} failed: {error}",
+                db_path.display()
+            )
+        })?;
+
+        Ok(Self {
+            db_path: Arc::new(db_path),
+        })
+    }
+
+    async fn with_connection<T, F>(&self, operation: &'static str, op: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, ApiError> + Send + 'static,
+    {
+        let db_path = (*self.db_path).clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = Connection::open(&db_path).map_err(|error| {
+                ApiError::ServiceUnavailable(format!(
+                    "auth state store ({operation}) open failed: {error}"
+                ))
+            })?;
+            configure_sqlite_connection(&connection).map_err(|error| {
+                ApiError::ServiceUnavailable(format!(
+                    "auth state store ({operation}) configure failed: {error}"
+                ))
+            })?;
+            op(&mut connection)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::ServiceUnavailable(format!(
+                "auth state store ({operation}) unavailable: {error}"
+            ))
+        })?
+    }
+}
+
+fn configure_sqlite_connection(connection: &Connection) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
+    connection.pragma_update(None, "busy_timeout", 5_000)?;
+    Ok(())
+}
+
+fn initialize_sqlite_schema(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS oidc_auth_challenges (
+            challenge_id TEXT PRIMARY KEY NOT NULL,
+            record_json TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            used INTEGER NOT NULL CHECK (used IN (0, 1))
+        );
+        CREATE INDEX IF NOT EXISTS idx_oidc_auth_challenges_expires_at
+            ON oidc_auth_challenges (expires_at);
+        CREATE INDEX IF NOT EXISTS idx_oidc_auth_challenges_used
+            ON oidc_auth_challenges (used);
+
+        CREATE TABLE IF NOT EXISTS oidc_auth_codes (
+            code TEXT PRIMARY KEY NOT NULL,
+            record_json TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_oidc_auth_codes_expires_at
+            ON oidc_auth_codes (expires_at);
+        ",
+    )?;
+    Ok(())
+}
+
+fn timestamp_to_datetime(
+    timestamp: i64,
+    field_name: &str,
+) -> Result<chrono::DateTime<Utc>, ApiError> {
+    chrono::DateTime::from_timestamp(timestamp, 0).ok_or_else(|| {
+        ApiError::Internal(format!(
+            "invalid {field_name} timestamp value in auth state store"
+        ))
+    })
+}
+
+impl AuthStateBackend {
+    fn memory() -> Self {
+        Self::Memory(InMemoryAuthStateStore::default())
+    }
+
+    fn sqlite(path: impl Into<PathBuf>) -> Result<Self, String> {
+        Ok(Self::Sqlite(SqliteAuthStateStore::new(path)?))
+    }
+
+    fn from_env() -> Result<Self, String> {
+        let backend = std::env::var("OIDC_AUTH_STATE_BACKEND")
+            .unwrap_or_else(|_| "memory".to_string())
+            .trim()
+            .to_ascii_lowercase();
+
+        match backend.as_str() {
+            "memory" => Ok(Self::memory()),
+            "sqlite" => {
+                let default_path = PathBuf::from("./data/oidc-auth-state.db");
+                let path = std::env::var("OIDC_AUTH_STATE_SQLITE_PATH")
+                    .map(PathBuf::from)
+                    .unwrap_or(default_path);
+                Self::sqlite(path)
+            }
+            unknown => Err(format!(
+                "unsupported OIDC_AUTH_STATE_BACKEND value: {unknown} (expected memory or sqlite)"
+            )),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Memory(_) => "memory",
+            Self::Sqlite(_) => "sqlite",
+        }
+    }
+
+    async fn challenge_insert(
+        &self,
+        challenge_id: Uuid,
+        record: ChallengeRecord,
+    ) -> Result<(), ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store.challenges.write().await.insert(challenge_id, record);
+                Ok(())
+            }
+            Self::Sqlite(store) => {
+                let challenge_key = challenge_id.to_string();
+                store
+                    .with_connection("challenge_insert", move |connection| {
+                        let record_json = serde_json::to_string(&record).map_err(|error| {
+                            ApiError::Internal(format!(
+                                "serialize challenge record for sqlite failed: {error}"
+                            ))
+                        })?;
+                        connection
+                            .execute(
+                                "INSERT INTO oidc_auth_challenges (challenge_id, record_json, expires_at, used) VALUES (?1, ?2, ?3, ?4)",
+                                params![
+                                    challenge_key,
+                                    record_json,
+                                    record.expires_at.timestamp(),
+                                    if record.used { 1_i64 } else { 0_i64 }
+                                ],
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (challenge_insert) failed: {error}"
+                                ))
+                            })?;
+                        Ok(())
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn challenge_get(&self, challenge_id: Uuid) -> Result<Option<ChallengeRecord>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.challenges.read().await.get(&challenge_id).cloned()),
+            Self::Sqlite(store) => {
+                let challenge_key = challenge_id.to_string();
+                store
+                    .with_connection("challenge_get", move |connection| {
+                        let row = connection
+                            .query_row(
+                                "SELECT record_json, used, expires_at FROM oidc_auth_challenges WHERE challenge_id = ?1",
+                                params![challenge_key],
+                                |row| {
+                                    let record_json: String = row.get(0)?;
+                                    let used: i64 = row.get(1)?;
+                                    let expires_at: i64 = row.get(2)?;
+                                    Ok((record_json, used, expires_at))
+                                },
+                            )
+                            .optional()
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (challenge_get) failed: {error}"
+                                ))
+                            })?;
+
+                        let Some((record_json, used, expires_at)) = row else {
+                            return Ok(None);
+                        };
+
+                        let mut record: ChallengeRecord = serde_json::from_str(&record_json)
+                            .map_err(|error| {
+                            ApiError::Internal(format!(
+                                "parse sqlite challenge record failed: {error}"
+                            ))
+                        })?;
+                        record.used = used != 0;
+                        record.expires_at = timestamp_to_datetime(expires_at, "challenge_expires_at")?;
+                        Ok(Some(record))
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn challenge_mark_used(&self, challenge_id: Uuid) -> Result<bool, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let mut challenges = store.challenges.write().await;
+                let Some(challenge) = challenges.get_mut(&challenge_id) else {
+                    return Ok(false);
+                };
+                if challenge.used {
+                    return Ok(false);
+                }
+                challenge.used = true;
+                Ok(true)
+            }
+            Self::Sqlite(store) => {
+                let challenge_key = challenge_id.to_string();
+                store
+                    .with_connection("challenge_mark_used", move |connection| {
+                        let updated = connection
+                            .execute(
+                                "UPDATE oidc_auth_challenges SET used = 1 WHERE challenge_id = ?1 AND used = 0",
+                                params![challenge_key],
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (challenge_mark_used) failed: {error}"
+                                ))
+                            })?;
+                        Ok(updated > 0)
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn auth_code_insert(&self, code: String, record: AuthCodeRecord) -> Result<(), ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store.auth_codes.write().await.insert(code, record);
+                Ok(())
+            }
+            Self::Sqlite(store) => {
+                store
+                    .with_connection("auth_code_insert", move |connection| {
+                        let record_json = serde_json::to_string(&record).map_err(|error| {
+                            ApiError::Internal(format!(
+                                "serialize auth-code record for sqlite failed: {error}"
+                            ))
+                        })?;
+                        connection
+                            .execute(
+                                "INSERT INTO oidc_auth_codes (code, record_json, expires_at) VALUES (?1, ?2, ?3)",
+                                params![code, record_json, record.expires_at.timestamp()],
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (auth_code_insert) failed: {error}"
+                                ))
+                            })?;
+                        Ok(())
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn auth_code_get(&self, code: &str) -> Result<Option<AuthCodeRecord>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.auth_codes.read().await.get(code).cloned()),
+            Self::Sqlite(store) => {
+                let code = code.to_string();
+                store
+                    .with_connection("auth_code_get", move |connection| {
+                        let row = connection
+                            .query_row(
+                                "SELECT record_json, expires_at FROM oidc_auth_codes WHERE code = ?1",
+                                params![code],
+                                |row: &rusqlite::Row<'_>| {
+                                    let record_json: String = row.get(0)?;
+                                    let expires_at: i64 = row.get(1)?;
+                                    Ok((record_json, expires_at))
+                                },
+                            )
+                            .optional()
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (auth_code_get) failed: {error}"
+                                ))
+                            })?;
+
+                        let Some((record_json, expires_at)) = row else {
+                            return Ok(None);
+                        };
+
+                        let mut record: AuthCodeRecord = serde_json::from_str(&record_json)
+                            .map_err(|error| {
+                                ApiError::Internal(format!(
+                                    "parse sqlite auth-code record failed: {error}"
+                                ))
+                            })?;
+                        record.expires_at = timestamp_to_datetime(expires_at, "auth_code_expires_at")?;
+                        Ok(Some(record))
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn auth_code_take(&self, code: &str) -> Result<Option<AuthCodeRecord>, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.auth_codes.write().await.remove(code)),
+            Self::Sqlite(store) => {
+                let code = code.to_string();
+                store
+                    .with_connection("auth_code_take", move |connection| {
+                        let tx = connection
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (auth_code_take) transaction start failed: {error}"
+                                ))
+                            })?;
+
+                        let row = tx
+                            .query_row(
+                                "SELECT record_json, expires_at FROM oidc_auth_codes WHERE code = ?1",
+                                params![code],
+                                |row| {
+                                    let record_json: String = row.get(0)?;
+                                    let expires_at: i64 = row.get(1)?;
+                                    Ok((record_json, expires_at))
+                                },
+                            )
+                            .optional()
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (auth_code_take) read failed: {error}"
+                                ))
+                            })?;
+
+                        let Some((record_json, expires_at)) = row else {
+                            tx.commit().map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (auth_code_take) transaction commit failed: {error}"
+                                ))
+                            })?;
+                            return Ok(None);
+                        };
+
+                        tx.execute("DELETE FROM oidc_auth_codes WHERE code = ?1", params![code])
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (auth_code_take) delete failed: {error}"
+                                ))
+                            })?;
+                        tx.commit().map_err(|error| {
+                            ApiError::ServiceUnavailable(format!(
+                                "auth state store (auth_code_take) transaction commit failed: {error}"
+                            ))
+                        })?;
+
+                        let mut record: AuthCodeRecord = serde_json::from_str(&record_json)
+                            .map_err(|error| {
+                                ApiError::Internal(format!(
+                                    "parse sqlite auth-code record failed: {error}"
+                                ))
+                            })?;
+                        record.expires_at = timestamp_to_datetime(expires_at, "auth_code_expires_at")?;
+                        Ok(Some(record))
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn auth_code_delete(&self, code: &str) -> Result<(), ApiError> {
+        match self {
+            Self::Memory(store) => {
+                store.auth_codes.write().await.remove(code);
+                Ok(())
+            }
+            Self::Sqlite(store) => {
+                let code = code.to_string();
+                store
+                    .with_connection("auth_code_delete", move |connection| {
+                        connection
+                            .execute("DELETE FROM oidc_auth_codes WHERE code = ?1", params![code])
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (auth_code_delete) failed: {error}"
+                                ))
+                            })?;
+                        Ok(())
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn counts(&self) -> Result<(usize, usize), ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let challenges = store.challenges.read().await.len();
+                let auth_codes = store.auth_codes.read().await.len();
+                Ok((challenges, auth_codes))
+            }
+            Self::Sqlite(store) => {
+                store
+                    .with_connection("counts", move |connection| {
+                        let challenge_count: i64 = connection
+                            .query_row("SELECT COUNT(*) FROM oidc_auth_challenges", [], |row| {
+                                row.get(0)
+                            })
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (counts challenge) failed: {error}"
+                                ))
+                            })?;
+                        let auth_code_count: i64 = connection
+                            .query_row("SELECT COUNT(*) FROM oidc_auth_codes", [], |row| row.get(0))
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (counts auth_code) failed: {error}"
+                                ))
+                            })?;
+                        Ok((challenge_count as usize, auth_code_count as usize))
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn cleanup_expired(
+        &self,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<ExpiredCleanupSummary, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let mut summary = ExpiredCleanupSummary::default();
+                {
+                    let mut challenges = store.challenges.write().await;
+                    let before = challenges.len();
+                    challenges.retain(|_, item| item.expires_at > now);
+                    summary.removed_challenges = before.saturating_sub(challenges.len());
+                }
+                {
+                    let mut auth_codes = store.auth_codes.write().await;
+                    let before = auth_codes.len();
+                    auth_codes.retain(|_, item| item.expires_at > now);
+                    summary.removed_auth_codes = before.saturating_sub(auth_codes.len());
+                }
+                Ok(summary)
+            }
+            Self::Sqlite(store) => {
+                let now_ts = now.timestamp();
+                store
+                    .with_connection("cleanup_expired", move |connection| {
+                        let removed_challenges = connection
+                            .execute(
+                                "DELETE FROM oidc_auth_challenges WHERE expires_at <= ?1",
+                                params![now_ts],
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (cleanup_expired challenge) failed: {error}"
+                                ))
+                            })?;
+                        let removed_auth_codes = connection
+                            .execute(
+                                "DELETE FROM oidc_auth_codes WHERE expires_at <= ?1",
+                                params![now_ts],
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (cleanup_expired auth_code) failed: {error}"
+                                ))
+                            })?;
+                        Ok(ExpiredCleanupSummary {
+                            removed_challenges,
+                            removed_auth_codes,
+                        })
+                    })
+                    .await
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn set_challenge_expiry_for_test(
+        &self,
+        challenge_id: Uuid,
+        expires_at: chrono::DateTime<Utc>,
+    ) -> Result<(), ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let mut challenges = store.challenges.write().await;
+                let challenge = challenges
+                    .get_mut(&challenge_id)
+                    .ok_or_else(|| ApiError::NotFound("challenge not found".to_string()))?;
+                challenge.expires_at = expires_at;
+                Ok(())
+            }
+            Self::Sqlite(store) => {
+                let challenge_key = challenge_id.to_string();
+                let expires_at_ts = expires_at.timestamp();
+                store
+                    .with_connection("set_challenge_expiry_for_test", move |connection| {
+                        connection
+                            .execute(
+                                "UPDATE oidc_auth_challenges SET expires_at = ?1 WHERE challenge_id = ?2",
+                                params![expires_at_ts, challenge_key],
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "auth state store (set_challenge_expiry_for_test) failed: {error}"
+                                ))
+                            })?;
+                        Ok(())
+                    })
+                    .await
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -147,19 +753,36 @@ impl AppState {
                 auth_code_ttl_seconds,
                 rate_limit_window_seconds: rate_limit_window_seconds.max(1),
                 rate_limit_max_requests: rate_limit_max_requests.max(1),
+                auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
             },
         )
     }
 
+    #[cfg(test)]
     fn with_token_signing(
         resolver_base_url: String,
         issuer: String,
         token_signing_keys: Vec<TokenSigningKey>,
         config: AppRuntimeConfig,
     ) -> Self {
+        Self::with_token_signing_and_auth_state(
+            resolver_base_url,
+            issuer,
+            token_signing_keys,
+            config,
+            AuthStateBackend::memory(),
+        )
+    }
+
+    fn with_token_signing_and_auth_state(
+        resolver_base_url: String,
+        issuer: String,
+        token_signing_keys: Vec<TokenSigningKey>,
+        config: AppRuntimeConfig,
+        auth_state_backend: AuthStateBackend,
+    ) -> Self {
         Self {
-            challenges: Arc::new(RwLock::new(HashMap::new())),
-            auth_codes: Arc::new(RwLock::new(HashMap::new())),
+            auth_state_backend,
             rate_limiter: RateLimiter::new(
                 config.rate_limit_window_seconds,
                 config.rate_limit_max_requests,
@@ -172,7 +795,60 @@ impl AppState {
             id_token_ttl_seconds: config.id_token_ttl_seconds,
             challenge_ttl_seconds: config.challenge_ttl_seconds,
             auth_code_ttl_seconds: config.auth_code_ttl_seconds,
+            auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
+            last_auth_state_cleanup_at: Arc::new(RwLock::new(Utc::now())),
         }
+    }
+
+    async fn maybe_cleanup_expired_auth_state(&self) -> Result<(), ApiError> {
+        let now = Utc::now();
+        {
+            let last_cleanup_at = self.last_auth_state_cleanup_at.read().await;
+            if (now - *last_cleanup_at).num_seconds() < self.auth_state_cleanup_interval_seconds {
+                return Ok(());
+            }
+        }
+        {
+            let mut last_cleanup_at = self.last_auth_state_cleanup_at.write().await;
+            if (now - *last_cleanup_at).num_seconds() < self.auth_state_cleanup_interval_seconds {
+                return Ok(());
+            }
+            *last_cleanup_at = now;
+        }
+
+        let summary = self.auth_state_backend.cleanup_expired(now).await?;
+        if summary.total_removed() > 0 {
+            info!(
+                event = "auth_state_cleanup",
+                backend = self.auth_state_backend.name(),
+                removed_challenges = summary.removed_challenges,
+                removed_auth_codes = summary.removed_auth_codes,
+                "removed expired auth-state records"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn insert_auth_code_for_test(
+        &self,
+        code: impl Into<String>,
+        record: AuthCodeRecord,
+    ) -> Result<(), ApiError> {
+        self.auth_state_backend
+            .auth_code_insert(code.into(), record)
+            .await
+    }
+
+    #[cfg(test)]
+    async fn set_challenge_expiry_for_test(
+        &self,
+        challenge_id: Uuid,
+        expires_at: chrono::DateTime<Utc>,
+    ) -> Result<(), ApiError> {
+        self.auth_state_backend
+            .set_challenge_expiry_for_test(challenge_id, expires_at)
+            .await
     }
 
     fn active_signing_key(&self) -> Result<&TokenSigningKey, ApiError> {
@@ -338,12 +1014,14 @@ const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
 const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 600;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
+const DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS: i64 = 30;
 const MAX_CHALLENGE_TTL_SECONDS: i64 = 900;
 const MAX_AUTH_CODE_TTL_SECONDS: i64 = 600;
 const MAX_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
 const MAX_ID_TOKEN_TTL_SECONDS: i64 = 900;
 const MAX_RATE_LIMIT_WINDOW_SECONDS: i64 = 3600;
 const MAX_RATE_LIMIT_MAX_REQUESTS: u32 = 10_000;
+const MAX_AUTH_STATE_CLEANUP_INTERVAL_SECONDS: i64 = 3600;
 
 #[tokio::main]
 async fn main() {
@@ -361,13 +1039,16 @@ async fn main() {
         .trim_end_matches('/')
         .to_string();
     let config = AppRuntimeConfig::from_env();
+    let auth_state_backend = AuthStateBackend::from_env()
+        .unwrap_or_else(|error| panic!("configure auth-state backend failed: {error}"));
     let token_signing_keys = load_token_signing_keys();
 
-    let state = AppState::with_token_signing(
+    let state = AppState::with_token_signing_and_auth_state(
         resolver_base_url.clone(),
         issuer.clone(),
         token_signing_keys,
         config.clone(),
+        auth_state_backend.clone(),
     );
     let app = build_app(state.clone());
 
@@ -387,6 +1068,8 @@ async fn main() {
         auth_code_ttl_seconds = config.auth_code_ttl_seconds,
         rate_limit_window_seconds = config.rate_limit_window_seconds,
         rate_limit_max_requests = config.rate_limit_max_requests,
+        auth_state_backend = auth_state_backend.name(),
+        auth_state_cleanup_interval_seconds = config.auth_state_cleanup_interval_seconds,
         "starting oidc bridge service"
     );
 
@@ -443,18 +1126,19 @@ async fn healthz() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn readyz(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let challenge_count = state.challenges.read().await.len();
-    let auth_code_count = state.auth_codes.read().await.len();
+async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+    let (challenge_count, auth_code_count) = state.auth_state_backend.counts().await?;
     let active_signing_kid = state
         .active_signing_key()
         .map(|item| item.kid.clone())
         .unwrap_or_else(|_| "unconfigured".to_string());
 
-    Json(json!({
+    Ok(Json(json!({
         "status": "ready",
         "challengeStoreSize": challenge_count,
         "authCodeStoreSize": auth_code_count,
+        "authStateBackend": state.auth_state_backend.name(),
         "issuer": state.issuer,
         "activeSigningKid": active_signing_kid,
         "publishedJwksKeyCount": state.token_signing_keys.len(),
@@ -462,10 +1146,11 @@ async fn readyz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "idTokenTtlSeconds": state.id_token_ttl_seconds,
         "challengeTtlSeconds": state.challenge_ttl_seconds,
         "authCodeTtlSeconds": state.auth_code_ttl_seconds,
+        "authStateCleanupIntervalSeconds": state.auth_state_cleanup_interval_seconds,
         "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
         "rateLimitMaxRequests": state.rate_limiter.max_requests,
         "resolverBaseUrl": state.resolver_base_url
-    }))
+    })))
 }
 
 async fn rate_limit_middleware(
@@ -610,14 +1295,15 @@ async fn authorize_with_code(
     query: &AuthorizeQuery,
     code: &str,
 ) -> Result<Response, ApiError> {
-    let auth_code = {
-        let codes = state.auth_codes.read().await;
-        codes.get(code).cloned()
-    }
-    .ok_or_else(|| ApiError::BadRequest("invalid authorization code".to_string()))?;
+    state.maybe_cleanup_expired_auth_state().await?;
+    let auth_code = state
+        .auth_state_backend
+        .auth_code_get(code)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest("invalid authorization code".to_string()))?;
 
     if Utc::now() > auth_code.expires_at {
-        state.auth_codes.write().await.remove(code);
+        state.auth_state_backend.auth_code_delete(code).await?;
         return Err(ApiError::BadRequest(
             "authorization code has expired".to_string(),
         ));
@@ -655,6 +1341,8 @@ async fn create_challenge(
     State(state): State<AppState>,
     Json(request): Json<ChallengeRequest>,
 ) -> Result<Json<ChallengeResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+
     if !request.did.starts_with("did:dtg:") {
         return Err(ApiError::BadRequest(
             "did must use did:dtg method".to_string(),
@@ -744,7 +1432,10 @@ async fn create_challenge(
         used: false,
     };
 
-    state.challenges.write().await.insert(challenge_id, record);
+    state
+        .auth_state_backend
+        .challenge_insert(challenge_id, record)
+        .await?;
     info!(
         event = "did_auth_challenge",
         result = "issued",
@@ -752,6 +1443,7 @@ async fn create_challenge(
         did = %request.did,
         audience = %audience,
         challenge_id = %challenge_id,
+        auth_state_backend = state.auth_state_backend.name(),
         "challenge issued"
     );
 
@@ -767,10 +1459,11 @@ async fn verify_challenge(
     State(state): State<AppState>,
     Json(request): Json<VerifyRequest>,
 ) -> Result<Json<VerifyResponse>, ApiError> {
-    let challenge = {
-        let challenges = state.challenges.read().await;
-        challenges.get(&request.challenge_id).cloned()
-    };
+    state.maybe_cleanup_expired_auth_state().await?;
+    let challenge = state
+        .auth_state_backend
+        .challenge_get(request.challenge_id)
+        .await?;
 
     let Some(challenge) = challenge else {
         log_auth_decision(
@@ -855,39 +1548,39 @@ async fn verify_challenge(
         }));
     }
 
-    {
-        let mut challenges = state.challenges.write().await;
-        let challenge = challenges
-            .get_mut(&request.challenge_id)
-            .ok_or_else(|| ApiError::NotFound("challenge not found".to_string()))?;
-        if challenge.used {
-            log_auth_decision(
-                "rejected",
-                "challenge_replayed",
-                &request.did,
-                request.challenge_id,
-            );
-            return Err(ApiError::Conflict(
-                "challenge has already been used".to_string(),
-            ));
-        }
-        challenge.used = true;
+    let marked_used = state
+        .auth_state_backend
+        .challenge_mark_used(request.challenge_id)
+        .await?;
+    if !marked_used {
+        log_auth_decision(
+            "rejected",
+            "challenge_replayed",
+            &request.did,
+            request.challenge_id,
+        );
+        return Err(ApiError::Conflict(
+            "challenge has already been used".to_string(),
+        ));
     }
 
     let authorization_code = Uuid::new_v4().to_string();
     let auth_code_expires_at = Utc::now() + Duration::seconds(state.auth_code_ttl_seconds);
-    state.auth_codes.write().await.insert(
-        authorization_code.clone(),
-        AuthCodeRecord {
-            did: challenge.did.clone(),
-            client_id: challenge.client_id.clone(),
-            redirect_uri: challenge.redirect_uri.clone(),
-            state: challenge.state.clone(),
-            scope: challenge.scope.clone(),
-            nonce: challenge.nonce.clone(),
-            expires_at: auth_code_expires_at,
-        },
-    );
+    state
+        .auth_state_backend
+        .auth_code_insert(
+            authorization_code.clone(),
+            AuthCodeRecord {
+                did: challenge.did.clone(),
+                client_id: challenge.client_id.clone(),
+                redirect_uri: challenge.redirect_uri.clone(),
+                state: challenge.state.clone(),
+                scope: challenge.scope.clone(),
+                nonce: challenge.nonce.clone(),
+                expires_at: auth_code_expires_at,
+            },
+        )
+        .await?;
 
     log_auth_decision("success", "verified", &request.did, request.challenge_id);
     info!(
@@ -898,6 +1591,7 @@ async fn verify_challenge(
         domain = %challenge.domain,
         verification_method_id = %request.verification_method_id,
         auth_code_expires_at = %auth_code_expires_at,
+        auth_state_backend = state.auth_state_backend.name(),
         "did auth verification succeeded"
     );
     Ok(Json(VerifyResponse {
@@ -974,6 +1668,8 @@ fn parse_token_request(
 }
 
 async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenResponse, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+
     if request.client_id.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "client_id must not be empty".to_string(),
@@ -999,10 +1695,9 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
     }
 
     let code_record = state
-        .auth_codes
-        .write()
-        .await
-        .remove(&request.code)
+        .auth_state_backend
+        .auth_code_take(&request.code)
+        .await?
         .ok_or_else(|| ApiError::BadRequest("invalid authorization code".to_string()))?;
 
     if Utc::now() > code_record.expires_at {
@@ -1095,6 +1790,7 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
         did = %code_record.did,
         scope = ?code_record.scope,
         nonce = ?code_record.nonce,
+        auth_state_backend = state.auth_state_backend.name(),
         "token exchange succeeded"
     );
     log_token_decision(
@@ -1555,6 +2251,7 @@ enum ApiError {
     NotFound(String),
     Conflict(String),
     TooManyRequests(String),
+    ServiceUnavailable(String),
     Upstream(String),
     Internal(String),
 }
@@ -1566,6 +2263,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
+            ApiError::ServiceUnavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             ApiError::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
             ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
@@ -1648,18 +2346,21 @@ mod tests {
     async fn authorize_redirects_with_code_and_state() {
         let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
         let code = "auth-code-123";
-        state.auth_codes.write().await.insert(
-            code.to_string(),
-            AuthCodeRecord {
-                did: "did:dtg:dev:alice".to_string(),
-                client_id: "wallet-ui".to_string(),
-                redirect_uri: Some("http://localhost:3000/callback".to_string()),
-                state: Some("xyz".to_string()),
-                scope: Some("openid did_auth".to_string()),
-                nonce: Some("nonce-1".to_string()),
-                expires_at: Utc::now() + Duration::seconds(60),
-            },
-        );
+        state
+            .insert_auth_code_for_test(
+                code,
+                AuthCodeRecord {
+                    did: "did:dtg:dev:alice".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("xyz".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-1".to_string()),
+                    expires_at: Utc::now() + Duration::seconds(60),
+                },
+            )
+            .await
+            .expect("auth code should insert for test");
 
         let response = authorize(
             State(state),
@@ -1830,13 +2531,13 @@ mod tests {
             _ => panic!("expected bad request for mismatch"),
         }
 
-        {
-            let mut challenges = state.challenges.write().await;
-            let challenge = challenges
-                .get_mut(&challenge_response.challenge_id)
-                .expect("challenge should be present");
-            challenge.expires_at = Utc::now() - Duration::seconds(1);
-        }
+        state
+            .set_challenge_expiry_for_test(
+                challenge_response.challenge_id,
+                Utc::now() - Duration::seconds(1),
+            )
+            .await
+            .expect("challenge expiry override should succeed");
 
         let expired_error = verify_challenge(
             State(state.clone()),
@@ -1946,18 +2647,21 @@ mod tests {
     #[tokio::test]
     async fn token_exchange_rejects_expired_authorization_code() {
         let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
-        state.auth_codes.write().await.insert(
-            "expired-code".to_string(),
-            AuthCodeRecord {
-                did: "did:dtg:dev:expired".to_string(),
-                client_id: "wallet-ui".to_string(),
-                redirect_uri: Some("http://localhost:3000/callback".to_string()),
-                state: Some("abc".to_string()),
-                scope: Some("openid did_auth".to_string()),
-                nonce: Some("nonce-1".to_string()),
-                expires_at: Utc::now() - Duration::seconds(1),
-            },
-        );
+        state
+            .insert_auth_code_for_test(
+                "expired-code",
+                AuthCodeRecord {
+                    did: "did:dtg:dev:expired".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("abc".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-1".to_string()),
+                    expires_at: Utc::now() - Duration::seconds(1),
+                },
+            )
+            .await
+            .expect("expired auth code should insert for test");
 
         let token_error = token_exchange(
             state,
@@ -2179,20 +2883,24 @@ mod tests {
                 auth_code_ttl_seconds: 120,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
+                auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
             },
         );
-        state.auth_codes.write().await.insert(
-            "valid-code".to_string(),
-            AuthCodeRecord {
-                did: "did:dtg:dev:token-user".to_string(),
-                client_id: "wallet-ui".to_string(),
-                redirect_uri: Some("http://localhost:3000/callback".to_string()),
-                state: Some("state-1".to_string()),
-                scope: Some("openid did_auth".to_string()),
-                nonce: Some("nonce-123".to_string()),
-                expires_at: Utc::now() + Duration::seconds(60),
-            },
-        );
+        state
+            .insert_auth_code_for_test(
+                "valid-code",
+                AuthCodeRecord {
+                    did: "did:dtg:dev:token-user".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("state-1".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-123".to_string()),
+                    expires_at: Utc::now() + Duration::seconds(60),
+                },
+            )
+            .await
+            .expect("valid auth code should insert for test");
 
         let token_response = token_exchange(
             state.clone(),
@@ -2310,6 +3018,7 @@ mod tests {
                 auth_code_ttl_seconds: 120,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
+                auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
             },
         );
 
@@ -2343,6 +3052,7 @@ mod tests {
                 auth_code_ttl_seconds: 120,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
+                auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
             },
         );
         let app = build_app(state.clone());
@@ -2355,18 +3065,21 @@ mod tests {
         let auth_code = "interop-code".to_string();
         let redirect_uri = "http://localhost:3000/callback".to_string();
 
-        state.auth_codes.write().await.insert(
-            auth_code.clone(),
-            AuthCodeRecord {
-                did: "did:dtg:dev:interop".to_string(),
-                client_id: "wallet-ui".to_string(),
-                redirect_uri: Some(redirect_uri.clone()),
-                state: Some("state-1".to_string()),
-                scope: Some("openid did_auth".to_string()),
-                nonce: Some(nonce.secret().to_string()),
-                expires_at: Utc::now() + Duration::seconds(120),
-            },
-        );
+        state
+            .insert_auth_code_for_test(
+                auth_code.clone(),
+                AuthCodeRecord {
+                    did: "did:dtg:dev:interop".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some(redirect_uri.clone()),
+                    state: Some("state-1".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some(nonce.secret().to_string()),
+                    expires_at: Utc::now() + Duration::seconds(120),
+                },
+            )
+            .await
+            .expect("interop auth code should insert for test");
 
         let http_client = reqwest::ClientBuilder::new()
             .redirect(reqwest::redirect::Policy::none())
@@ -2405,6 +3118,96 @@ mod tests {
         assert!(token_response.access_token().secret().len() > 20);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn sqlite_auth_state_enforces_one_time_use_across_replicas() {
+        let db_path = unique_sqlite_test_path("auth-state-one-time");
+        let backend_a = AuthStateBackend::sqlite(db_path.clone()).expect("sqlite backend a");
+        let backend_b = AuthStateBackend::sqlite(db_path.clone()).expect("sqlite backend b");
+
+        let challenge_id = Uuid::new_v4();
+        backend_a
+            .challenge_insert(
+                challenge_id,
+                ChallengeRecord {
+                    did: "did:dtg:dev:shared".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    domain: "wallet.local".to_string(),
+                    audience: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("state-1".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-1".to_string()),
+                    message: "did-auth\nnonce=nonce-1".to_string(),
+                    expires_at: Utc::now() + Duration::seconds(120),
+                    used: false,
+                },
+            )
+            .await
+            .expect("challenge insert");
+
+        let (left, right) = tokio::join!(
+            backend_a.challenge_mark_used(challenge_id),
+            backend_b.challenge_mark_used(challenge_id)
+        );
+        let mut outcomes = vec![
+            left.expect("left challenge_mark_used"),
+            right.expect("right challenge_mark_used"),
+        ];
+        outcomes.sort();
+        assert_eq!(outcomes, vec![false, true]);
+
+        let code = "shared-auth-code".to_string();
+        backend_a
+            .auth_code_insert(
+                code.clone(),
+                AuthCodeRecord {
+                    did: "did:dtg:dev:shared".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("state-1".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-1".to_string()),
+                    expires_at: Utc::now() + Duration::seconds(120),
+                },
+            )
+            .await
+            .expect("auth code insert");
+
+        let (take_left, take_right) = tokio::join!(
+            backend_a.auth_code_take(&code),
+            backend_b.auth_code_take(&code)
+        );
+        let successful_takes = [
+            take_left.expect("left auth_code_take"),
+            take_right.expect("right auth_code_take"),
+        ]
+        .into_iter()
+        .filter(|entry| entry.is_some())
+        .count();
+        assert_eq!(successful_takes, 1);
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_auth_state_store_outage_fails_closed() {
+        let db_path = unique_sqlite_test_path("auth-state-outage");
+        let backend = AuthStateBackend::sqlite(db_path.clone()).expect("sqlite backend");
+
+        let connection = Connection::open(&db_path).expect("open sqlite for schema tamper");
+        connection
+            .execute_batch("DROP TABLE oidc_auth_codes;")
+            .expect("drop table");
+
+        let error = backend
+            .auth_code_get("any")
+            .await
+            .expect_err("store outage should fail closed");
+        assert!(matches!(error, ApiError::ServiceUnavailable(_)));
+
+        let _ = fs::remove_file(db_path);
     }
 
     fn test_signing_key(kid: &str, seed: [u8; 32]) -> TokenSigningKey {
@@ -2487,5 +3290,11 @@ mod tests {
         });
 
         (format!("http://{}", addr), handle)
+    }
+
+    fn unique_sqlite_test_path(prefix: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!("{prefix}-{}.db", Uuid::new_v4()));
+        path
     }
 }

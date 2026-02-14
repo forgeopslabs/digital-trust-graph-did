@@ -133,6 +133,12 @@ Wire-format notes:
 - `/token` response shape follows request interoperability mode:
   - form-urlencoded requests return OIDC snake_case token fields (`access_token`, `id_token`, `token_type`, `expires_in`)
   - JSON requests return camelCase token fields (`accessToken`, `idToken`, `tokenType`, `expiresIn`) for backward compatibility
+- `/readyz` includes auth-state backend diagnostics:
+  - `authStateBackend`
+  - `challengeStoreSize`
+  - `authCodeStoreSize`
+- auth-state store failures are fail-closed:
+  - `/did/challenge`, `/did/verify`, and `/token` return HTTP `503` if store access fails
 
 `POST /did/challenge` request fields:
 - `did`

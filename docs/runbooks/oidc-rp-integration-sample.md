@@ -13,6 +13,40 @@ cargo run -p resolver-service
 RESOLVER_BASE_URL=http://127.0.0.1:8081 cargo run -p oidc-bridge-service
 ```
 
+## Multi-Replica Auth-State Configuration (M4-06)
+
+For horizontal OIDC bridge replicas, use a shared durable auth-state backend.
+
+```bash
+RESOLVER_BASE_URL=http://127.0.0.1:8081 \
+OIDC_AUTH_STATE_BACKEND=sqlite \
+OIDC_AUTH_STATE_SQLITE_PATH=./data/oidc-auth-state.db \
+OIDC_AUTH_STATE_CLEANUP_INTERVAL_SECONDS=30 \
+cargo run -p oidc-bridge-service
+```
+
+- `OIDC_AUTH_STATE_BACKEND`:
+  - `memory` (default, single-instance only)
+  - `sqlite` (durable shared store)
+- `OIDC_AUTH_STATE_SQLITE_PATH`: sqlite file path used when backend is `sqlite`.
+- `OIDC_AUTH_STATE_CLEANUP_INTERVAL_SECONDS`: periodic expired-record cleanup cadence.
+
+### Rollout and Fallback
+
+1. Deploy canary replica with `OIDC_AUTH_STATE_BACKEND=sqlite`.
+2. Confirm `/readyz` reports `"authStateBackend": "sqlite"` and monitor store error rates.
+3. Roll remaining replicas.
+4. Roll back by setting `OIDC_AUTH_STATE_BACKEND=memory` and restarting replicas.
+
+Fallback note: switching from `sqlite` to `memory` drops in-flight auth sessions on restart.
+
+### Store Outage Behavior
+
+Auth-state backend failures are fail-closed:
+
+- challenge issuance, challenge verification, and token exchange return HTTP `503`
+- replay protections are never bypassed during storage failures
+
 ## Run the Sample
 
 The sample creates (or reuses) a test DID, starts `/authorize`, performs DID challenge+verify, follows authorize redirect semantics, and exchanges code at `/token`.
