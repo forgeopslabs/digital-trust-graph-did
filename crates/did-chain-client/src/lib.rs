@@ -4,13 +4,19 @@ use chrono::Utc;
 use did_core::{
     DidAction, DidDocument, DidEvent, DidRecord, KeyType, ServiceEndpoint, VerificationMethod,
 };
+use sp_core::{Pair as _, sr25519};
+use sp_runtime::{
+    MultiSignature as SpMultiSignature,
+    traits::{IdentifyAccount, Verify},
+};
 use subxt::{
-    OnlineClient, PolkadotConfig,
+    Config, OnlineClient, PolkadotConfig,
+    config::substrate::{AccountId32, MultiSignature},
     tx::{Payload, Signer},
     utils::H256,
 };
 use thiserror::Error;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tracing::warn;
 use url::Url;
 
@@ -29,6 +35,7 @@ pub struct ChainClientConfig {
     pub request_timeout: Duration,
     pub tx_timeout: Duration,
     pub max_submit_retries: u8,
+    pub retry_backoff: Duration,
 }
 
 impl Default for ChainClientConfig {
@@ -38,7 +45,44 @@ impl Default for ChainClientConfig {
             request_timeout: Duration::from_secs(8),
             tx_timeout: Duration::from_secs(30),
             max_submit_retries: 2,
+            retry_backoff: Duration::from_millis(250),
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct Sr25519PairSigner {
+    account_id: <PolkadotConfig as Config>::AccountId,
+    signer: sr25519::Pair,
+}
+
+impl std::fmt::Debug for Sr25519PairSigner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Sr25519PairSigner")
+    }
+}
+
+impl Sr25519PairSigner {
+    pub fn from_uri(uri: &str) -> Result<Self, ChainClientError> {
+        let signer = sr25519::Pair::from_string(uri, None)
+            .map_err(|error| ChainClientError::InvalidData(error.to_string()))?;
+        let account_id = <SpMultiSignature as Verify>::Signer::from(signer.public()).into_account();
+
+        Ok(Self {
+            account_id: AccountId32(account_id.into()),
+            signer,
+        })
+    }
+}
+
+impl subxt::tx::Signer<PolkadotConfig> for Sr25519PairSigner {
+    fn account_id(&self) -> <PolkadotConfig as Config>::AccountId {
+        self.account_id.clone()
+    }
+
+    fn sign(&self, signer_payload: &[u8]) -> <PolkadotConfig as Config>::Signature {
+        let signature = self.signer.sign(signer_payload);
+        MultiSignature::Sr25519(signature.0)
     }
 }
 
@@ -508,7 +552,21 @@ impl DidChainClient {
             let progress = match submit {
                 Ok(progress) => progress,
                 Err(error) if attempt < retries => {
-                    warn!(attempt, retries, error = %error, "retrying transaction submission");
+                    let error_message = error.to_string();
+                    if !is_retryable_submit_error(&error_message) {
+                        return Err(ChainClientError::Rpc(error_message));
+                    }
+                    let backoff = retry_backoff(self.config.retry_backoff, attempt);
+                    let retry_class = retry_classification(&error_message);
+                    warn!(
+                        attempt,
+                        retries,
+                        ?retry_class,
+                        backoff_ms = backoff.as_millis(),
+                        error = %error_message,
+                        "retrying transaction submission"
+                    );
+                    sleep(backoff).await;
                     continue;
                 }
                 Err(error) => return Err(ChainClientError::Rpc(error.to_string())),
@@ -522,12 +580,32 @@ impl DidChainClient {
             let in_block = match in_block {
                 Ok(Ok(in_block)) => in_block,
                 Ok(Err(error)) if attempt < retries => {
-                    warn!(attempt, retries, error = %error, "retrying transaction finalization wait");
+                    let error_message = error.to_string();
+                    if !is_retryable_finalization_error(&error_message) {
+                        return Err(ChainClientError::Rpc(error_message));
+                    }
+                    let backoff = retry_backoff(self.config.retry_backoff, attempt);
+                    warn!(
+                        attempt,
+                        retries,
+                        backoff_ms = backoff.as_millis(),
+                        error = %error_message,
+                        "retrying transaction finalization wait"
+                    );
+                    sleep(backoff).await;
                     continue;
                 }
                 Ok(Err(error)) => return Err(ChainClientError::Rpc(error.to_string())),
                 Err(error) if attempt < retries => {
-                    warn!(attempt, retries, error = %error, "retrying timed out transaction");
+                    let backoff = retry_backoff(self.config.retry_backoff, attempt);
+                    warn!(
+                        attempt,
+                        retries,
+                        backoff_ms = backoff.as_millis(),
+                        error = %error,
+                        "retrying timed out transaction"
+                    );
+                    sleep(backoff).await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -603,6 +681,75 @@ impl DidChainClient {
             Ok(None)
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryClass {
+    NonceConflict,
+    Transient,
+    NonRetryable,
+}
+
+fn retry_backoff(base: Duration, attempt: u8) -> Duration {
+    let exponent = u32::from(attempt.saturating_sub(1)).min(5);
+    let multiplier = 1u32 << exponent;
+    base.saturating_mul(multiplier)
+}
+
+fn retry_classification(message: &str) -> RetryClass {
+    let lower = message.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &[
+            "priority is too low",
+            "invalid transaction: stale",
+            "transaction is outdated",
+            "already imported",
+            "future",
+        ],
+    ) {
+        return RetryClass::NonceConflict;
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "timeout",
+            "temporarily unavailable",
+            "connection",
+            "disconnected",
+            "closed",
+            "restart required",
+            "reorg",
+            "pool is full",
+        ],
+    ) {
+        return RetryClass::Transient;
+    }
+
+    RetryClass::NonRetryable
+}
+
+fn is_retryable_submit_error(message: &str) -> bool {
+    !matches!(retry_classification(message), RetryClass::NonRetryable)
+}
+
+fn is_retryable_finalization_error(message: &str) -> bool {
+    contains_any(
+        &message.to_ascii_lowercase(),
+        &[
+            "timeout",
+            "temporarily unavailable",
+            "connection",
+            "disconnected",
+            "closed",
+            "reorg",
+        ],
+    )
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
 }
 
 fn convert_methods(
@@ -780,45 +927,7 @@ fn timestamp_from_unix_millis(value: u64) -> chrono::DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sp_core::{Pair as _, sr25519};
-    use sp_runtime::{
-        MultiSignature as SpMultiSignature,
-        traits::{IdentifyAccount, Verify},
-    };
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use subxt::{
-        Config,
-        config::substrate::{AccountId32, MultiSignature},
-    };
-
-    #[derive(Clone)]
-    struct Sr25519PairSigner {
-        account_id: <PolkadotConfig as Config>::AccountId,
-        signer: sr25519::Pair,
-    }
-
-    impl Sr25519PairSigner {
-        fn from_dev_uri(uri: &str) -> Self {
-            let signer = sr25519::Pair::from_string(uri, None).expect("valid dev signer URI");
-            let account_id =
-                <SpMultiSignature as Verify>::Signer::from(signer.public()).into_account();
-            Self {
-                account_id: AccountId32(account_id.into()),
-                signer,
-            }
-        }
-    }
-
-    impl subxt::tx::Signer<PolkadotConfig> for Sr25519PairSigner {
-        fn account_id(&self) -> <PolkadotConfig as Config>::AccountId {
-            self.account_id.clone()
-        }
-
-        fn sign(&self, signer_payload: &[u8]) -> <PolkadotConfig as Config>::Signature {
-            let signature = self.signer.sign(signer_payload);
-            MultiSignature::Sr25519(signature.0)
-        }
-    }
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn lifecycle_input(did: &str, method_id: &str, public_key_multibase: &str) -> DidDocumentInput {
         DidDocumentInput {
@@ -861,6 +970,35 @@ mod tests {
         assert_eq!(parse_key_type("unknown"), KeyType::Ed25519);
     }
 
+    #[test]
+    fn retry_classification_detects_nonce_conflict_and_transient_errors() {
+        assert_eq!(
+            retry_classification("Priority is too low: (2 vs 4)"),
+            RetryClass::NonceConflict
+        );
+        assert!(is_retryable_submit_error("Priority is too low: (2 vs 4)"));
+        assert!(is_retryable_submit_error("rpc connection closed by peer"));
+        assert!(!is_retryable_submit_error(
+            "Module error: Some(\"DidAlreadyExists\")"
+        ));
+    }
+
+    #[test]
+    fn retry_backoff_scales_exponentially_with_cap() {
+        let base = Duration::from_millis(100);
+        assert_eq!(retry_backoff(base, 1), Duration::from_millis(100));
+        assert_eq!(retry_backoff(base, 2), Duration::from_millis(200));
+        assert_eq!(retry_backoff(base, 3), Duration::from_millis(400));
+        assert_eq!(retry_backoff(base, 7), Duration::from_millis(3_200));
+        assert_eq!(retry_backoff(base, 8), Duration::from_millis(3_200));
+    }
+
+    #[test]
+    fn signer_from_invalid_uri_returns_invalid_data_error() {
+        let error = Sr25519PairSigner::from_uri("not-a-valid-uri").expect_err("invalid signer URI");
+        assert!(matches!(error, ChainClientError::InvalidData(_)));
+    }
+
     #[tokio::test]
     #[ignore = "requires local devnet with did-enabled runtime"]
     async fn integration_reads_finalized_head_from_devnet() {
@@ -880,7 +1018,7 @@ mod tests {
         let client = DidChainClient::connect(ChainClientConfig::default())
             .await
             .expect("connect chain client");
-        let signer = Sr25519PairSigner::from_dev_uri("//Alice");
+        let signer = Sr25519PairSigner::from_uri("//Alice").expect("load Alice signer");
 
         let did = unique_test_did();
         let method_v1 = format!("{did}#key-1");

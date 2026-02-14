@@ -9,6 +9,8 @@ authors.workspace = true
 chrono.workspace = true
 did-core = { path = "../did-core" }
 hex.workspace = true
+sp-core = { version = "36.1.0", default-features = false, features = ["std"] }
+sp-runtime = { version = "41.1.0", default-features = false, features = ["std"] }
 subxt.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -16,6 +18,4 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-sp-core = { version = "36.1.0", default-features = false, features = ["std"] }
-sp-runtime = { version = "41.1.0", default-features = false, features = ["std"] }
 tokio.workspace = true

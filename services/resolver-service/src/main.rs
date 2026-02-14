@@ -13,11 +13,11 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, ErrorResponse, RecoverDidRequest, RotateKeyRequest,
     UpdateDidRequest,
 };
-use did_chain_client::{ChainClientConfig, DidChainClient};
+use did_chain_client::{ChainClientConfig, ChainClientError, DidChainClient, Sr25519PairSigner};
 use did_core::validate_did;
 use did_resolver::{
-    ChainResolverEngine, InMemoryDidStore, ResolverEngine, ResolverError, RuntimeResolverEngine,
-    StoreError,
+    ChainResolverEngine, InMemoryDidStore, MutationResult, ResolverEngine, ResolverError,
+    RuntimeResolverEngine, StoreError,
 };
 use did_runtime::{DidRuntime, RuntimeErrorCode};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ use tracing::{error, info};
 enum ResolverBackend {
     InMemory(ResolverEngine<InMemoryDidStore>),
     Runtime(RuntimeResolverEngine),
-    Chain(ChainResolverEngine),
+    Chain(Box<ChainResolverEngine>),
 }
 
 impl ResolverBackend {
@@ -151,13 +151,16 @@ async fn main() {
         "chain" => {
             let ws_url =
                 std::env::var("CHAIN_WS_URL").unwrap_or_else(|_| "ws://127.0.0.1:9944".into());
+            let signer_uri =
+                std::env::var("CHAIN_SIGNER_URI").unwrap_or_else(|_| "//Alice".to_string());
             let chain_client = DidChainClient::connect(ChainClientConfig {
                 ws_url,
                 ..ChainClientConfig::default()
             })
             .await
             .expect("connect did chain client");
-            ResolverBackend::Chain(ChainResolverEngine::new(chain_client))
+            let signer = Sr25519PairSigner::from_uri(&signer_uri).expect("load chain signer URI");
+            ResolverBackend::Chain(Box::new(ChainResolverEngine::new(chain_client, signer)))
         }
         _ => ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
     };
@@ -326,26 +329,28 @@ async fn create_did(
     State(state): State<AppState>,
     Json(request): Json<CreateDidRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = match &state.backend {
-        ResolverBackend::InMemory(engine) => {
-            engine.create_did(request).await.map_err(ApiError::from)?
-        }
+    let (record, tx_status) = match &state.backend {
+        ResolverBackend::InMemory(engine) => (
+            engine.create_did(request).await.map_err(ApiError::from)?,
+            None,
+        ),
         ResolverBackend::Runtime(engine) => {
             engine
                 .ensure_min_balance(&request.actor, state.runtime_min_balance)
                 .await;
-            engine.create_did(request).await.map_err(ApiError::from)?
+            (
+                engine.create_did(request).await.map_err(ApiError::from)?,
+                None,
+            )
         }
-        ResolverBackend::Chain(_) => {
-            return Err(ApiError::NotImplemented(
-                "create is not yet supported with chain backend".to_string(),
-            ));
+        ResolverBackend::Chain(engine) => {
+            let mutation = engine.create_did(request).await.map_err(ApiError::from)?;
+            log_chain_mutation("create", &mutation);
+            (mutation.record, Some(mutation.tx))
         }
     };
 
-    Ok(Json(
-        json!({ "document": record.document, "history": record.history }),
-    ))
+    Ok(Json(mutation_response(record, tx_status)))
 }
 
 async fn resolve_did(
@@ -804,30 +809,37 @@ async fn update_did(
     Path(did): Path<String>,
     Json(request): Json<UpdateDidRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = match &state.backend {
-        ResolverBackend::InMemory(engine) => engine
-            .update_did(&did, request)
-            .await
-            .map_err(ApiError::from)?,
+    let (record, tx_status) = match &state.backend {
+        ResolverBackend::InMemory(engine) => (
+            engine
+                .update_did(&did, request)
+                .await
+                .map_err(ApiError::from)?,
+            None,
+        ),
         ResolverBackend::Runtime(engine) => {
             engine
                 .ensure_min_balance(&request.actor, state.runtime_min_balance)
                 .await;
-            engine
+            (
+                engine
+                    .update_did(&did, request)
+                    .await
+                    .map_err(ApiError::from)?,
+                None,
+            )
+        }
+        ResolverBackend::Chain(engine) => {
+            let mutation = engine
                 .update_did(&did, request)
                 .await
-                .map_err(ApiError::from)?
-        }
-        ResolverBackend::Chain(_) => {
-            return Err(ApiError::NotImplemented(
-                "update is not yet supported with chain backend".to_string(),
-            ));
+                .map_err(ApiError::from)?;
+            log_chain_mutation("update", &mutation);
+            (mutation.record, Some(mutation.tx))
         }
     };
 
-    Ok(Json(
-        json!({ "document": record.document, "history": record.history }),
-    ))
+    Ok(Json(mutation_response(record, tx_status)))
 }
 
 async fn rotate_key(
@@ -835,30 +847,37 @@ async fn rotate_key(
     Path(did): Path<String>,
     Json(request): Json<RotateKeyRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = match &state.backend {
-        ResolverBackend::InMemory(engine) => engine
-            .rotate_key(&did, request)
-            .await
-            .map_err(ApiError::from)?,
+    let (record, tx_status) = match &state.backend {
+        ResolverBackend::InMemory(engine) => (
+            engine
+                .rotate_key(&did, request)
+                .await
+                .map_err(ApiError::from)?,
+            None,
+        ),
         ResolverBackend::Runtime(engine) => {
             engine
                 .ensure_min_balance(&request.actor, state.runtime_min_balance)
                 .await;
-            engine
+            (
+                engine
+                    .rotate_key(&did, request)
+                    .await
+                    .map_err(ApiError::from)?,
+                None,
+            )
+        }
+        ResolverBackend::Chain(engine) => {
+            let mutation = engine
                 .rotate_key(&did, request)
                 .await
-                .map_err(ApiError::from)?
-        }
-        ResolverBackend::Chain(_) => {
-            return Err(ApiError::NotImplemented(
-                "rotate-key is not yet supported with chain backend".to_string(),
-            ));
+                .map_err(ApiError::from)?;
+            log_chain_mutation("rotate-key", &mutation);
+            (mutation.record, Some(mutation.tx))
         }
     };
 
-    Ok(Json(
-        json!({ "document": record.document, "history": record.history }),
-    ))
+    Ok(Json(mutation_response(record, tx_status)))
 }
 
 async fn deactivate_did(
@@ -866,30 +885,37 @@ async fn deactivate_did(
     Path(did): Path<String>,
     Json(request): Json<DeactivateDidRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = match &state.backend {
-        ResolverBackend::InMemory(engine) => engine
-            .deactivate(&did, request)
-            .await
-            .map_err(ApiError::from)?,
+    let (record, tx_status) = match &state.backend {
+        ResolverBackend::InMemory(engine) => (
+            engine
+                .deactivate(&did, request)
+                .await
+                .map_err(ApiError::from)?,
+            None,
+        ),
         ResolverBackend::Runtime(engine) => {
             engine
                 .ensure_min_balance(&request.actor, state.runtime_min_balance)
                 .await;
-            engine
+            (
+                engine
+                    .deactivate(&did, request)
+                    .await
+                    .map_err(ApiError::from)?,
+                None,
+            )
+        }
+        ResolverBackend::Chain(engine) => {
+            let mutation = engine
                 .deactivate(&did, request)
                 .await
-                .map_err(ApiError::from)?
-        }
-        ResolverBackend::Chain(_) => {
-            return Err(ApiError::NotImplemented(
-                "deactivate is not yet supported with chain backend".to_string(),
-            ));
+                .map_err(ApiError::from)?;
+            log_chain_mutation("deactivate", &mutation);
+            (mutation.record, Some(mutation.tx))
         }
     };
 
-    Ok(Json(
-        json!({ "document": record.document, "history": record.history }),
-    ))
+    Ok(Json(mutation_response(record, tx_status)))
 }
 
 async fn recover_did(
@@ -897,30 +923,62 @@ async fn recover_did(
     Path(did): Path<String>,
     Json(request): Json<RecoverDidRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let record = match &state.backend {
-        ResolverBackend::InMemory(engine) => engine
-            .recover(&did, request)
-            .await
-            .map_err(ApiError::from)?,
+    let (record, tx_status) = match &state.backend {
+        ResolverBackend::InMemory(engine) => (
+            engine
+                .recover(&did, request)
+                .await
+                .map_err(ApiError::from)?,
+            None,
+        ),
         ResolverBackend::Runtime(engine) => {
             engine
                 .ensure_min_balance(&request.actor, state.runtime_min_balance)
                 .await;
-            engine
+            (
+                engine
+                    .recover(&did, request)
+                    .await
+                    .map_err(ApiError::from)?,
+                None,
+            )
+        }
+        ResolverBackend::Chain(engine) => {
+            let mutation = engine
                 .recover(&did, request)
                 .await
-                .map_err(ApiError::from)?
-        }
-        ResolverBackend::Chain(_) => {
-            return Err(ApiError::NotImplemented(
-                "recover is not yet supported with chain backend".to_string(),
-            ));
+                .map_err(ApiError::from)?;
+            log_chain_mutation("recover", &mutation);
+            (mutation.record, Some(mutation.tx))
         }
     };
 
-    Ok(Json(
-        json!({ "document": record.document, "history": record.history }),
-    ))
+    Ok(Json(mutation_response(record, tx_status)))
+}
+
+fn mutation_response(
+    record: did_core::DidRecord,
+    tx_status: Option<did_resolver::MutationTxStatus>,
+) -> serde_json::Value {
+    let mut payload = json!({ "document": record.document, "history": record.history });
+    if let Some(tx) = tx_status {
+        payload["tx"] = json!(tx);
+    }
+    payload
+}
+
+fn log_chain_mutation(operation: &str, mutation: &MutationResult) {
+    info!(
+        operation,
+        did = %mutation.record.document.id,
+        version = mutation.record.document.version,
+        tx_state = %mutation.tx.state,
+        tx_extrinsic_hash = ?mutation.tx.extrinsic_hash,
+        tx_block_hash = ?mutation.tx.block_hash,
+        tx_block_number = ?mutation.tx.block_number,
+        tx_detail = ?mutation.tx.detail,
+        "chain did mutation applied"
+    );
 }
 
 fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
@@ -965,7 +1023,6 @@ enum ApiError {
     Conflict(String),
     Forbidden(String),
     PaymentRequired(String),
-    NotImplemented(String),
     TooManyRequests(String),
     Internal(String),
 }
@@ -988,9 +1045,48 @@ impl From<ResolverError> for ApiError {
                 RuntimeErrorCode::DidValidation => ApiError::BadRequest(error.message),
                 RuntimeErrorCode::ConstraintsViolation => ApiError::BadRequest(error.message),
             },
-            ResolverError::Chain(error) => ApiError::Internal(error.to_string()),
+            ResolverError::Chain(error) => map_chain_client_error(error),
         }
     }
+}
+
+fn map_chain_client_error(error: ChainClientError) -> ApiError {
+    match error {
+        ChainClientError::NotFound(message) => ApiError::NotFound(message),
+        ChainClientError::InvalidData(message) => ApiError::BadRequest(message),
+        ChainClientError::TxTimeout => {
+            ApiError::Internal("transaction timed out while waiting for finalization".to_string())
+        }
+        ChainClientError::RequestTimeout => {
+            ApiError::Internal("upstream chain request timed out".to_string())
+        }
+        ChainClientError::Connection(message) => {
+            ApiError::Internal(format!("chain connection failed: {message}"))
+        }
+        ChainClientError::Rpc(message) => map_chain_rpc_error(message),
+    }
+}
+
+fn map_chain_rpc_error(message: String) -> ApiError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("didalreadyexists") {
+        return ApiError::Conflict("did already exists".to_string());
+    }
+    if lower.contains("didnotfound") {
+        return ApiError::NotFound("did not found".to_string());
+    }
+    if lower.contains("diddeactivated")
+        || lower.contains("didnotdeactivated")
+        || lower.contains("invalidauthenticationreference")
+        || lower.contains("invalidassertionreference")
+        || lower.contains("duplicateverificationmethod")
+        || lower.contains("missingverificationmethods")
+        || lower.contains("historycapacityexceeded")
+    {
+        return ApiError::BadRequest(message);
+    }
+
+    ApiError::Internal(message)
 }
 
 impl IntoResponse for ApiError {
@@ -1001,7 +1097,6 @@ impl IntoResponse for ApiError {
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::PaymentRequired(message) => (StatusCode::PAYMENT_REQUIRED, message),
-            ApiError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message),
             ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
             ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
@@ -1068,6 +1163,15 @@ mod tests {
             ResolverError::Store(StoreError::InvalidQuery("atBlock exceeds finalized".into()));
         let response = ApiError::from(error).into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn api_error_maps_chain_rpc_did_already_exists_to_conflict() {
+        let error = ResolverError::Chain(ChainClientError::Rpc(
+            "Module error: Some(\"DidAlreadyExists\")".to_string(),
+        ));
+        let response = ApiError::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

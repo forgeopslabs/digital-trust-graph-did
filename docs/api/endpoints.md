@@ -20,6 +20,8 @@ Resolver backend mode:
 - `RESOLVER_BACKEND=inmemory` (default)
 - `RESOLVER_BACKEND=runtime` (uses `did-runtime` dispatch and block snapshots)
 - `RESOLVER_BACKEND=chain` (uses `did-chain-client` event replay + typed storage reads)
+  - required env: `CHAIN_WS_URL` (default `ws://127.0.0.1:9944`)
+  - required signer env: `CHAIN_SIGNER_URI` (default `//Alice` for local dev only)
 
 Backward-compatible DID model additions in `v1`:
 - `POST /v1/dids` accepts optional fields:
@@ -36,6 +38,27 @@ Backward-compatible DID model additions in `v1`:
   - `capabilityInvocation`
   - `capabilityDelegation`
 - Legacy clients that omit these fields remain supported; omitted arrays default to `[]`.
+
+Chain mode mutation responses (`POST /v1/dids`, `PATCH /v1/dids/{did}`, `POST /rotate-key`, `POST /deactivate`, `POST /recover`) include an additional `tx` object:
+
+```json
+{
+  "document": { "id": "did:dtg:dev:alice" },
+  "history": [],
+  "tx": {
+    "state": "finalized",
+    "extrinsicHash": "0x...",
+    "blockHash": "0x...",
+    "blockNumber": 42,
+    "finalized": true,
+    "detail": null
+  }
+}
+```
+
+`tx.state` values:
+- `finalized`: extrinsic finalized and state read at finalized head.
+- `reconciled`: finalization/submit path returned an ambiguous transient error, but finalized chain state shows the mutation already applied.
 
 ### DID Representation And Content Negotiation (`#20`)
 

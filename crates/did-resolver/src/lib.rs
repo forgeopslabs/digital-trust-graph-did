@@ -6,8 +6,11 @@ use chrono::Utc;
 use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, RecoverDidRequest, RotateKeyRequest, UpdateDidRequest,
 };
-use did_chain_client::{ChainClientError, DidChainClient};
-use did_core::{CreateDidInput, DidError, DidEvent, DidRecord, RecoverDidInput};
+use did_chain_client::{
+    ChainClientError, DidChainClient, DidDocumentInput, ServiceInput, Sr25519PairSigner, TxReceipt,
+    VerificationMethodInput,
+};
+use did_core::{CreateDidInput, DidError, DidEvent, DidRecord, KeyType, RecoverDidInput};
 use did_runtime::{DidRuntime, RuntimeDispatchError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -53,6 +56,24 @@ pub struct ResolutionMetadata {
 pub struct ResolutionResult {
     pub document: did_core::DidDocument,
     pub metadata: ResolutionMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MutationTxStatus {
+    pub state: String,
+    pub extrinsic_hash: Option<String>,
+    pub block_hash: Option<String>,
+    pub block_number: Option<u64>,
+    pub finalized: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MutationResult {
+    pub record: DidRecord,
+    pub tx: MutationTxStatus,
 }
 
 #[async_trait]
@@ -306,15 +327,194 @@ impl DidChainReader for SubxtDidChainReader {
 pub struct ChainResolverEngine {
     chain_reader: SubxtDidChainReader,
     cached_chain_resolver: CachedChainResolver<SubxtDidChainReader>,
+    signer: Sr25519PairSigner,
 }
 
 impl ChainResolverEngine {
-    pub fn new(client: DidChainClient) -> Self {
+    pub fn new(client: DidChainClient, signer: Sr25519PairSigner) -> Self {
         let chain_reader = SubxtDidChainReader::new(client);
         let cached_chain_resolver = CachedChainResolver::new(chain_reader.clone());
         Self {
             chain_reader,
             cached_chain_resolver,
+            signer,
+        }
+    }
+
+    pub async fn create_did(
+        &self,
+        request: CreateDidRequest,
+    ) -> Result<MutationResult, ResolverError> {
+        let did = request.did.clone();
+        if self.chain_reader.record_at(&did, None).await?.is_some() {
+            return Err(ResolverError::Store(StoreError::AlreadyExists(did)));
+        }
+
+        let actor = request.actor.clone();
+        let planned_record = DidRecord::create(CreateDidInput {
+            did: request.did,
+            controller: request.controller,
+            controllers: request.controllers,
+            also_known_as: request.also_known_as,
+            verification_method: request.verification_method,
+            authentication: request.authentication,
+            assertion_method: request.assertion_method,
+            key_agreement: request.key_agreement,
+            capability_invocation: request.capability_invocation,
+            capability_delegation: request.capability_delegation,
+            service: request.service,
+            recovery_commitment: request.recovery_commitment,
+            actor,
+        })?;
+        let expected_version = planned_record.document.version;
+        let chain_input = document_to_chain_input(&planned_record.document, request.actor);
+
+        match self
+            .chain_reader
+            .client
+            .submit_create_did(&self.signer, chain_input)
+            .await
+        {
+            Ok(receipt) => self.finish_mutation(&did, receipt).await,
+            Err(error) => {
+                self.reconcile_mutation_after_error(&did, error, expected_version, Some(false))
+                    .await
+            }
+        }
+    }
+
+    pub async fn update_did(
+        &self,
+        did: &str,
+        request: UpdateDidRequest,
+    ) -> Result<MutationResult, ResolverError> {
+        let mut current = self.fetch_required_record(did).await?;
+        current.apply_update(request.patch, request.prev_version, request.actor.clone())?;
+
+        let expected_version = current.document.version;
+        let chain_input = document_to_chain_input(&current.document, request.actor);
+        match self
+            .chain_reader
+            .client
+            .submit_update_did(&self.signer, chain_input)
+            .await
+        {
+            Ok(receipt) => self.finish_mutation(did, receipt).await,
+            Err(error) => {
+                self.reconcile_mutation_after_error(did, error, expected_version, Some(false))
+                    .await
+            }
+        }
+    }
+
+    pub async fn rotate_key(
+        &self,
+        did: &str,
+        request: RotateKeyRequest,
+    ) -> Result<MutationResult, ResolverError> {
+        let mut current = self.fetch_required_record(did).await?;
+        let actor = request.actor.clone();
+        current.rotate_key(
+            &request.previous_key_id,
+            request.replacement,
+            request.prev_version,
+            actor.clone(),
+        )?;
+
+        let expected_version = current.document.version;
+        let chain_did = current.document.id.clone();
+        match self
+            .chain_reader
+            .client
+            .submit_rotate_keys(
+                &self.signer,
+                chain_did,
+                map_verification_methods(&current.document.verification_method),
+                current.document.authentication.clone(),
+                current.document.assertion_method.clone(),
+                actor,
+            )
+            .await
+        {
+            Ok(receipt) => self.finish_mutation(did, receipt).await,
+            Err(error) => {
+                self.reconcile_mutation_after_error(did, error, expected_version, Some(false))
+                    .await
+            }
+        }
+    }
+
+    pub async fn deactivate(
+        &self,
+        did: &str,
+        request: DeactivateDidRequest,
+    ) -> Result<MutationResult, ResolverError> {
+        let mut current = self.fetch_required_record(did).await?;
+        current.deactivate(request.prev_version, request.actor.clone())?;
+        let expected_version = current.document.version;
+
+        match self
+            .chain_reader
+            .client
+            .submit_deactivate_did(&self.signer, current.document.id.clone(), request.actor)
+            .await
+        {
+            Ok(receipt) => self.finish_mutation(did, receipt).await,
+            Err(error) => {
+                self.reconcile_mutation_after_error(did, error, expected_version, Some(true))
+                    .await
+            }
+        }
+    }
+
+    pub async fn recover(
+        &self,
+        did: &str,
+        request: RecoverDidRequest,
+    ) -> Result<MutationResult, ResolverError> {
+        let mut current = self.fetch_required_record(did).await?;
+        let RecoverDidRequest {
+            replacement_methods,
+            authentication,
+            assertion_method,
+            key_agreement,
+            capability_invocation,
+            capability_delegation,
+            also_known_as,
+            controller,
+            controllers,
+            prev_version,
+            recovery_proof,
+            actor,
+        } = request;
+
+        current.recover(RecoverDidInput {
+            replacement_methods,
+            authentication,
+            assertion_method,
+            key_agreement,
+            capability_invocation,
+            capability_delegation,
+            also_known_as,
+            controller,
+            controllers,
+            prev_version,
+            recovery_proof,
+            actor: actor.clone(),
+        })?;
+        let expected_version = current.document.version;
+        let chain_input = document_to_chain_input(&current.document, actor);
+        match self
+            .chain_reader
+            .client
+            .submit_recover_did(&self.signer, chain_input)
+            .await
+        {
+            Ok(receipt) => self.finish_mutation(did, receipt).await,
+            Err(error) => {
+                self.reconcile_mutation_after_error(did, error, expected_version, Some(false))
+                    .await
+            }
         }
     }
 
@@ -376,6 +576,141 @@ impl ChainResolverEngine {
             .await
             .map_err(ResolverError::from)
     }
+
+    async fn fetch_required_record(&self, did: &str) -> Result<DidRecord, ResolverError> {
+        self.chain_reader
+            .record_at(did, None)
+            .await?
+            .ok_or_else(|| ResolverError::Store(StoreError::NotFound(did.to_string())))
+    }
+
+    async fn finish_mutation(
+        &self,
+        did: &str,
+        receipt: TxReceipt,
+    ) -> Result<MutationResult, ResolverError> {
+        let record = self.fetch_required_record(did).await?;
+        Ok(MutationResult {
+            record,
+            tx: MutationTxStatus::from_receipt(receipt),
+        })
+    }
+
+    async fn reconcile_mutation_after_error(
+        &self,
+        did: &str,
+        error: ChainClientError,
+        expected_min_version: u64,
+        expected_deactivated: Option<bool>,
+    ) -> Result<MutationResult, ResolverError> {
+        if !is_ambiguous_chain_error(&error) {
+            return Err(ResolverError::Chain(error));
+        }
+
+        if let Some(record) = self.chain_reader.record_at(did, None).await?
+            && record.document.version >= expected_min_version
+            && expected_deactivated.is_none_or(|value| record.document.deactivated == value)
+        {
+            return Ok(MutationResult {
+                record,
+                tx: MutationTxStatus::reconciled(error.to_string()),
+            });
+        }
+
+        Err(ResolverError::Chain(error))
+    }
+}
+
+impl MutationTxStatus {
+    fn from_receipt(receipt: TxReceipt) -> Self {
+        Self {
+            state: "finalized".to_string(),
+            extrinsic_hash: Some(receipt.extrinsic_hash),
+            block_hash: Some(receipt.block_hash),
+            block_number: Some(u64::from(receipt.block_number)),
+            finalized: receipt.finalized,
+            detail: None,
+        }
+    }
+
+    fn reconciled(detail: String) -> Self {
+        Self {
+            state: "reconciled".to_string(),
+            extrinsic_hash: None,
+            block_hash: None,
+            block_number: None,
+            finalized: false,
+            detail: Some(detail),
+        }
+    }
+}
+
+fn document_to_chain_input(document: &did_core::DidDocument, actor: String) -> DidDocumentInput {
+    DidDocumentInput {
+        did: document.id.clone(),
+        verification_methods: map_verification_methods(&document.verification_method),
+        authentication: document.authentication.clone(),
+        assertion_method: document.assertion_method.clone(),
+        services: document
+            .service
+            .iter()
+            .map(|entry| ServiceInput {
+                id: entry.id.clone(),
+                service_type: entry.service_type.clone(),
+                service_endpoint: entry.service_endpoint.to_string(),
+            })
+            .collect(),
+        actor,
+    }
+}
+
+fn map_verification_methods(
+    methods: &[did_core::VerificationMethod],
+) -> Vec<VerificationMethodInput> {
+    methods
+        .iter()
+        .map(|method| VerificationMethodInput {
+            id: method.id.clone(),
+            controller: method.controller.clone(),
+            key_type: key_type_name(method.key_type).to_string(),
+            public_key_multibase: method.public_key_multibase.clone(),
+        })
+        .collect()
+}
+
+fn key_type_name(key_type: KeyType) -> &'static str {
+    match key_type {
+        KeyType::Ed25519 => "ed25519",
+        KeyType::Sr25519 => "sr25519",
+        KeyType::Secp256k1 => "secp256k1",
+    }
+}
+
+fn is_ambiguous_chain_error(error: &ChainClientError) -> bool {
+    match error {
+        ChainClientError::TxTimeout | ChainClientError::RequestTimeout => true,
+        ChainClientError::Rpc(message) => is_retryable_rpc_message(message),
+        _ => false,
+    }
+}
+
+fn is_retryable_rpc_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "priority is too low",
+        "invalid transaction: stale",
+        "transaction is outdated",
+        "already imported",
+        "future",
+        "timeout",
+        "temporarily unavailable",
+        "connection",
+        "disconnected",
+        "closed",
+        "reorg",
+    ]
+    .iter()
+    .any(|token| lower.contains(token))
 }
 
 #[derive(Debug, Clone)]
@@ -692,6 +1027,18 @@ mod tests {
             "atBlock exceeds finalized".to_string(),
         ));
         assert!(matches!(mapped, StoreError::InvalidQuery(_)));
+    }
+
+    #[test]
+    fn chain_timeout_errors_are_treated_as_ambiguous() {
+        assert!(is_ambiguous_chain_error(&ChainClientError::TxTimeout));
+        assert!(is_ambiguous_chain_error(&ChainClientError::RequestTimeout));
+        assert!(is_ambiguous_chain_error(&ChainClientError::Rpc(
+            "Priority is too low".to_string()
+        )));
+        assert!(!is_ambiguous_chain_error(&ChainClientError::Rpc(
+            "DidAlreadyExists".to_string()
+        )));
     }
 
     #[tokio::test]
