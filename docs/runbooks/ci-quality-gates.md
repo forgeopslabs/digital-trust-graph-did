@@ -19,6 +19,9 @@ Additional checks:
 - did-method contract suite (`cargo test -p resolver-service contract_`)
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
 - load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
+- reliability qualification workflow (`.github/workflows/reliability-gates.yml`) runs soak, chaos, and regression checks.
+- DR restore drill workflow (`.github/workflows/dr-restore-drill.yml`) provides weekly recovery evidence.
+- supply-chain workflow (`.github/workflows/security-supply-chain.yml`) provides SCA, SBOM, and attestation artifacts.
 
 ## Required Checks for Protected Branch
 

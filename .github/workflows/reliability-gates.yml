@@ -1,0 +1,102 @@
+name: Reliability Gates
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+jobs:
+  soak-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run soak profile
+        run: |
+          mkdir -p artifacts/reliability
+          ./scripts/reliability/run_soak_test.sh | tee artifacts/reliability/soak-output.txt
+
+      - name: Upload soak artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-test-artifacts
+          path: |
+            artifacts/reliability
+            docs/runbooks/load-test-artifacts
+          retention-days: 14
+
+  chaos-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run chaos outage simulation
+        run: ./scripts/reliability/run_chaos_test.sh
+
+      - name: Upload chaos artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-test-artifacts
+          path: artifacts/reliability
+          retention-days: 14
+
+  regression-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Generate candidate baseline
+        run: |
+          mkdir -p artifacts/reliability
+          LOAD_TEST_TIMESTAMP=ci-candidate CONCURRENCY=25 ITERATIONS=500 ./scripts/run_load_tests.sh | tee artifacts/reliability/regression-output.txt
+
+      - name: Compare against approved baseline
+        run: |
+          ./scripts/reliability/compare_baseline.sh \
+            docs/runbooks/load-test-baseline.latest.json \
+            docs/runbooks/load-test-artifacts/load-baseline-ci-candidate.json
+
+      - name: Upload regression artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-gate-artifacts
+          path: |
+            artifacts/reliability
+            docs/runbooks/load-test-artifacts/load-baseline-ci-candidate.json
+          retention-days: 14
+
+  canary-policy-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify canary rollback thresholds
+        run: |
+          ./scripts/reliability/evaluate_canary.sh 0.002 120 0.01
