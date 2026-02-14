@@ -1,0 +1,46 @@
+{
+  "profileVersion": "1.0.0",
+  "didMethod": "did:dtg",
+  "didCoreBaseline": "1.0",
+  "didCoreV11Tracking": {
+    "tracked": true,
+    "flags": {
+      "did_v11.representation_profiles": false,
+      "did_v11.document_metadata_ext": false,
+      "did_v11.multikey_material": false
+    }
+  },
+  "lifecycleOperations": [
+    "create",
+    "update",
+    "rotate-key",
+    "deactivate",
+    "recover"
+  ],
+  "resolverContract": {
+    "resolutionEndpoint": "/v1/identifiers/{did}",
+    "dereferenceEndpoint": "/v1/dereference",
+    "supportedRepresentations": [
+      "application/did+json",
+      "application/did+ld+json",
+      "application/ld+json;profile=\"https://www.w3.org/ns/did/v1\""
+    ],
+    "defaultRepresentation": "application/did+json",
+    "errorCodes": [
+      "invalid-did",
+      "invalid-did-url",
+      "not-found",
+      "deactivated",
+      "representation-not-supported"
+    ],
+    "dereferenceTargets": [
+      "verificationMethod",
+      "service"
+    ],
+    "unsupportedRepresentation": "application/xml"
+  },
+  "compatibility": {
+    "additiveV1FieldsDefaultEmpty": true,
+    "legacyPayloadsSupported": true
+  }
+}

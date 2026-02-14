@@ -75,6 +75,22 @@ jobs:
           cargo test -p oidc-bridge-service security_ --locked
           cargo test -p resolver-service security_ --locked
 
+  did-method-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run did:dtg contract tests
+        run: cargo test -p resolver-service contract_ --locked
+
   typescript-sdk-check:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -961,10 +961,42 @@ fn request_id_header() -> HeaderName {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeSet, fs, path::PathBuf};
+
     use super::*;
     use axum::http::StatusCode;
     use reqwest::Client;
     use serde_json::json;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DidMethodConformanceProfile {
+        profile_version: String,
+        did_method: String,
+        did_core_baseline: String,
+        lifecycle_operations: Vec<String>,
+        resolver_contract: ResolverContractProfile,
+        compatibility: CompatibilityProfile,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ResolverContractProfile {
+        resolution_endpoint: String,
+        dereference_endpoint: String,
+        supported_representations: Vec<String>,
+        default_representation: String,
+        error_codes: Vec<String>,
+        dereference_targets: Vec<String>,
+        unsupported_representation: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CompatibilityProfile {
+        additive_v1_fields_default_empty: bool,
+        legacy_payloads_supported: bool,
+    }
 
     #[tokio::test]
     async fn security_rate_limit_blocks_repeated_mutation_requests() {
@@ -995,6 +1027,207 @@ mod tests {
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         let body: ErrorResponse = second.json().await.expect("rate limit response");
         assert_eq!(body.code, "429");
+
+        handle.abort();
+    }
+
+    #[test]
+    fn contract_method_profile_is_well_formed_and_matches_required_baseline() {
+        let profile = load_method_conformance_profile();
+
+        assert_eq!(profile.profile_version, "1.0.0");
+        assert_eq!(profile.did_method, "did:dtg");
+        assert_eq!(profile.did_core_baseline, "1.0");
+        assert!(profile.compatibility.additive_v1_fields_default_empty);
+        assert!(profile.compatibility.legacy_payloads_supported);
+
+        let operations: BTreeSet<_> = profile.lifecycle_operations.iter().cloned().collect();
+        let expected_operations: BTreeSet<_> =
+            ["create", "update", "rotate-key", "deactivate", "recover"]
+                .iter()
+                .map(|item| item.to_string())
+                .collect();
+        assert_eq!(operations, expected_operations);
+
+        let errors: BTreeSet<_> = profile
+            .resolver_contract
+            .error_codes
+            .iter()
+            .cloned()
+            .collect();
+        let expected_errors: BTreeSet<_> = [
+            "invalid-did",
+            "invalid-did-url",
+            "not-found",
+            "deactivated",
+            "representation-not-supported",
+        ]
+        .iter()
+        .map(|item| item.to_string())
+        .collect();
+        assert_eq!(errors, expected_errors);
+    }
+
+    #[tokio::test]
+    async fn contract_resolver_behavior_matches_method_profile() {
+        let profile = load_method_conformance_profile();
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+        let did = "did:dtg:dev:contract-profile";
+
+        assert_eq!(
+            profile.resolver_contract.resolution_endpoint,
+            "/v1/identifiers/{did}"
+        );
+        assert_eq!(
+            profile.resolver_contract.dereference_endpoint,
+            "/v1/dereference"
+        );
+
+        let create = client
+            .post(format!("{base_url}/v1/dids"))
+            .json(&create_request_payload_with_service(did))
+            .send()
+            .await
+            .expect("create did request");
+        assert_eq!(create.status(), StatusCode::OK);
+
+        for accept in &profile.resolver_contract.supported_representations {
+            let response = client
+                .get(format!("{base_url}/v1/identifiers/{did}"))
+                .header("accept", accept)
+                .send()
+                .await
+                .expect("resolution request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await.expect("resolution body");
+            let expected_content_type = if accept.starts_with("application/did+ld+json")
+                || accept.starts_with("application/ld+json")
+            {
+                "application/did+ld+json"
+            } else {
+                profile.resolver_contract.default_representation.as_str()
+            };
+            assert_eq!(
+                body["didResolutionMetadata"]["contentType"],
+                json!(expected_content_type)
+            );
+        }
+
+        let vm_dereference = client
+            .get(format!("{base_url}/v1/dereference"))
+            .query(&[("didUrl", format!("{did}#key-1"))])
+            .send()
+            .await
+            .expect("verification method dereference");
+        assert_eq!(vm_dereference.status(), StatusCode::OK);
+        let vm_body: serde_json::Value = vm_dereference.json().await.expect("vm body");
+        assert_eq!(
+            vm_body["contentStream"]["id"],
+            json!(format!("{did}#key-1"))
+        );
+
+        let service_dereference = client
+            .get(format!("{base_url}/v1/dereference"))
+            .query(&[("didUrl", format!("{did}#svc-1"))])
+            .send()
+            .await
+            .expect("service dereference");
+        assert_eq!(service_dereference.status(), StatusCode::OK);
+        let service_body: serde_json::Value = service_dereference.json().await.expect("svc body");
+        assert_eq!(
+            service_body["contentStream"]["id"],
+            json!(format!("{did}#svc-1"))
+        );
+
+        let unsupported = client
+            .get(format!("{base_url}/v1/identifiers/{did}"))
+            .header(
+                "accept",
+                profile.resolver_contract.unsupported_representation.clone(),
+            )
+            .send()
+            .await
+            .expect("unsupported representation request");
+        assert_eq!(unsupported.status(), StatusCode::NOT_ACCEPTABLE);
+        let unsupported_body: serde_json::Value =
+            unsupported.json().await.expect("unsupported body");
+        assert_eq!(
+            unsupported_body["didResolutionMetadata"]["error"],
+            json!("representation-not-supported")
+        );
+
+        let invalid_did = client
+            .get(format!("{base_url}/v1/identifiers/not-a-did"))
+            .send()
+            .await
+            .expect("invalid did request");
+        assert_eq!(invalid_did.status(), StatusCode::BAD_REQUEST);
+        let invalid_did_body: serde_json::Value = invalid_did.json().await.expect("invalid body");
+        assert_eq!(
+            invalid_did_body["didResolutionMetadata"]["error"],
+            json!("invalid-did")
+        );
+
+        let invalid_did_url = client
+            .get(format!("{base_url}/v1/dereference"))
+            .query(&[("didUrl", "not-a-did#key-1")])
+            .send()
+            .await
+            .expect("invalid didUrl request");
+        assert_eq!(invalid_did_url.status(), StatusCode::BAD_REQUEST);
+        let invalid_did_url_body: serde_json::Value =
+            invalid_did_url.json().await.expect("invalid didUrl body");
+        assert_eq!(
+            invalid_did_url_body["dereferencingMetadata"]["error"],
+            json!("invalid-did-url")
+        );
+
+        let not_found = client
+            .get(format!(
+                "{base_url}/v1/identifiers/did:dtg:dev:missing-contract"
+            ))
+            .send()
+            .await
+            .expect("not found request");
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+        let not_found_body: serde_json::Value = not_found.json().await.expect("not found body");
+        assert_eq!(
+            not_found_body["didResolutionMetadata"]["error"],
+            json!("not-found")
+        );
+
+        let deactivate = client
+            .post(format!("{base_url}/v1/dids/{did}/deactivate"))
+            .json(&json!({
+                "prevVersion": 1,
+                "actor": "did:dtg:actor:tester"
+            }))
+            .send()
+            .await
+            .expect("deactivate did");
+        assert_eq!(deactivate.status(), StatusCode::OK);
+
+        let deactivated = client
+            .get(format!("{base_url}/v1/identifiers/{did}"))
+            .send()
+            .await
+            .expect("deactivated request");
+        assert_eq!(deactivated.status(), StatusCode::GONE);
+        let deactivated_body: serde_json::Value = deactivated.json().await.expect("deactivated");
+        assert_eq!(
+            deactivated_body["didResolutionMetadata"]["error"],
+            json!("deactivated")
+        );
+
+        for target in &profile.resolver_contract.dereference_targets {
+            assert!(matches!(target.as_str(), "verificationMethod" | "service"));
+        }
 
         handle.abort();
     }
@@ -1386,6 +1619,28 @@ mod tests {
         })
     }
 
+    fn create_request_payload_with_service(did: &str) -> serde_json::Value {
+        json!({
+            "did": did,
+            "controller": did,
+            "verificationMethod": [{
+                "id": format!("{did}#key-1"),
+                "controller": did,
+                "keyType": "ed25519",
+                "publicKeyMultibase": "z6MkoDummyPublicKeyMaterial"
+            }],
+            "authentication": [format!("{did}#key-1")],
+            "assertionMethod": [format!("{did}#key-1")],
+            "service": [{
+                "id": format!("{did}#svc-1"),
+                "serviceType": "OIDC",
+                "serviceEndpoint": "https://wallet.example/oidc"
+            }],
+            "recoveryCommitment": "recovery-proof",
+            "actor": "did:dtg:actor:tester"
+        })
+    }
+
     fn recover_request_payload_legacy(did: &str, prev_version: u64) -> serde_json::Value {
         json!({
             "replacementMethods": [{
@@ -1436,5 +1691,22 @@ mod tests {
             }
             _ => value.clone(),
         }
+    }
+
+    fn load_method_conformance_profile() -> DidMethodConformanceProfile {
+        let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/methods/did-dtg-conformance-profile.v1.json");
+        let profile_raw = fs::read_to_string(&profile_path).unwrap_or_else(|error| {
+            panic!(
+                "read did:dtg conformance profile at {} failed: {error}",
+                profile_path.display()
+            )
+        });
+        serde_json::from_str(&profile_raw).unwrap_or_else(|error| {
+            panic!(
+                "parse did:dtg conformance profile at {} failed: {error}",
+                profile_path.display()
+            )
+        })
     }
 }

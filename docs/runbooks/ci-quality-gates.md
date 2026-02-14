@@ -16,6 +16,7 @@ Additional checks:
 
 - matrix `cargo check -p` for service binaries and Rust SDK
 - security regression suite (`cargo test -p oidc-bridge-service security_`, `cargo test -p resolver-service security_`)
+- did-method contract suite (`cargo test -p resolver-service contract_`)
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
 - load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
 
@@ -26,6 +27,7 @@ Configure these checks as required status checks on `main`/`master`:
 - `rust-quality`
 - `rust-package-check`
 - `security-regression`
+- `did-method-contract`
 - `typescript-sdk-check`
 
 Recommended additional branch protection settings:
@@ -61,7 +63,10 @@ Node cache strategy:
 3. `security-regression` fails:
    - Run `cargo test -p oidc-bridge-service security_`
    - Run `cargo test -p resolver-service security_`
-4. `typescript-sdk-check` fails:
+4. `did-method-contract` fails:
+   - Validate `docs/methods/did-dtg-conformance-profile.v1.json` changes.
+   - Run `cargo test -p resolver-service contract_`.
+5. `typescript-sdk-check` fails:
    - Run `pnpm --dir sdk/typescript install --frozen-lockfile`
    - Run `pnpm --dir sdk/typescript run build`
 
