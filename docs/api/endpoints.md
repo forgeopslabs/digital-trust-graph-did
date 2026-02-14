@@ -7,6 +7,8 @@
 - `POST /v1/dids`
 - `GET /v1/dids/{did}`
 - `GET /v1/dids/{did}?atBlock={n}` (runtime backend only)
+- `GET /v1/identifiers/{did}` (DID resolution envelope)
+- `GET /v1/dereference?didUrl={did-url}` (DID URL dereferencing envelope)
 - `PATCH /v1/dids/{did}`
 - `GET /v1/dids/{did}/history`
 - `GET /v1/dids/{did}/history?atBlock={n}` (runtime backend only)
@@ -17,6 +19,71 @@
 Resolver backend mode:
 - `RESOLVER_BACKEND=inmemory` (default)
 - `RESOLVER_BACKEND=runtime` (uses `did-runtime` dispatch and block snapshots)
+
+### DID Representation And Content Negotiation (`#20`)
+
+The standards-oriented resolver endpoints (`/v1/identifiers/{did}` and `/v1/dereference`) support explicit DID representation negotiation using `Accept`.
+
+Supported `Accept` values:
+- `application/did+json` (default when `Accept` is omitted or wildcard)
+- `application/did+ld+json`
+- `application/ld+json;profile="https://www.w3.org/ns/did/v1"` (treated as DID JSON-LD)
+
+Canonical JSON-LD behavior:
+- When JSON-LD is selected, resolver injects `@context: ["https://www.w3.org/ns/did/v1"]` into returned DID document/content stream objects.
+- The selected representation is echoed in `didResolutionMetadata.contentType` or `dereferencingMetadata.contentType`.
+
+Unsupported representation request:
+- HTTP `406 Not Acceptable`
+- Resolution envelope error:
+  - `didResolutionMetadata.error = "representation-not-supported"`
+- Dereference envelope error:
+  - `dereferencingMetadata.error = "representation-not-supported"`
+
+Example (plain DID JSON):
+
+```bash
+curl -sS \
+  -H 'Accept: application/did+json' \
+  "http://127.0.0.1:8081/v1/identifiers/did:dtg:dev:alice"
+```
+
+Expected envelope fragment:
+
+```json
+{
+  "didDocument": { "id": "did:dtg:dev:alice" },
+  "didResolutionMetadata": { "contentType": "application/did+json" }
+}
+```
+
+Example (DID JSON-LD):
+
+```bash
+curl -sS \
+  -H 'Accept: application/did+ld+json' \
+  "http://127.0.0.1:8081/v1/identifiers/did:dtg:dev:alice"
+```
+
+Expected envelope fragment:
+
+```json
+{
+  "didDocument": {
+    "@context": ["https://www.w3.org/ns/did/v1"],
+    "id": "did:dtg:dev:alice"
+  },
+  "didResolutionMetadata": { "contentType": "application/did+ld+json" }
+}
+```
+
+Example (unsupported representation):
+
+```bash
+curl -i -sS \
+  -H 'Accept: application/xml' \
+  "http://127.0.0.1:8081/v1/identifiers/did:dtg:dev:alice"
+```
 
 ## OIDC Bridge Service (`:8082`)
 

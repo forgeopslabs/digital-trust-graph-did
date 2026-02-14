@@ -3,7 +3,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderName, Request, StatusCode},
+    http::{HeaderMap, HeaderName, Request, StatusCode, header::ACCEPT},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -106,6 +106,25 @@ struct BlockQuery {
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
+const DID_JSON_MEDIA_TYPE: &str = "application/did+json";
+const DID_JSON_LD_MEDIA_TYPE: &str = "application/did+ld+json";
+const DID_LD_PROFILE_MEDIA_TYPE: &str = "application/ld+json";
+const DID_CORE_CONTEXT_V1: &str = "https://www.w3.org/ns/did/v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DidRepresentation {
+    Json,
+    JsonLd,
+}
+
+impl DidRepresentation {
+    fn media_type(self) -> &'static str {
+        match self {
+            Self::Json => DID_JSON_MEDIA_TYPE,
+            Self::JsonLd => DID_JSON_LD_MEDIA_TYPE,
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -323,7 +342,7 @@ struct DereferenceQuery {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DidResolutionEnvelope {
-    did_document: Option<did_core::DidDocument>,
+    did_document: Option<Value>,
     did_resolution_metadata: DidResolutionMetadataEnvelope,
     did_document_metadata: DidDocumentMetadataEnvelope,
 }
@@ -357,7 +376,22 @@ async fn resolve_did_envelope(
     State(state): State<AppState>,
     Path(did): Path<String>,
     Query(query): Query<BlockQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    let representation = match negotiate_representation(&headers) {
+        Ok(value) => value,
+        Err(message) => {
+            return (
+                StatusCode::NOT_ACCEPTABLE,
+                Json(resolution_error_envelope(
+                    "representation-not-supported",
+                    &message,
+                )),
+            )
+                .into_response();
+        }
+    };
+
     if validate_did(&did).is_err() {
         return (
             StatusCode::BAD_REQUEST,
@@ -388,9 +422,12 @@ async fn resolve_did_envelope(
 
     if resolution.metadata.deactivated {
         let payload = DidResolutionEnvelope {
-            did_document: Some(resolution.document.clone()),
+            did_document: Some(did_document_representation(
+                &resolution.document,
+                representation,
+            )),
             did_resolution_metadata: DidResolutionMetadataEnvelope {
-                content_type: Some("application/did+json".to_string()),
+                content_type: Some(representation.media_type().to_string()),
                 error: Some("deactivated".to_string()),
                 message: Some("did is deactivated".to_string()),
             },
@@ -405,9 +442,12 @@ async fn resolve_did_envelope(
     }
 
     let payload = DidResolutionEnvelope {
-        did_document: Some(resolution.document.clone()),
+        did_document: Some(did_document_representation(
+            &resolution.document,
+            representation,
+        )),
         did_resolution_metadata: DidResolutionMetadataEnvelope {
-            content_type: Some("application/did+json".to_string()),
+            content_type: Some(representation.media_type().to_string()),
             error: None,
             message: None,
         },
@@ -425,7 +465,27 @@ async fn resolve_did_envelope(
 async fn dereference_did_url(
     State(state): State<AppState>,
     Query(query): Query<DereferenceQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    let representation = match negotiate_representation(&headers) {
+        Ok(value) => value,
+        Err(message) => {
+            return (
+                StatusCode::NOT_ACCEPTABLE,
+                Json(DidDereferencingEnvelope {
+                    dereferencing_metadata: DidResolutionMetadataEnvelope {
+                        content_type: None,
+                        error: Some("representation-not-supported".to_string()),
+                        message: Some(message),
+                    },
+                    content_stream: None,
+                    content_metadata: json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
+
     let parsed = match parse_did_url(&query.did_url) {
         Ok(value) => value,
         Err(message) => {
@@ -489,19 +549,22 @@ async fn dereference_did_url(
             .iter()
             .find(|item| item.id == absolute_id)
         {
-            Some(json!(method))
+            Some(representation_value(json!(method), representation))
         } else if let Some(service) = resolution
             .document
             .service
             .iter()
             .find(|item| item.id == absolute_id)
         {
-            Some(json!(service))
+            Some(representation_value(json!(service), representation))
         } else {
             None
         }
     } else {
-        Some(json!(resolution.document))
+        Some(did_document_representation(
+            &resolution.document,
+            representation,
+        ))
     };
 
     let Some(content_stream) = content else {
@@ -524,7 +587,7 @@ async fn dereference_did_url(
         StatusCode::OK,
         Json(DidDereferencingEnvelope {
             dereferencing_metadata: DidResolutionMetadataEnvelope {
-                content_type: Some("application/did+json".to_string()),
+                content_type: Some(representation.media_type().to_string()),
                 error: None,
                 message: None,
             },
@@ -562,6 +625,77 @@ fn parse_did_url(value: &str) -> Result<ParsedDidUrl, String> {
         did: did.to_string(),
         fragment,
     })
+}
+
+fn negotiate_representation(headers: &HeaderMap) -> Result<DidRepresentation, String> {
+    let Some(raw_accept) = headers.get(ACCEPT).and_then(|value| value.to_str().ok()) else {
+        return Ok(DidRepresentation::Json);
+    };
+    let accept = raw_accept.trim();
+    if accept.is_empty() {
+        return Ok(DidRepresentation::Json);
+    }
+
+    let mut saw_wildcard = false;
+    for raw_entry in accept.split(',') {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.split(';');
+        let media_type = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let parameters: Vec<String> = parts.map(|part| part.trim().to_string()).collect();
+
+        match media_type.as_str() {
+            DID_JSON_MEDIA_TYPE => return Ok(DidRepresentation::Json),
+            DID_JSON_LD_MEDIA_TYPE => return Ok(DidRepresentation::JsonLd),
+            DID_LD_PROFILE_MEDIA_TYPE if has_did_ld_profile(&parameters) => {
+                return Ok(DidRepresentation::JsonLd);
+            }
+            "*/*" | "application/*" => {
+                saw_wildcard = true;
+            }
+            _ => {}
+        }
+    }
+
+    if saw_wildcard {
+        return Ok(DidRepresentation::Json);
+    }
+
+    Err(format!(
+        "unsupported Accept representation; supported values: {DID_JSON_MEDIA_TYPE}, {DID_JSON_LD_MEDIA_TYPE}"
+    ))
+}
+
+fn has_did_ld_profile(parameters: &[String]) -> bool {
+    parameters.iter().any(|parameter| {
+        let mut pair = parameter.splitn(2, '=');
+        let key = pair.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let value = pair
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        key == "profile" && value == DID_CORE_CONTEXT_V1
+    })
+}
+
+fn did_document_representation(
+    document: &did_core::DidDocument,
+    representation: DidRepresentation,
+) -> Value {
+    representation_value(json!(document), representation)
+}
+
+fn representation_value(mut value: Value, representation: DidRepresentation) -> Value {
+    if matches!(representation, DidRepresentation::JsonLd)
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("@context".to_string(), json!([DID_CORE_CONTEXT_V1]));
+    }
+    value
 }
 
 fn resolution_error_envelope(error: &str, message: &str) -> DidResolutionEnvelope {
@@ -1039,6 +1173,157 @@ mod tests {
         handle.abort();
     }
 
+    #[tokio::test]
+    async fn representation_negotiation_supports_json_and_json_ld_and_rejects_unsupported_accept() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+        let did = "did:dtg:dev:representation";
+
+        let create = client
+            .post(format!("{base_url}/v1/dids"))
+            .json(&create_request_payload(did))
+            .send()
+            .await
+            .expect("create did request");
+        assert_eq!(create.status(), StatusCode::OK);
+
+        let default_envelope = client
+            .get(format!("{base_url}/v1/identifiers/{did}"))
+            .send()
+            .await
+            .expect("default representation request");
+        assert_eq!(default_envelope.status(), StatusCode::OK);
+        let default_envelope_body: serde_json::Value = default_envelope
+            .json()
+            .await
+            .expect("default envelope body");
+        assert_eq!(
+            default_envelope_body["didResolutionMetadata"]["contentType"],
+            json!("application/did+json")
+        );
+        assert!(default_envelope_body["didDocument"]["@context"].is_null());
+
+        let json_ld_envelope = client
+            .get(format!("{base_url}/v1/identifiers/{did}"))
+            .header("accept", "application/did+ld+json")
+            .send()
+            .await
+            .expect("json ld request");
+        assert_eq!(json_ld_envelope.status(), StatusCode::OK);
+        let json_ld_envelope_body: serde_json::Value = json_ld_envelope
+            .json()
+            .await
+            .expect("json ld envelope body");
+        assert_eq!(
+            json_ld_envelope_body["didResolutionMetadata"]["contentType"],
+            json!("application/did+ld+json")
+        );
+        assert_eq!(
+            json_ld_envelope_body["didDocument"]["@context"],
+            json!(["https://www.w3.org/ns/did/v1"])
+        );
+
+        let profile_json_ld_envelope = client
+            .get(format!("{base_url}/v1/identifiers/{did}"))
+            .header(
+                "accept",
+                "application/ld+json;profile=\"https://www.w3.org/ns/did/v1\"",
+            )
+            .send()
+            .await
+            .expect("profile json ld request");
+        assert_eq!(profile_json_ld_envelope.status(), StatusCode::OK);
+        let profile_json_ld_body: serde_json::Value = profile_json_ld_envelope
+            .json()
+            .await
+            .expect("profile json ld envelope body");
+        assert_eq!(
+            profile_json_ld_body["didResolutionMetadata"]["contentType"],
+            json!("application/did+ld+json")
+        );
+        assert_eq!(
+            profile_json_ld_body["didDocument"]["@context"],
+            json!(["https://www.w3.org/ns/did/v1"])
+        );
+
+        let unsupported = client
+            .get(format!("{base_url}/v1/identifiers/{did}"))
+            .header("accept", "application/xml")
+            .send()
+            .await
+            .expect("unsupported request");
+        assert_eq!(unsupported.status(), StatusCode::NOT_ACCEPTABLE);
+        let unsupported_body: serde_json::Value =
+            unsupported.json().await.expect("unsupported response body");
+        assert_eq!(
+            unsupported_body["didResolutionMetadata"]["error"],
+            json!("representation-not-supported")
+        );
+
+        let dereference_unsupported = client
+            .get(format!("{base_url}/v1/dereference"))
+            .query(&[("didUrl", format!("{did}#key-1"))])
+            .header("accept", "application/xml")
+            .send()
+            .await
+            .expect("unsupported dereference request");
+        assert_eq!(dereference_unsupported.status(), StatusCode::NOT_ACCEPTABLE);
+        let dereference_unsupported_body: serde_json::Value = dereference_unsupported
+            .json()
+            .await
+            .expect("unsupported dereference body");
+        assert_eq!(
+            dereference_unsupported_body["dereferencingMetadata"]["error"],
+            json!("representation-not-supported")
+        );
+
+        handle.abort();
+    }
+
+    #[test]
+    fn representation_serialization_uses_canonical_field_names_and_stable_canonical_order() {
+        let document = json!({
+            "id": "did:dtg:dev:canonical",
+            "controller": "did:dtg:dev:canonical",
+            "controllers": ["did:dtg:dev:canonical"],
+            "alsoKnownAs": ["https://wallet.example/canonical"],
+            "verificationMethod": [{
+                "id": "did:dtg:dev:canonical#key-1",
+                "controller": "did:dtg:dev:canonical",
+                "keyType": "ed25519",
+                "publicKeyMultibase": "z6MkoDummyPublicKeyMaterial"
+            }],
+            "authentication": ["did:dtg:dev:canonical#key-1"],
+            "assertionMethod": ["did:dtg:dev:canonical#key-1"],
+            "keyAgreement": [],
+            "capabilityInvocation": [],
+            "capabilityDelegation": [],
+            "service": [],
+            "createdAt": "2026-02-14T00:00:00Z",
+            "updatedAt": "2026-02-14T00:00:00Z",
+            "version": 1,
+            "deactivated": false,
+            "recoveryCommitment": null
+        });
+
+        let represented = representation_value(document, DidRepresentation::JsonLd);
+        assert!(represented["@context"].is_array());
+        assert!(represented.get("verificationMethod").is_some());
+        assert!(represented.get("alsoKnownAs").is_some());
+        assert!(represented.get("capabilityDelegation").is_some());
+
+        let canonical_first = canonical_json_string(&represented);
+        let reparsed: serde_json::Value =
+            serde_json::from_str(&canonical_first).expect("canonical parse");
+        let canonical_second = canonical_json_string(&reparsed);
+        assert_eq!(canonical_first, canonical_second);
+    }
+
     fn create_request_payload(did: &str) -> serde_json::Value {
         json!({
             "did": did,
@@ -1069,5 +1354,27 @@ mod tests {
         });
 
         (format!("http://{}", addr), handle)
+    }
+
+    fn canonical_json_string(value: &serde_json::Value) -> String {
+        canonicalize_json(value).to_string()
+    }
+
+    fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+                let mut canonical = serde_json::Map::new();
+                for (key, value) in entries {
+                    canonical.insert(key.clone(), canonicalize_json(value));
+                }
+                serde_json::Value::Object(canonical)
+            }
+            serde_json::Value::Array(values) => {
+                serde_json::Value::Array(values.iter().map(canonicalize_json).collect())
+            }
+            _ => value.clone(),
+        }
     }
 }
