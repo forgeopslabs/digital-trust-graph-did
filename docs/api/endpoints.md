@@ -20,6 +20,22 @@ Resolver backend mode:
 - `RESOLVER_BACKEND=inmemory` (default)
 - `RESOLVER_BACKEND=runtime` (uses `did-runtime` dispatch and block snapshots)
 
+Backward-compatible DID model additions in `v1`:
+- `POST /v1/dids` accepts optional fields:
+  - `controllers`
+  - `alsoKnownAs`
+  - `keyAgreement`
+  - `capabilityInvocation`
+  - `capabilityDelegation`
+- `POST /v1/dids/{did}/recover` accepts optional fields:
+  - `controller`
+  - `controllers`
+  - `alsoKnownAs`
+  - `keyAgreement`
+  - `capabilityInvocation`
+  - `capabilityDelegation`
+- Legacy clients that omit these fields remain supported; omitted arrays default to `[]`.
+
 ### DID Representation And Content Negotiation (`#20`)
 
 The standards-oriented resolver endpoints (`/v1/identifiers/{did}` and `/v1/dereference`) support explicit DID representation negotiation using `Accept`.

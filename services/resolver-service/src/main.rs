@@ -1000,6 +1000,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_clients_can_create_and_recover_without_new_relationship_fields() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+        let did = "did:dtg:dev:legacy-client";
+
+        let create = client
+            .post(format!("{base_url}/v1/dids"))
+            .json(&create_request_payload(did))
+            .send()
+            .await
+            .expect("legacy create request");
+        assert_eq!(create.status(), StatusCode::OK);
+
+        let recover = client
+            .post(format!("{base_url}/v1/dids/{did}/recover"))
+            .json(&recover_request_payload_legacy(did, 1))
+            .send()
+            .await
+            .expect("legacy recover request");
+        assert_eq!(recover.status(), StatusCode::OK);
+
+        let resolve = client
+            .get(format!("{base_url}/v1/dids/{did}"))
+            .send()
+            .await
+            .expect("resolve did after legacy recover");
+        assert_eq!(resolve.status(), StatusCode::OK);
+        let resolve_body: serde_json::Value = resolve.json().await.expect("resolve body");
+        assert_eq!(resolve_body["metadata"]["version"], json!(2));
+        assert_eq!(resolve_body["document"]["keyAgreement"], json!([]));
+        assert_eq!(resolve_body["document"]["capabilityInvocation"], json!([]));
+        assert_eq!(resolve_body["document"]["capabilityDelegation"], json!([]));
+        assert_eq!(resolve_body["document"]["alsoKnownAs"], json!([]));
+        assert_eq!(resolve_body["document"]["controllers"], json!([did]));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn resolution_envelope_and_dereference_return_expected_shapes() {
         let state = AppState {
             backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
@@ -1338,6 +1382,22 @@ mod tests {
             "assertionMethod": [format!("{did}#key-1")],
             "service": [],
             "recoveryCommitment": "recovery-proof",
+            "actor": "did:dtg:actor:tester"
+        })
+    }
+
+    fn recover_request_payload_legacy(did: &str, prev_version: u64) -> serde_json::Value {
+        json!({
+            "replacementMethods": [{
+                "id": format!("{did}#key-2"),
+                "controller": did,
+                "keyType": "ed25519",
+                "publicKeyMultibase": "z6MkoDummyPublicKeyMaterial"
+            }],
+            "authentication": [format!("{did}#key-2")],
+            "assertionMethod": [format!("{did}#key-2")],
+            "prevVersion": prev_version,
+            "recoveryProof": "recovery-proof",
             "actor": "did:dtg:actor:tester"
         })
     }

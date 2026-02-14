@@ -140,6 +140,8 @@ pub enum DidError {
     InvalidRelationshipReference { field: String, reference: String },
     #[error("invalid verification method id: {0}")]
     InvalidVerificationMethodId(String),
+    #[error("invalid service id: {0}")]
+    InvalidServiceId(String),
     #[error("at least one verification method is required")]
     EmptyVerificationMethods,
     #[error("duplicate verification method id: {0}")]
@@ -186,6 +188,7 @@ impl DidRecord {
         ensure_unique_methods(&verification_method)?;
         ensure_unique_services(&service)?;
         validate_verification_methods(&verification_method)?;
+        validate_service_endpoints(&service)?;
 
         let now = Utc::now();
         let mut document = DidDocument {
@@ -330,6 +333,7 @@ impl DidRecord {
         ensure_unique_methods(&self.document.verification_method)?;
         ensure_unique_services(&self.document.service)?;
         validate_verification_methods(&self.document.verification_method)?;
+        validate_service_endpoints(&self.document.service)?;
         normalize_document(&mut self.document)?;
         self.bump(DidAction::Updated, actor, "did updated");
         Ok(())
@@ -585,6 +589,33 @@ fn validate_verification_methods(methods: &[VerificationMethod]) -> Result<(), D
     Ok(())
 }
 
+fn validate_service_endpoints(services: &[ServiceEndpoint]) -> Result<(), DidError> {
+    for service in services {
+        let trimmed = service.id.trim();
+        if trimmed.is_empty() {
+            return Err(DidError::InvalidServiceId(service.id.clone()));
+        }
+        if let Some(fragment) = trimmed.strip_prefix('#') {
+            if fragment.trim().is_empty() {
+                return Err(DidError::InvalidServiceId(service.id.clone()));
+            }
+            continue;
+        }
+        if let Some((did, fragment)) = trimmed.split_once('#') {
+            validate_did(did)?;
+            if fragment.trim().is_empty() {
+                return Err(DidError::InvalidServiceId(service.id.clone()));
+            }
+            continue;
+        }
+        if Url::parse(trimmed).is_ok() {
+            continue;
+        }
+        return Err(DidError::InvalidServiceId(service.id.clone()));
+    }
+    Ok(())
+}
+
 fn ensure_unique_services(services: &[ServiceEndpoint]) -> Result<(), DidError> {
     let mut unique_ids = std::collections::BTreeSet::new();
     for service in services {
@@ -642,6 +673,12 @@ fn normalize_document(document: &mut DidDocument) -> Result<(), DidError> {
     dedup_sort_strings(&mut document.key_agreement);
     dedup_sort_strings(&mut document.capability_invocation);
     dedup_sort_strings(&mut document.capability_delegation);
+    document
+        .verification_method
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    document
+        .service
+        .sort_by(|left, right| left.id.cmp(&right.id));
 
     if let Some(controller) = document.controller.as_ref() {
         validate_did(controller).map_err(|_| DidError::InvalidController)?;
@@ -671,6 +708,7 @@ fn normalize_document(document: &mut DidDocument) -> Result<(), DidError> {
             return Err(DidError::InvalidAlsoKnownAs(entry.clone()));
         }
     }
+    validate_service_endpoints(&document.service)?;
 
     let method_ids: std::collections::BTreeSet<String> = document
         .verification_method
@@ -727,7 +765,10 @@ fn validate_relationship_reference_list(
         if let Some(local_reference) = local_reference
             && !method_ids.contains(&local_reference)
         {
-            return Err(DidError::NotFound(local_reference));
+            return Err(DidError::InvalidRelationshipReference {
+                field: field.to_string(),
+                reference: reference.clone(),
+            });
         }
     }
     Ok(())
@@ -967,7 +1008,39 @@ mod tests {
 
         assert_eq!(
             error,
-            DidError::NotFound("did:dtg:dev:alice#missing".to_string())
+            DidError::InvalidRelationshipReference {
+                field: "authentication".to_string(),
+                reference: "#missing".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn create_rejects_invalid_service_id() {
+        let error = DidRecord::create(CreateDidInput {
+            did: "did:dtg:dev:alice".to_string(),
+            controller: None,
+            controllers: vec![],
+            also_known_as: vec![],
+            verification_method: vec![sample_method("did:dtg:dev:alice#key-1")],
+            authentication: vec!["did:dtg:dev:alice#key-1".to_string()],
+            assertion_method: vec!["did:dtg:dev:alice#key-1".to_string()],
+            key_agreement: vec![],
+            capability_invocation: vec![],
+            capability_delegation: vec![],
+            service: vec![ServiceEndpoint {
+                id: "not-a-uri-or-did-reference".to_string(),
+                service_type: "OIDC".to_string(),
+                service_endpoint: Url::parse("https://example.com/oidc").expect("url"),
+            }],
+            recovery_commitment: None,
+            actor: "alice".to_string(),
+        })
+        .expect_err("invalid service id should fail");
+
+        assert_eq!(
+            error,
+            DidError::InvalidServiceId("not-a-uri-or-did-reference".to_string())
         );
     }
 
@@ -1104,6 +1177,103 @@ mod tests {
             vec![
                 "did:dtg:dev:controller-2".to_string(),
                 "did:dtg:dev:controller-3".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_document_enforces_deterministic_ordering() {
+        let record = DidRecord::create(CreateDidInput {
+            did: "did:dtg:dev:alice".to_string(),
+            controller: Some("did:dtg:dev:controller-b".to_string()),
+            controllers: vec![
+                "did:dtg:dev:controller-c".to_string(),
+                "did:dtg:dev:controller-a".to_string(),
+                "did:dtg:dev:controller-b".to_string(),
+                "did:dtg:dev:controller-a".to_string(),
+            ],
+            also_known_as: vec![
+                "https://wallet.example/z".to_string(),
+                "https://wallet.example/a".to_string(),
+                "https://wallet.example/a".to_string(),
+            ],
+            verification_method: vec![
+                sample_method("did:dtg:dev:alice#key-2"),
+                sample_method("did:dtg:dev:alice#key-1"),
+            ],
+            authentication: vec![
+                "did:dtg:dev:alice#key-2".to_string(),
+                "did:dtg:dev:alice#key-1".to_string(),
+                "did:dtg:dev:alice#key-1".to_string(),
+            ],
+            assertion_method: vec![
+                "did:dtg:dev:alice#key-2".to_string(),
+                "did:dtg:dev:alice#key-1".to_string(),
+            ],
+            key_agreement: vec!["#key-2".to_string(), "#key-1".to_string()],
+            capability_invocation: vec!["#key-2".to_string(), "#key-1".to_string()],
+            capability_delegation: vec!["#key-2".to_string(), "#key-1".to_string()],
+            service: vec![
+                ServiceEndpoint {
+                    id: "did:dtg:dev:alice#svc-2".to_string(),
+                    service_type: "OIDC".to_string(),
+                    service_endpoint: Url::parse("https://example.com/oidc").expect("url"),
+                },
+                ServiceEndpoint {
+                    id: "did:dtg:dev:alice#svc-1".to_string(),
+                    service_type: "Messaging".to_string(),
+                    service_endpoint: Url::parse("https://example.com/msg").expect("url"),
+                },
+            ],
+            recovery_commitment: None,
+            actor: "alice".to_string(),
+        })
+        .expect("create should pass");
+
+        assert_eq!(
+            record.document.controllers,
+            vec![
+                "did:dtg:dev:controller-a".to_string(),
+                "did:dtg:dev:controller-b".to_string(),
+                "did:dtg:dev:controller-c".to_string(),
+            ]
+        );
+        assert_eq!(
+            record.document.also_known_as,
+            vec![
+                "https://wallet.example/a".to_string(),
+                "https://wallet.example/z".to_string(),
+            ]
+        );
+        assert_eq!(
+            record
+                .document
+                .verification_method
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                "did:dtg:dev:alice#key-1".to_string(),
+                "did:dtg:dev:alice#key-2".to_string(),
+            ]
+        );
+        assert_eq!(
+            record
+                .document
+                .service
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                "did:dtg:dev:alice#svc-1".to_string(),
+                "did:dtg:dev:alice#svc-2".to_string(),
+            ]
+        );
+        assert_eq!(
+            record.document.authentication,
+            vec![
+                "did:dtg:dev:alice#key-1".to_string(),
+                "did:dtg:dev:alice#key-2".to_string(),
             ]
         );
     }

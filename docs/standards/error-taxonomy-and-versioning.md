@@ -49,6 +49,24 @@ Services return `ErrorResponse` with HTTP status-derived code and message.
 - Additive response fields are allowed in `v1`.
 - Breaking request/response changes require `/v2` endpoints.
 
+#### DID Model Additions In `v1` (`#19`)
+
+- The following DID fields are additive in `v1` and do not require new endpoints:
+  - `controllers`
+  - `alsoKnownAs`
+  - `keyAgreement`
+  - `capabilityInvocation`
+  - `capabilityDelegation`
+- Backward compatibility contract for existing clients:
+  - Omission of these fields in `POST /v1/dids` and `POST /v1/dids/{did}/recover` is valid.
+  - Missing fields deserialize to default empty arrays (or `null` for optional `controller`).
+- Migration contract for existing persisted DID records:
+  - Legacy records that predate these fields are accepted.
+  - New fields default to empty collections during deserialization/resolution.
+- Error taxonomy contract:
+  - Invalid relationship references are surfaced as DID validation failures with stable semantic message:
+    - `invalid verification relationship reference in <field>: <reference>`
+
 ### SDKs
 
 - Rust and TypeScript SDKs follow semantic versioning.

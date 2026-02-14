@@ -216,3 +216,95 @@ pub struct ErrorResponse {
     pub code: String,
     pub message: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn create_request_backfills_new_fields_for_legacy_payload() {
+        let payload = json!({
+            "did": "did:dtg:dev:alice",
+            "controller": "did:dtg:dev:alice",
+            "verificationMethod": [{
+                "id": "did:dtg:dev:alice#key-1",
+                "controller": "did:dtg:dev:alice",
+                "keyType": "ed25519",
+                "publicKeyMultibase": "z6MkoDummyPublicKeyMaterial"
+            }],
+            "authentication": ["did:dtg:dev:alice#key-1"],
+            "assertionMethod": ["did:dtg:dev:alice#key-1"],
+            "service": [],
+            "recoveryCommitment": "recovery-proof",
+            "actor": "did:dtg:dev:alice"
+        });
+
+        let request: CreateDidRequest =
+            serde_json::from_value(payload).expect("legacy create payload should deserialize");
+
+        assert!(request.controllers.is_empty());
+        assert!(request.also_known_as.is_empty());
+        assert!(request.key_agreement.is_empty());
+        assert!(request.capability_invocation.is_empty());
+        assert!(request.capability_delegation.is_empty());
+    }
+
+    #[test]
+    fn recover_request_backfills_new_fields_for_legacy_payload() {
+        let payload = json!({
+            "replacementMethods": [{
+                "id": "did:dtg:dev:alice#key-2",
+                "controller": "did:dtg:dev:alice",
+                "keyType": "ed25519",
+                "publicKeyMultibase": "z6MkoDummyPublicKeyMaterial"
+            }],
+            "authentication": ["did:dtg:dev:alice#key-2"],
+            "assertionMethod": ["did:dtg:dev:alice#key-2"],
+            "prevVersion": 1,
+            "recoveryProof": "recovery-proof",
+            "actor": "did:dtg:dev:recovery-controller"
+        });
+
+        let request: RecoverDidRequest =
+            serde_json::from_value(payload).expect("legacy recover payload should deserialize");
+
+        assert!(request.key_agreement.is_empty());
+        assert!(request.capability_invocation.is_empty());
+        assert!(request.capability_delegation.is_empty());
+        assert!(request.also_known_as.is_empty());
+        assert!(request.controllers.is_empty());
+        assert_eq!(request.controller, None);
+    }
+
+    #[test]
+    fn did_document_backfills_new_fields_for_legacy_stored_record_shape() {
+        let payload = json!({
+            "id": "did:dtg:dev:alice",
+            "controller": "did:dtg:dev:alice",
+            "verificationMethod": [{
+                "id": "did:dtg:dev:alice#key-1",
+                "controller": "did:dtg:dev:alice",
+                "keyType": "ed25519",
+                "publicKeyMultibase": "z6MkoDummyPublicKeyMaterial"
+            }],
+            "authentication": ["did:dtg:dev:alice#key-1"],
+            "assertionMethod": ["did:dtg:dev:alice#key-1"],
+            "service": [],
+            "createdAt": "2026-02-14T00:00:00Z",
+            "updatedAt": "2026-02-14T00:00:00Z",
+            "version": 1,
+            "deactivated": false,
+            "recoveryCommitment": null
+        });
+
+        let document: did_core::DidDocument =
+            serde_json::from_value(payload).expect("legacy did document should deserialize");
+
+        assert!(document.controllers.is_empty());
+        assert!(document.also_known_as.is_empty());
+        assert!(document.key_agreement.is_empty());
+        assert!(document.capability_invocation.is_empty());
+        assert!(document.capability_delegation.is_empty());
+    }
+}
