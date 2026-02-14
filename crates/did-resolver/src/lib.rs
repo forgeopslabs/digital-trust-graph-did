@@ -6,7 +6,8 @@ use chrono::Utc;
 use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, RecoverDidRequest, RotateKeyRequest, UpdateDidRequest,
 };
-use did_core::{CreateDidInput, DidError, DidEvent, DidRecord};
+use did_chain_client::{ChainClientError, DidChainClient};
+use did_core::{CreateDidInput, DidError, DidEvent, DidRecord, RecoverDidInput};
 use did_runtime::{DidRuntime, RuntimeDispatchError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -30,6 +31,8 @@ pub enum ResolverError {
     Domain(#[from] DidError),
     #[error(transparent)]
     Runtime(#[from] RuntimeDispatchError),
+    #[error(transparent)]
+    Chain(#[from] ChainClientError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +230,126 @@ impl DidChainReader for DidRuntimeReader {
             .read()
             .await
             .replay_did_history_at(did, at_block))
+    }
+}
+
+#[derive(Clone)]
+pub struct SubxtDidChainReader {
+    client: DidChainClient,
+}
+
+impl SubxtDidChainReader {
+    pub fn new(client: DidChainClient) -> Self {
+        Self { client }
+    }
+}
+
+impl std::fmt::Debug for SubxtDidChainReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SubxtDidChainReader")
+    }
+}
+
+#[async_trait]
+impl DidChainReader for SubxtDidChainReader {
+    async fn finalized_block_number(&self) -> Result<u64, StoreError> {
+        self.client
+            .finalized_block_number()
+            .await
+            .map(u64::from)
+            .map_err(|error| StoreError::Operation(error.to_string()))
+    }
+
+    async fn record_at(
+        &self,
+        did: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<DidRecord>, StoreError> {
+        let at_block = at_block
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|error| StoreError::Operation(error.to_string()))?;
+
+        self.client
+            .fetch_did_record(did, at_block)
+            .await
+            .map_err(|error| StoreError::Operation(error.to_string()))
+    }
+
+    async fn history_at(
+        &self,
+        did: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<Vec<DidEvent>>, StoreError> {
+        self.record_at(did, at_block)
+            .await
+            .map(|record| record.map(|entry| entry.history))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainResolverEngine {
+    chain_reader: SubxtDidChainReader,
+    cached_chain_resolver: CachedChainResolver<SubxtDidChainReader>,
+}
+
+impl ChainResolverEngine {
+    pub fn new(client: DidChainClient) -> Self {
+        let chain_reader = SubxtDidChainReader::new(client);
+        let cached_chain_resolver = CachedChainResolver::new(chain_reader.clone());
+        Self {
+            chain_reader,
+            cached_chain_resolver,
+        }
+    }
+
+    pub async fn resolve(
+        &self,
+        did: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<ResolutionResult>, ResolverError> {
+        match at_block {
+            None => self.cached_chain_resolver.resolve(did).await,
+            Some(target_block) => {
+                let finalized = self.chain_reader.finalized_block_number().await?;
+                let Some(record) = self.chain_reader.record_at(did, Some(target_block)).await?
+                else {
+                    return Ok(None);
+                };
+
+                Ok(Some(ResolutionResult {
+                    metadata: ResolutionMetadata {
+                        did: record.document.id.clone(),
+                        version: record.document.version,
+                        deactivated: record.document.deactivated,
+                        resolved_block: Some(target_block),
+                        finalized_block: Some(finalized),
+                        resolved_at: Utc::now(),
+                    },
+                    document: record.document,
+                }))
+            }
+        }
+    }
+
+    pub async fn history(
+        &self,
+        did: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<Vec<DidEvent>>, ResolverError> {
+        let finalized = self.chain_reader.finalized_block_number().await?;
+        let target_block = at_block.unwrap_or(finalized);
+        self.chain_reader
+            .history_at(did, Some(target_block))
+            .await
+            .map_err(ResolverError::from)
+    }
+
+    pub async fn finalized_block_number(&self) -> Result<u64, ResolverError> {
+        self.chain_reader
+            .finalized_block_number()
+            .await
+            .map_err(ResolverError::from)
     }
 }
 
@@ -513,20 +636,20 @@ where
             .await?
             .ok_or_else(|| StoreError::NotFound(did.to_string()))?;
 
-        record.recover(
-            request.replacement_methods,
-            request.authentication,
-            request.assertion_method,
-            request.key_agreement,
-            request.capability_invocation,
-            request.capability_delegation,
-            request.also_known_as,
-            request.controller,
-            request.controllers,
-            request.prev_version,
-            &request.recovery_proof,
-            request.actor,
-        )?;
+        record.recover(RecoverDidInput {
+            replacement_methods: request.replacement_methods,
+            authentication: request.authentication,
+            assertion_method: request.assertion_method,
+            key_agreement: request.key_agreement,
+            capability_invocation: request.capability_invocation,
+            capability_delegation: request.capability_delegation,
+            also_known_as: request.also_known_as,
+            controller: request.controller,
+            controllers: request.controllers,
+            prev_version: request.prev_version,
+            recovery_proof: request.recovery_proof,
+            actor: request.actor,
+        })?;
         self.store.replace(record.clone()).await?;
         Ok(record)
     }

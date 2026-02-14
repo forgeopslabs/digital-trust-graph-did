@@ -4,6 +4,7 @@ members = [
   "crates/did-api-types",
   "crates/did-runtime",
   "crates/did-resolver",
+  "crates/did-chain-client",
   "services/resolver-service",
   "services/oidc-bridge-service",
   "services/api-gateway",
@@ -42,3 +43,4 @@ url = { version = "2.5.4", features = ["serde"] }
 uuid = { version = "1.16.0", features = ["serde", "v4"] }
 sha2 = "0.10.9"
 hex = "0.4.3"
+subxt = "0.43.1"

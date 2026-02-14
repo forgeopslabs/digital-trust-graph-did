@@ -9,6 +9,7 @@ authors.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 did-api-types = { path = "../did-api-types" }
+did-chain-client = { path = "../did-chain-client" }
 did-core = { path = "../did-core" }
 did-runtime = { path = "../did-runtime" }
 serde.workspace = true

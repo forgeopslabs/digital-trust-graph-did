@@ -13,9 +13,11 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, ErrorResponse, RecoverDidRequest, RotateKeyRequest,
     UpdateDidRequest,
 };
+use did_chain_client::{ChainClientConfig, DidChainClient};
 use did_core::validate_did;
 use did_resolver::{
-    InMemoryDidStore, ResolverEngine, ResolverError, RuntimeResolverEngine, StoreError,
+    ChainResolverEngine, InMemoryDidStore, ResolverEngine, ResolverError, RuntimeResolverEngine,
+    StoreError,
 };
 use did_runtime::{DidRuntime, RuntimeErrorCode};
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,7 @@ use tracing::{error, info};
 enum ResolverBackend {
     InMemory(ResolverEngine<InMemoryDidStore>),
     Runtime(RuntimeResolverEngine),
+    Chain(ChainResolverEngine),
 }
 
 impl ResolverBackend {
@@ -39,6 +42,7 @@ impl ResolverBackend {
         match self {
             Self::InMemory(_) => "inmemory",
             Self::Runtime(_) => "runtime",
+            Self::Chain(_) => "chain",
         }
     }
 }
@@ -143,6 +147,17 @@ async fn main() {
         "runtime" => {
             let runtime = Arc::new(RwLock::new(DidRuntime::default()));
             ResolverBackend::Runtime(RuntimeResolverEngine::new(runtime))
+        }
+        "chain" => {
+            let ws_url =
+                std::env::var("CHAIN_WS_URL").unwrap_or_else(|_| "ws://127.0.0.1:9944".into());
+            let chain_client = DidChainClient::connect(ChainClientConfig {
+                ws_url,
+                ..ChainClientConfig::default()
+            })
+            .await
+            .expect("connect did chain client");
+            ResolverBackend::Chain(ChainResolverEngine::new(chain_client))
         }
         _ => ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
     };
@@ -257,6 +272,19 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
                 "rateLimitMaxRequests": state.rate_limiter.max_requests
             })
         }
+        ResolverBackend::Chain(engine) => {
+            let finalized_block = engine
+                .finalized_block_number()
+                .await
+                .map_err(ApiError::from)?;
+            json!({
+                "status": "ready",
+                "backend": "chain",
+                "finalizedBlock": finalized_block,
+                "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
+                "rateLimitMaxRequests": state.rate_limiter.max_requests
+            })
+        }
     };
 
     Ok(Json(payload))
@@ -307,6 +335,11 @@ async fn create_did(
                 .ensure_min_balance(&request.actor, state.runtime_min_balance)
                 .await;
             engine.create_did(request).await.map_err(ApiError::from)?
+        }
+        ResolverBackend::Chain(_) => {
+            return Err(ApiError::NotImplemented(
+                "create is not yet supported with chain backend".to_string(),
+            ));
         }
     };
 
@@ -722,12 +755,15 @@ async fn resolve_with_backend(
         ResolverBackend::InMemory(engine) => {
             if at_block.is_some() {
                 return Err(ApiError::BadRequest(
-                    "atBlock is supported only with runtime backend".to_string(),
+                    "atBlock is supported only with runtime or chain backend".to_string(),
                 ));
             }
             engine.resolve(did).await.map_err(ApiError::from)
         }
         ResolverBackend::Runtime(engine) => {
+            engine.resolve(did, at_block).await.map_err(ApiError::from)
+        }
+        ResolverBackend::Chain(engine) => {
             engine.resolve(did, at_block).await.map_err(ApiError::from)
         }
     }
@@ -742,12 +778,16 @@ async fn get_history(
         ResolverBackend::InMemory(engine) => {
             if query.at_block.is_some() {
                 return Err(ApiError::BadRequest(
-                    "atBlock is supported only with runtime backend".to_string(),
+                    "atBlock is supported only with runtime or chain backend".to_string(),
                 ));
             }
             engine.history(&did).await.map_err(ApiError::from)?
         }
         ResolverBackend::Runtime(engine) => engine
+            .history(&did, query.at_block)
+            .await
+            .map_err(ApiError::from)?,
+        ResolverBackend::Chain(engine) => engine
             .history(&did, query.at_block)
             .await
             .map_err(ApiError::from)?,
@@ -778,6 +818,11 @@ async fn update_did(
                 .await
                 .map_err(ApiError::from)?
         }
+        ResolverBackend::Chain(_) => {
+            return Err(ApiError::NotImplemented(
+                "update is not yet supported with chain backend".to_string(),
+            ));
+        }
     };
 
     Ok(Json(
@@ -803,6 +848,11 @@ async fn rotate_key(
                 .rotate_key(&did, request)
                 .await
                 .map_err(ApiError::from)?
+        }
+        ResolverBackend::Chain(_) => {
+            return Err(ApiError::NotImplemented(
+                "rotate-key is not yet supported with chain backend".to_string(),
+            ));
         }
     };
 
@@ -830,6 +880,11 @@ async fn deactivate_did(
                 .await
                 .map_err(ApiError::from)?
         }
+        ResolverBackend::Chain(_) => {
+            return Err(ApiError::NotImplemented(
+                "deactivate is not yet supported with chain backend".to_string(),
+            ));
+        }
     };
 
     Ok(Json(
@@ -855,6 +910,11 @@ async fn recover_did(
                 .recover(&did, request)
                 .await
                 .map_err(ApiError::from)?
+        }
+        ResolverBackend::Chain(_) => {
+            return Err(ApiError::NotImplemented(
+                "recover is not yet supported with chain backend".to_string(),
+            ));
         }
     };
 
@@ -905,6 +965,7 @@ enum ApiError {
     Conflict(String),
     Forbidden(String),
     PaymentRequired(String),
+    NotImplemented(String),
     TooManyRequests(String),
     Internal(String),
 }
@@ -924,6 +985,7 @@ impl From<ResolverError> for ApiError {
                 RuntimeErrorCode::DidValidation => ApiError::BadRequest(error.message),
                 RuntimeErrorCode::ConstraintsViolation => ApiError::BadRequest(error.message),
             },
+            ResolverError::Chain(error) => ApiError::Internal(error.to_string()),
         }
     }
 }
@@ -936,6 +998,7 @@ impl IntoResponse for ApiError {
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::PaymentRequired(message) => (StatusCode::PAYMENT_REQUIRED, message),
+            ApiError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message),
             ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
             ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
