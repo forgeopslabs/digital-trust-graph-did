@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, State},
     http::{
         HeaderMap, HeaderName, Request, StatusCode, Uri,
-        header::{CONTENT_TYPE, LOCATION},
+        header::{ACCEPT, CONTENT_TYPE, LOCATION},
     },
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -175,6 +175,8 @@ fn build_app(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/dids/{did}", get(proxy_resolve_did))
+        .route("/v1/identifiers/{did}", get(proxy_resolve_identifier))
+        .route("/v1/dereference", get(proxy_dereference))
         .route("/v1/auth/authorize", get(proxy_authorize))
         .route("/v1/auth/challenge", post(proxy_challenge))
         .route("/v1/auth/verify", post(proxy_verify))
@@ -235,6 +237,29 @@ async fn proxy_resolve_did(
     Path(did): Path<String>,
 ) -> Result<Response, ApiError> {
     let endpoint = format!("{}/v1/dids/{}", state.resolver_base_url, did);
+    proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_resolve_identifier(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(did): Path<String>,
+) -> Result<Response, ApiError> {
+    let endpoint = format!("{}/v1/identifiers/{}", state.resolver_base_url, did);
+    proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_dereference(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let endpoint = if let Some(query) = uri.query() {
+        format!("{}/v1/dereference?{query}", state.resolver_base_url)
+    } else {
+        format!("{}/v1/dereference", state.resolver_base_url)
+    };
+
     proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
 }
 
@@ -343,8 +368,13 @@ where
     F: Fn() -> reqwest::RequestBuilder,
 {
     let request_id = request_id_from_headers(&headers);
+    let accept_header = headers.get(ACCEPT).cloned();
     let response = send_with_retry(state, service_name, || {
-        with_request_id(make_request(), request_id.as_deref())
+        let mut builder = with_request_id(make_request(), request_id.as_deref());
+        if let Some(accept) = accept_header.clone() {
+            builder = builder.header(ACCEPT, accept);
+        }
+        builder
     })
     .await?;
 
@@ -519,7 +549,10 @@ mod tests {
     };
 
     use super::*;
-    use axum::{extract::Path, routing::get};
+    use axum::{
+        extract::{Path, Query},
+        routing::get,
+    };
     use serde_json::json;
 
     #[tokio::test]
@@ -576,6 +609,112 @@ mod tests {
         assert_eq!(
             graphql_response["data"]["did"]["version"],
             Value::Number(3.into())
+        );
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_proxies_identifier_resolution_and_dereference_envelopes() {
+        let did = "did:dtg:dev:alice";
+        let resolver_app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/v1/identifiers/{did}",
+                get(
+                    move |Path(path_did): Path<String>, headers: HeaderMap| async move {
+                        let accept = headers
+                            .get("accept")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("application/did+json");
+                        let content_type = if accept.contains("did+ld+json") {
+                            "application/did+ld+json"
+                        } else {
+                            "application/did+json"
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "didDocument": {
+                                    "id": path_did
+                                },
+                                "didResolutionMetadata": {
+                                    "contentType": content_type,
+                                    "error": null,
+                                    "message": null
+                                },
+                                "didDocumentMetadata": {
+                                    "versionId": "1",
+                                    "deactivated": false
+                                }
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/dereference",
+                get(
+                    |Query(query): Query<std::collections::HashMap<String, String>>| async move {
+                        let did_url = query.get("didUrl").cloned().unwrap_or_default();
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "dereferencingMetadata": {
+                                    "contentType": "application/did+json",
+                                    "error": null,
+                                    "message": null
+                                },
+                                "contentStream": {
+                                    "id": did_url
+                                },
+                                "contentMetadata": {}
+                            })),
+                        )
+                    },
+                ),
+            );
+        let (resolver_url, resolver_handle) = spawn_server(resolver_app).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
+        let client = Client::new();
+
+        let identifier_response: Value = client
+            .get(format!("{gateway_url}/v1/identifiers/{did}"))
+            .header("accept", "application/did+ld+json")
+            .send()
+            .await
+            .expect("identifier request")
+            .error_for_status()
+            .expect("identifier success")
+            .json()
+            .await
+            .expect("identifier json");
+        assert_eq!(identifier_response["didDocument"]["id"], json!(did));
+        assert_eq!(
+            identifier_response["didResolutionMetadata"]["contentType"],
+            json!("application/did+ld+json")
+        );
+
+        let dereference_response: Value = client
+            .get(format!("{gateway_url}/v1/dereference"))
+            .query(&[("didUrl", format!("{did}#key-1"))])
+            .send()
+            .await
+            .expect("dereference request")
+            .error_for_status()
+            .expect("dereference success")
+            .json()
+            .await
+            .expect("dereference json");
+        assert_eq!(
+            dereference_response["contentStream"]["id"],
+            json!(format!("{did}#key-1"))
         );
 
         gateway_handle.abort();

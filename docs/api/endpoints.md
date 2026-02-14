@@ -155,6 +155,8 @@ Wire-format notes:
 - `GET /healthz`
 - `GET /readyz`
 - `GET /v1/dids/{did}`
+- `GET /v1/identifiers/{did}`
+- `GET /v1/dereference?didUrl={did-url}`
 - `GET /v1/auth/authorize`
 - `POST /v1/auth/challenge`
 - `POST /v1/auth/verify`
@@ -165,6 +167,52 @@ Wire-format notes:
 - `GET /v1/vc/status/{credential_id}`
 - `POST /graphql`
 - `GET /graphql/playground`
+
+### DID Resolution Envelope Contract (`#21`)
+
+`GET /v1/identifiers/{did}` response shape:
+
+```json
+{
+  "didDocument": {
+    "id": "did:dtg:dev:alice"
+  },
+  "didResolutionMetadata": {
+    "contentType": "application/did+json",
+    "error": null,
+    "message": null
+  },
+  "didDocumentMetadata": {
+    "versionId": "1",
+    "deactivated": false
+  }
+}
+```
+
+`GET /v1/dereference?didUrl=did:dtg:dev:alice#key-1` response shape:
+
+```json
+{
+  "dereferencingMetadata": {
+    "contentType": "application/did+json",
+    "error": null,
+    "message": null
+  },
+  "contentStream": {
+    "id": "did:dtg:dev:alice#key-1"
+  },
+  "contentMetadata": {}
+}
+```
+
+Standard error mapping for resolution/dereferencing:
+- `invalid-did`
+- `invalid-did-url`
+- `not-found`
+- `deactivated`
+- `representation-not-supported`
+
+The same envelope endpoints are exposed directly by resolver service (`:8081`) and proxied by API gateway (`:8080`).
 
 ## VC Service (`:8083`)
 
