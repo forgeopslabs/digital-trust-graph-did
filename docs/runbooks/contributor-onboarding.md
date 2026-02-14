@@ -35,6 +35,15 @@ pnpm --dir sdk/typescript run build
 ./scripts/run_local_devnet.sh start dev
 ```
 
+4. Optional CI-equivalent Polkadot E2E smoke
+
+```bash
+ARTIFACT_DIR=./artifacts/polkadot-e2e \
+E2E_DEVNET_BACKEND=omni-dev \
+PROFILE=dev \
+./scripts/interop/run_polkadot_chain_e2e.sh
+```
+
 ## 3. Understand Delivery Flow
 
 1. Pick/confirm issue in GitHub Project (`M0`-`M3`).

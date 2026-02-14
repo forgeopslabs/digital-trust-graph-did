@@ -12,10 +12,11 @@ This runbook defines the deterministic local workflow for bootstrapping the pinn
 
 ## Devnet Backends
 
-`./scripts/run_local_devnet.sh` supports two backends:
+`./scripts/run_local_devnet.sh` supports three backends:
 
 - `zombienet` (default): relay + parachain topology managed by zombienet with monitored lifecycle.
 - `omni-dev` (fallback): single `polkadot-omni-node --dev` flow for local runtime iteration.
+- `cargo-node` (experimental fallback): single `parachain-template-node --dev` flow built from the pinned template.
 
 Backend is selected per profile in `chain/config/*.env` via `DEVNET_BACKEND`, and can be overridden per command with environment variables.
 
@@ -146,7 +147,7 @@ curl -sS http://127.0.0.1:9988 \
   -d '{"jsonrpc":"2.0","id":1,"method":"chain_getFinalizedHead","params":[]}'
 ```
 
-## Fallback Backend
+## Fallback Backends
 
 To run single-node fallback mode for runtime-only local iteration:
 
@@ -161,6 +162,32 @@ In `omni-dev`, runtime Wasm is built with `omni-dev-relaxed-consensus` by defaul
 ```bash
 DEVNET_BACKEND=omni-dev OMNI_DEV_RUNTIME_FEATURES= ./scripts/run_local_devnet.sh start dev
 ```
+
+To run CI-safe fallback mode that compiles and starts `parachain-template-node` directly:
+
+```bash
+DEVNET_BACKEND=cargo-node ./scripts/run_local_devnet.sh start dev
+```
+
+This mode avoids `zombienet` and `polkadot-omni-node` runtime dependencies for local experimentation.
+
+## CI-Equivalent E2E Validation
+
+Run the same DID lifecycle + auth smoke path used by CI:
+
+```bash
+ARTIFACT_DIR=./artifacts/polkadot-e2e \
+E2E_DEVNET_BACKEND=omni-dev \
+PROFILE=dev \
+./scripts/interop/run_polkadot_chain_e2e.sh
+```
+
+Outputs:
+
+- `artifacts/polkadot-e2e/report.json`
+- service logs (`resolver.log`, `oidc.log`, `vc.log`, `gateway.log`)
+- chain/service traces under `artifacts/polkadot-e2e/traces`
+- devnet log copied to `artifacts/polkadot-e2e/devnet.log`
 
 ## Troubleshooting
 

@@ -243,6 +243,60 @@ start_omni_dev() {
   echo "devnet '${PROFILE}' started (backend=${DEVNET_BACKEND}, pid $(cat "${PID_FILE}"), rpc ${RPC_URL})"
 }
 
+start_cargo_node() {
+  mkdir -p "${STATE_ROOT}"
+
+  if is_running; then
+    echo "devnet profile '${PROFILE}' already running (pid $(cat "${PID_FILE}"))"
+    return 0
+  fi
+
+  if [ ! -d "${CHAIN_DIR}/.git" ]; then
+    bootstrap_template
+  fi
+
+  apply_overlay
+
+  echo "building parachain-template-node (release)"
+  (
+    cd "${CHAIN_DIR}"
+    cargo build -p parachain-template-node --release
+  )
+
+  local node_binary="${CHAIN_DIR}/target/release/parachain-template-node"
+  if [ ! -x "${node_binary}" ]; then
+    echo "node binary not found at ${node_binary}" >&2
+    return 1
+  fi
+
+  local args=(
+    "--dev"
+    "--rpc-port" "${RPC_PORT}"
+  )
+  local relay_chain_for_cargo="${CARGO_NODE_RELAY_CHAIN:-${RELAY_CHAIN_ID}}"
+
+  # `parachain-template-node` default dev chain spec uses `rococo-local`, but
+  # the bundled relay CLI in this build accepts `rococo` without extra native features.
+  if [ "${relay_chain_for_cargo}" = "rococo-local" ]; then
+    relay_chain_for_cargo="rococo"
+  fi
+
+  if [ "${TMP_MODE}" = "true" ]; then
+    args+=("--tmp")
+  fi
+
+  nohup "${node_binary}" "${args[@]}" -- --chain "${relay_chain_for_cargo}" >"${LOG_FILE}" 2>&1 &
+  echo "$!" >"${PID_FILE}"
+
+  if ! wait_for_finalized_head "${RPC_URL}" "cargo-node parachain" 240; then
+    tail -n 80 "${LOG_FILE}" >&2 || true
+    stop_cargo_node || true
+    return 1
+  fi
+
+  echo "devnet '${PROFILE}' started (backend=${DEVNET_BACKEND}, pid $(cat "${PID_FILE}"), rpc ${RPC_URL})"
+}
+
 stop_omni_dev() {
   if ! is_running; then
     echo "devnet profile '${PROFILE}' is not running"
@@ -269,6 +323,10 @@ stop_omni_dev() {
   echo "devnet '${PROFILE}' stopped"
 }
 
+stop_cargo_node() {
+  stop_omni_dev
+}
+
 status_omni_dev() {
   if ! is_running; then
     echo "devnet '${PROFILE}': stopped"
@@ -280,10 +338,18 @@ status_omni_dev() {
   echo "devnet '${PROFILE}': running (backend=${DEVNET_BACKEND}, pid $(cat "${PID_FILE}"), rpc ${RPC_URL}, finalized_head=${finalized_head:-unavailable})"
 }
 
+status_cargo_node() {
+  status_omni_dev
+}
+
 reset_omni_dev() {
   stop_omni_dev || true
   rm -f "${LOG_FILE}" "${CHAIN_SPEC_FILE}"
   echo "devnet '${PROFILE}' reset complete"
+}
+
+reset_cargo_node() {
+  reset_omni_dev
 }
 
 start_zombienet() {
@@ -404,8 +470,12 @@ case "${COMMAND}" in
         require_cmd polkadot-omni-node
         start_omni_dev
         ;;
+      cargo-node)
+        require_cmd cargo
+        start_cargo_node
+        ;;
       *)
-        echo "unsupported DEVNET_BACKEND: ${DEVNET_BACKEND} (expected zombienet|omni-dev)" >&2
+        echo "unsupported DEVNET_BACKEND: ${DEVNET_BACKEND} (expected zombienet|omni-dev|cargo-node)" >&2
         exit 1
         ;;
     esac
@@ -418,8 +488,11 @@ case "${COMMAND}" in
       omni-dev)
         stop_omni_dev
         ;;
+      cargo-node)
+        stop_cargo_node
+        ;;
       *)
-        echo "unsupported DEVNET_BACKEND: ${DEVNET_BACKEND} (expected zombienet|omni-dev)" >&2
+        echo "unsupported DEVNET_BACKEND: ${DEVNET_BACKEND} (expected zombienet|omni-dev|cargo-node)" >&2
         exit 1
         ;;
     esac
@@ -433,8 +506,11 @@ case "${COMMAND}" in
       omni-dev)
         status_omni_dev
         ;;
+      cargo-node)
+        status_cargo_node
+        ;;
       *)
-        echo "unsupported DEVNET_BACKEND: ${DEVNET_BACKEND} (expected zombienet|omni-dev)" >&2
+        echo "unsupported DEVNET_BACKEND: ${DEVNET_BACKEND} (expected zombienet|omni-dev|cargo-node)" >&2
         exit 1
         ;;
     esac
@@ -447,8 +523,11 @@ case "${COMMAND}" in
       omni-dev)
         reset_omni_dev
         ;;
+      cargo-node)
+        reset_cargo_node
+        ;;
       *)
-        echo "unsupported DEVNET_BACKEND: ${DEVNET_BACKEND} (expected zombienet|omni-dev)" >&2
+        echo "unsupported DEVNET_BACKEND: ${DEVNET_BACKEND} (expected zombienet|omni-dev|cargo-node)" >&2
         exit 1
         ;;
     esac

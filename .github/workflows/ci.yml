@@ -115,3 +115,51 @@ jobs:
 
       - name: Build SDK
         run: pnpm --dir sdk/typescript run build
+
+  polkadot-chain-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Prepare scripts
+        run: chmod +x scripts/run_local_devnet.sh scripts/interop/run_polkadot_chain_e2e.sh
+
+      - name: Install Polkadot devnet tooling
+        run: |
+          cargo install --force polkadot-omni-node --version 0.13.0
+          cargo install --force staging-chain-spec-builder --version 16.0.0
+
+      - name: Bootstrap pinned parachain template + runtime Wasm
+        run: ./scripts/bootstrap_parachain_template.sh
+
+      - name: Run Polkadot chain E2E smoke
+        run: |
+          ARTIFACT_DIR="${GITHUB_WORKSPACE}/artifacts/polkadot-e2e" \
+          E2E_DEVNET_BACKEND=omni-dev \
+          PROFILE=dev \
+          ./scripts/interop/run_polkadot_chain_e2e.sh
+
+      - name: Upload Polkadot E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polkadot-chain-e2e-artifacts
+          if-no-files-found: warn
+          path: |
+            artifacts/polkadot-e2e
+            .local/devnet

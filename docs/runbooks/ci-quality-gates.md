@@ -18,6 +18,7 @@ Additional checks:
 - security regression suite (`cargo test -p oidc-bridge-service security_`, `cargo test -p resolver-service security_`)
 - did-method contract suite (`cargo test -p resolver-service contract_`)
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
+- Polkadot chain E2E smoke (`polkadot-chain-e2e`): pinned runtime Wasm build + chain-mode DID lifecycle/auth smoke with artifacts.
 - load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
 - reliability qualification workflow (`.github/workflows/reliability-gates.yml`) runs soak, chaos, and regression checks.
 - DR restore drill workflow (`.github/workflows/dr-restore-drill.yml`) provides weekly recovery evidence.
@@ -33,6 +34,7 @@ Configure these checks as required status checks on `main`/`master`:
 - `security-regression`
 - `did-method-contract`
 - `typescript-sdk-check`
+- `polkadot-chain-e2e`
 
 Recommended additional branch protection settings:
 
@@ -73,6 +75,9 @@ Node cache strategy:
 5. `typescript-sdk-check` fails:
    - Run `pnpm --dir sdk/typescript install --frozen-lockfile`
    - Run `pnpm --dir sdk/typescript run build`
+6. `polkadot-chain-e2e` fails:
+   - Run `ARTIFACT_DIR=./artifacts/polkadot-e2e E2E_DEVNET_BACKEND=omni-dev PROFILE=dev ./scripts/interop/run_polkadot_chain_e2e.sh`
+   - Inspect `artifacts/polkadot-e2e/report.json` and `artifacts/polkadot-e2e/traces/*.json`.
 
 ## Updating Required Checks
 
