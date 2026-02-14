@@ -2,6 +2,9 @@
 
 This runbook defines the deterministic local workflow for bootstrapping the pinned parachain template, validating runtime Wasm output, and running a local devnet profile.
 
+For runtime promotion, metadata regeneration, and operator incident handling, use:
+- `docs/runbooks/polkadot-runtime-upgrade-and-operator-response.md`
+
 ## Scope
 
 - Bootstrap and pin `chain/parachain-template` to a known commit.

@@ -1,30 +1,33 @@
 # `digital-trust-graph-did` Architecture
 
-This repository implements the DID lifecycle and service layer for `did:dtg` using a Polkadot-SDK-oriented architecture.
+This repository implements the `did:dtg` lifecycle, DID-auth/OIDC bridge, and VC services on a Polkadot-SDK parachain runtime authority model.
 
 ## Component Diagram
 
 ```mermaid
 flowchart LR
-  subgraph Client
+  subgraph Client_Integrations
     W[Web App]
     M[Mobile App]
-    RP[Relying Party App]
-    TSDK[TypeScript SDK + Wasm Crypto]
+    RP[Relying Party]
+    TSDK[TypeScript SDK + Wasm]
     RSDK[Rust SDK]
   end
 
-  subgraph Services
-    GW[API Gateway REST/GraphQL]
+  subgraph Service_Plane
+    GW[API Gateway]
     RES[Resolver Service]
-    OIDC[OIDC Bridge]
-    VC[Credential Service JWT-VC]
+    OIDC[OIDC Bridge Service]
+    VC[VC Service]
+    CHAINCLI[did-chain-client typed Subxt]
   end
 
-  subgraph Chain
-    NODE[Polkadot SDK Node]
-    RT[Runtime Wasm]
+  subgraph Chain_Plane
+    RPC[Parachain RPC/WS Endpoint]
+    COL[Collator Node]
+    RT[Parachain Runtime Wasm]
     PDID[pallet_did]
+    RELAY[Relay Chain Validators]
   end
 
   W --> TSDK
@@ -35,36 +38,89 @@ flowchart LR
   GW --> RES
   GW --> OIDC
   GW --> VC
-  RES --> NODE
-  OIDC --> NODE
-  VC --> NODE
-  NODE --> RT --> PDID
+
+  RES --> CHAINCLI
+  OIDC --> CHAINCLI
+  VC --> CHAINCLI
+  CHAINCLI --> RPC
+  RPC --> COL
+  COL --> RT --> PDID
+  COL <--> RELAY
 ```
 
-## Service Layout
+## Deployment Diagram
 
-- Resolver service: DID create/update/rotate/recover/deactivate plus resolution APIs.
-- OIDC bridge: challenge issuance, signature verification, replay protection, token exchange.
-- Credential service: JWT VC issue/verify/revoke with DID-key checks and revocation anchor chain.
-- API gateway: REST proxies plus GraphQL for consumer-friendly integration.
-- SDKs: Rust and TypeScript wrappers for integrations.
+```mermaid
+flowchart TD
+  subgraph CI_CD
+    CI[GitHub Actions]
+    META[scripts/update_did_chain_metadata.sh]
+    E2E[scripts/interop/run_polkadot_chain_e2e.sh]
+  end
 
-## Chain Integration Status
+  subgraph Runtime_Topology
+    RELAY[Relay Chain]
+    PARA[Parachain Collator/Node]
+    RUNTIME[Runtime Wasm + pallet_did]
+  end
 
-- `pallet_did` implementation is now tracked as a reproducible overlay under `chain/overlays/parachain-template/pallets/did`.
-- Runtime wiring changes are tracked under `chain/overlays/parachain-template/runtime`.
-- Bootstrap applies overlays automatically via `scripts/apply_parachain_overlay.sh`.
-- Runtime simulation with dispatch handlers and storage/event model remains available in `crates/did-runtime` for non-chain test paths.
+  subgraph Service_Deployment
+    RESD[resolver-service]
+    OIDCD[oidc-bridge-service]
+    VCD[vc-service]
+    GWD[api-gateway]
+  end
+
+  CI --> E2E
+  CI --> META
+  E2E --> PARA
+  META --> RESD
+  META --> OIDCD
+  META --> VCD
+  RESD --> PARA
+  OIDCD --> PARA
+  VCD --> PARA
+  GWD --> RESD
+  GWD --> OIDCD
+  GWD --> VCD
+  PARA <--> RELAY
+  PARA --> RUNTIME
+```
+
+## Authority Boundaries
+
+- Runtime authority: `pallet_did` is the canonical source for DID mutation state and event history.
+- Resolver authority: DID resolution output is materialized from finalized chain data (`resolvedBlock`/`finalizedBlock`).
+- Auth authority: OIDC code/token decisions are gated on finalized DID state at verification time.
+
+## Service Responsibilities
+
+- Resolver: DID create/update/rotate/recover/deactivate APIs, standards envelopes, history and `atBlock` resolution.
+- OIDC bridge: challenge issuance, proof verification, replay prevention, authorization-code/token exchange.
+- VC service: JWT VC issue/verify/revoke with DID key resolution and revocation anchoring.
+- API gateway: integration surface and upstream orchestration for resolver, auth, and VC flows.
+
+## Chain Integration Artifacts
+
+- Runtime/pallet overlay: `chain/overlays/parachain-template/pallets/did`.
+- Runtime wiring overlay: `chain/overlays/parachain-template/runtime`.
+- Pinned Subxt metadata: `crates/did-chain-client/metadata/parachain.scale`.
+- Metadata refresh script: `scripts/update_did_chain_metadata.sh`.
+
+## Standards Mapping
+
+W3C DID Core v1.1 compatibility-to-implementation mapping is maintained in `docs/methods/did-dtg-method-spec.v1.md`.
 
 ## Security References
 
 - Threat model: `docs/architecture/security-threat-model.md`
 - Abuse controls: `docs/runbooks/abuse-mitigation-policy.md`
-- Incident response: `docs/runbooks/security-incident-response.md`
+- Security incident response: `docs/runbooks/security-incident-response.md`
 
 ## Operations References
 
-- SLO and alerting: `docs/runbooks/slo-and-alerting.md`
-- Load testing: `docs/runbooks/load-testing.md`
+- Polkadot runtime upgrades and node incident response: `docs/runbooks/polkadot-runtime-upgrade-and-operator-response.md`
+- Chain bootstrap and local topology: `docs/runbooks/polkadot-template-bootstrap.md`
+- Chain E2E validation: `docs/runbooks/polkadot-chain-e2e-validation.md`
 - Release checklist: `docs/runbooks/release-checklist.md`
 - Rollback playbook: `docs/runbooks/rollback-playbook.md`

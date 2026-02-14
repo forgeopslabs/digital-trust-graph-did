@@ -141,3 +141,18 @@ v1.1 draft tracking matrix (feature-flag guided):
 Rules:
 - v1.1 draft features MUST be additive and behind explicit feature flags/policy.
 - enabling v1.1 draft features MUST NOT break v1.0 baseline behavior.
+
+## 9. W3C DID v1.1 On-Chain Mapping
+
+This section makes the implementation mapping explicit for the chain-integrated architecture.
+
+| DID Core Concept | `did:dtg` On-Chain Choice | Implementation Anchor |
+|---|---|---|
+| Canonical DID authority | Finalized parachain state/events are the source of truth for DID documents. | `pallet_did` + chain-backed resolver replay |
+| DID lifecycle mutation | DID writes are runtime extrinsics (`create`, `update`, `rotate`, `deactivate`, `recover`) with version preconditions. | resolver chain mode + `did-chain-client` |
+| DID document production | DID document is materialized from finalized state/event sourcing, then serialized as W3C representations. | `resolver-service` resolution envelopes |
+| Version/deactivation metadata | `versionId`, deactivated state, and finalized resolution block are returned in metadata. | `/v1/identifiers/{did}` and `/v1/dids/{did}` responses |
+| DID URL dereferencing | Verification method and service dereference targets are resolved from canonical DID document state. | `/v1/dereference` |
+| Representation negotiation | `application/did+json` and `application/did+ld+json` supported with explicit unsupported-representation errors. | resolver representation negotiation path |
+| Controller and relationship semantics | `controller`/`controllers` and verification relationships are validated with deterministic set/ref constraints before commit. | `did-core` + runtime validation |
+| v1.1 draft features | v1.1 deltas remain additive, feature-flagged, and non-breaking to v1.0 baseline behavior. | `did-dtg-conformance-profile.v1.json` + `did-v1.1-breaking-change-policy.md` |

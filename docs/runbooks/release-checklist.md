@@ -4,6 +4,11 @@ This checklist covers runtime-compatible service releases and operational readin
 
 ## Pre-Release
 
+0. Runtime and metadata contract readiness
+- [ ] If runtime APIs changed, `crates/did-chain-client/metadata/parachain.scale` is regenerated and committed.
+- [ ] Metadata refresh command recorded: `./scripts/update_did_chain_metadata.sh <ws-url>`.
+- [ ] Runtime upgrade validation runbook reviewed: `docs/runbooks/polkadot-runtime-upgrade-and-operator-response.md`.
+
 1. Code and docs readiness
 - [ ] All milestone issues are closed or explicitly deferred.
 - [ ] ADR-impacting changes include ADR updates.
@@ -46,6 +51,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] DID resolution, auth, and VC smoke tests pass.
 - [ ] Dashboard/alerts show expected baseline.
 - [ ] Kubernetes rollout checks pass (`kubectl rollout status`, HPA/PDB healthy).
+- [ ] Chain finalized head is progressing at the configured RPC endpoint.
 
 ## Release Completion
 

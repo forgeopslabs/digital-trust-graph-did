@@ -2,6 +2,9 @@
 
 This runbook defines response steps for compromised DID keys and abnormal authentication activity.
 
+For collator/node availability incidents and runtime metadata mismatches, use:
+- `docs/runbooks/polkadot-runtime-upgrade-and-operator-response.md`
+
 ## Scope
 
 Applies to:

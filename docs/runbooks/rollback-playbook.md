@@ -1,6 +1,7 @@
 # Rollback Playbook
 
 This playbook covers rollback for runtime-coupled API services.
+Detailed runtime/node incident response is documented in `docs/runbooks/polkadot-runtime-upgrade-and-operator-response.md`.
 
 ## Trigger Conditions
 
@@ -30,8 +31,19 @@ If runtime behavior or chain-facing compatibility is impacted:
 
 1. Freeze new high-risk operations (auth/VC mutation endpoints if possible).
 2. Revert to last compatible runtime/service contract set.
-3. Re-run resolver and auth parity checks.
-4. Validate DID lifecycle and VC verification on representative records.
+3. Restore matching pinned metadata artifact (`crates/did-chain-client/metadata/parachain.scale`) from the same release/tag.
+4. Restart chain-mode services with restored metadata.
+5. Re-run resolver and auth parity checks.
+6. Validate DID lifecycle and VC verification on representative records.
+
+### Collator/Node Failure Rollback Path
+
+When service impact is caused by collator/node instability:
+
+1. Restart affected node profile and verify finalized-head progression.
+2. Keep write paths frozen until chain finality normalizes.
+3. If instability persists, roll back to stable node/runtime profile.
+4. Escalate with node logs and finalized-head evidence.
 
 ## Verification Checklist
 
@@ -40,6 +52,7 @@ If runtime behavior or chain-facing compatibility is impacted:
 - [ ] DID-auth challenge/verify works end-to-end.
 - [ ] VC verify and revocation status checks behave as expected.
 - [ ] Alert volume returns to baseline.
+- [ ] Finalized chain head progresses after rollback.
 
 ## Communication
 

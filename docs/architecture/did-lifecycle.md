@@ -4,63 +4,112 @@
 
 ```mermaid
 flowchart TD
-  A[Generate keypair in wallet] --> B[Build create payload]
-  B --> C[Sign payload locally]
-  C --> D[Submit did_create extrinsic]
-  D --> E{Finalized?}
-  E -- No --> F[Retry and inspect fee/errors]
-  E -- Yes --> G[DID Active]
-  G --> H[Resolve DID document]
-  G --> I[Update service/keys]
-  I --> J[did_update or did_rotate_key]
-  J --> G
-  G --> K{Compromised?}
-  K -- Yes --> L[Recovery key flow]
-  L --> M[did_recover]
-  M --> G
-  K -- No --> N{Deactivate requested?}
-  N -- Yes --> O[did_deactivate]
-  O --> P[DID Deactivated]
-  N -- No --> G
+  A[Wallet builds lifecycle request] --> B[API Gateway forwards to Resolver]
+  B --> C[Resolver validates actor + prevVersion]
+  C --> D[did-chain-client submits extrinsic]
+  D --> E[Included in parachain block]
+  E --> F{Finalized?}
+  F -- No --> G[Wait/retry with nonce + timeout policy]
+  G --> D
+  F -- Yes --> H[Emit lifecycle event + tx metadata]
+  H --> I[Resolver re-materializes DID from finalized events]
+  I --> J[DID state returned with metadata]
+  J --> K{Next operation}
+  K -- update --> L[did_update]
+  K -- rotate --> M[did_rotate_key]
+  K -- deactivate --> N[did_deactivate]
+  K -- recover --> O[did_recover]
+  L --> D
+  M --> D
+  N --> D
+  O --> D
 ```
 
-## Authentication Sequence
+## Lifecycle Mutation Sequence (Finality-Gated)
 
 ```mermaid
 sequenceDiagram
-  participant U as User Wallet
-  participant RP as Relying Party
-  participant OP as OIDC Bridge
-  participant RS as Resolver
-  participant CH as DID Chain
+  participant W as Wallet / Client
+  participant GW as API Gateway
+  participant RES as Resolver Service
+  participant CC as did-chain-client
+  participant PARA as Parachain Node
+  participant PAL as pallet_did
 
-  RP->>OP: /authorize(client_id, redirect_uri, nonce)
-  OP-->>U: DID challenge
-  U->>U: Sign challenge with DID key
-  U->>OP: Signature + DID
-  OP->>RS: Resolve DID key material
-  RS->>CH: Query DID state
-  CH-->>RS: DID doc + metadata
-  RS-->>OP: Verification material
-  OP->>OP: Verify signature + nonce + ttl + replay
-  OP-->>RP: Authorization code
-  RP->>OP: /token
-  OP-->>RP: Access token + ID token
+  W->>GW: POST /v1/dids or mutation endpoint
+  GW->>RES: Forward mutation payload
+  RES->>CC: Build + submit typed extrinsic
+  CC->>PARA: sign_and_submit_then_watch_default
+  PARA->>PAL: execute lifecycle extrinsic
+  PAL-->>PARA: lifecycle event + storage update
+  PARA-->>CC: finalized block + extrinsic hash
+  CC-->>RES: TxReceipt(finalized=true, block, hash)
+  RES->>CC: replay_did_record_from_events(at finalized)
+  CC-->>RES: canonical DID document + history
+  RES-->>GW: 200 + document + metadata + tx
+  GW-->>W: Finalized mutation response
+```
+
+## Authentication Sequence (Finality + Race Guards)
+
+```mermaid
+sequenceDiagram
+  participant RP as Relying Party
+  participant GW as API Gateway
+  participant OP as OIDC Bridge
+  participant RES as Resolver Service
+  participant CC as did-chain-client
+  participant PARA as Parachain Node
+  participant WAL as Wallet
+
+  RP->>GW: GET /v1/auth/authorize
+  GW->>OP: Forward authorize bootstrap
+  OP-->>RP: challenge_required
+  RP->>GW: POST /v1/auth/challenge
+  GW->>OP: challenge request
+  OP-->>WAL: DID challenge message
+  WAL->>WAL: Sign with current DID key
+  WAL->>GW: POST /v1/auth/verify(signature)
+  GW->>OP: verify request
+  OP->>RES: Resolve DID at finalized head
+  RES->>CC: finalized head + replay_did_record_from_events
+  CC->>PARA: query storage/events at finalized block
+  PARA-->>CC: DID document + metadata
+  CC-->>RES: document + version + finalizedBlock
+  RES-->>OP: finalized verification material
+  OP->>OP: enforce nonce/ttl/replay and DID version checks
+  OP-->>GW: valid + authorizationCode
+  GW-->>RP: verify result
+  RP->>GW: POST /v1/auth/token
+  GW->>OP: token exchange
+  OP-->>RP: accessToken + idToken
 ```
 
 ## DID State Diagram
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Draft
-  Draft --> PendingOnChain: submit create
-  PendingOnChain --> Active: finalized
-  Active --> Active: update service
-  Active --> Active: rotate key
-  Active --> RecoveryPending: initiate recovery
-  RecoveryPending --> Active: recover success
-  RecoveryPending --> Compromised: recover failed/expired
-  Active --> Deactivated: deactivate
-  Compromised --> Deactivated: force deactivate
-  Deactivated --> [*]
+  [*] --> Unregistered
+  Unregistered --> PendingCreate: submit create extrinsic
+  PendingCreate --> ActiveFinalized: create finalized
+  PendingCreate --> Rejected: invalid tx / stale / unauthorized
+
+  ActiveFinalized --> PendingUpdate: submit did_update
+  ActiveFinalized --> PendingRotate: submit did_rotate_key
+  ActiveFinalized --> PendingDeactivate: submit did_deactivate
+  ActiveFinalized --> PendingRecover: submit did_recover
+
+  PendingUpdate --> ActiveFinalized: finalized
+  PendingRotate --> ActiveFinalized: finalized
+  PendingDeactivate --> DeactivatedFinalized: finalized
+  PendingRecover --> ActiveFinalized: finalized
+
+  PendingUpdate --> ActiveFinalized: retry/nonce conflict resolved
+  PendingRotate --> ActiveFinalized: retry/nonce conflict resolved
+  PendingDeactivate --> ActiveFinalized: failed / rejected
+  PendingRecover --> DeactivatedFinalized: failed / rejected
+
+  DeactivatedFinalized --> PendingRecover: recovery initiated
+  DeactivatedFinalized --> [*]
+  Rejected --> [*]
 ```
