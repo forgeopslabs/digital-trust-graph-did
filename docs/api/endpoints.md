@@ -6,12 +6,12 @@
 - `GET /readyz`
 - `POST /v1/dids`
 - `GET /v1/dids/{did}`
-- `GET /v1/dids/{did}?atBlock={n}` (runtime backend only)
+- `GET /v1/dids/{did}?atBlock={n}` (runtime or chain backend)
 - `GET /v1/identifiers/{did}` (DID resolution envelope)
 - `GET /v1/dereference?didUrl={did-url}` (DID URL dereferencing envelope)
 - `PATCH /v1/dids/{did}`
 - `GET /v1/dids/{did}/history`
-- `GET /v1/dids/{did}/history?atBlock={n}` (runtime backend only)
+- `GET /v1/dids/{did}/history?atBlock={n}` (runtime or chain backend)
 - `POST /v1/dids/{did}/rotate-key`
 - `POST /v1/dids/{did}/deactivate`
 - `POST /v1/dids/{did}/recover`
@@ -19,6 +19,7 @@
 Resolver backend mode:
 - `RESOLVER_BACKEND=inmemory` (default)
 - `RESOLVER_BACKEND=runtime` (uses `did-runtime` dispatch and block snapshots)
+- `RESOLVER_BACKEND=chain` (uses `did-chain-client` event replay + typed storage reads)
 
 Backward-compatible DID model additions in `v1`:
 - `POST /v1/dids` accepts optional fields:

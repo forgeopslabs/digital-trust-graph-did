@@ -84,6 +84,7 @@ pub struct DidChangedEvent {
     pub operation: u8,
     pub version: u32,
     pub deactivated: bool,
+    pub timestamp: chrono::DateTime<Utc>,
 }
 
 #[derive(Debug, Error)]
@@ -259,11 +260,21 @@ impl DidChainClient {
             )));
         }
 
+        let timestamp_key = parachain::storage().timestamp().now();
         let mut output = Vec::new();
         for block_number in from_block..=to_block {
             let Some(block_hash) = self.block_hash(block_number).await? else {
                 continue;
             };
+
+            let block_timestamp_millis = self
+                .client
+                .storage()
+                .at(block_hash)
+                .fetch_or_default(&timestamp_key)
+                .await
+                .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+            let block_timestamp = timestamp_from_unix_millis(block_timestamp_millis);
 
             let block = self
                 .client
@@ -293,11 +304,85 @@ impl DidChainClient {
                     operation: event.operation,
                     version: event.version,
                     deactivated: event.deactivated,
+                    timestamp: block_timestamp,
                 });
             }
         }
 
         Ok(output)
+    }
+
+    pub async fn replay_did_record_from_events(
+        &self,
+        did: &str,
+        at_block: Option<u32>,
+    ) -> Result<Option<DidRecord>, ChainClientError> {
+        let finalized = self.finalized_block_number().await?;
+        let target_block = at_block.unwrap_or(finalized);
+
+        if target_block > finalized {
+            return Err(ChainClientError::InvalidData(format!(
+                "atBlock ({target_block}) exceeds finalized block ({finalized})"
+            )));
+        }
+
+        if target_block == 0 {
+            return Ok(None);
+        }
+
+        let events = self.query_did_events(1, target_block, Some(did)).await?;
+        let Some(latest_event) = events.last() else {
+            return Ok(None);
+        };
+
+        let block_hash = self
+            .block_hash(latest_event.block_number)
+            .await?
+            .ok_or_else(|| {
+                ChainClientError::NotFound(format!("block {}", latest_event.block_number))
+            })?;
+        let Some(mut record) = self.fetch_did_record_at_hash(did, block_hash).await? else {
+            return Ok(None);
+        };
+
+        let history = map_changed_events(&events);
+        if let Some(first) = history.first() {
+            record.document.created_at = first.timestamp;
+        }
+        if let Some(last) = history.last() {
+            record.document.updated_at = last.timestamp;
+            record.document.version = last.version;
+        }
+        record.document.deactivated = latest_event.deactivated;
+        record.history = history;
+
+        Ok(Some(record))
+    }
+
+    pub async fn replay_did_history_from_events(
+        &self,
+        did: &str,
+        at_block: Option<u32>,
+    ) -> Result<Option<Vec<DidEvent>>, ChainClientError> {
+        let finalized = self.finalized_block_number().await?;
+        let target_block = at_block.unwrap_or(finalized);
+
+        if target_block > finalized {
+            return Err(ChainClientError::InvalidData(format!(
+                "atBlock ({target_block}) exceeds finalized block ({finalized})"
+            )));
+        }
+
+        if target_block == 0 {
+            return Ok(None);
+        }
+
+        let events = self.query_did_events(1, target_block, Some(did)).await?;
+        if events.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(map_changed_events(&events)))
     }
 
     pub async fn submit_create_did<S>(
@@ -636,6 +721,19 @@ fn map_history(history: BoundedHistoryEntries) -> Vec<DidEvent> {
         .collect()
 }
 
+fn map_changed_events(events: &[DidChangedEvent]) -> Vec<DidEvent> {
+    events
+        .iter()
+        .map(|event| DidEvent {
+            version: u64::from(event.version),
+            action: map_operation(event.operation),
+            actor: event.actor.clone(),
+            timestamp: event.timestamp,
+            details: operation_details(event.operation).to_string(),
+        })
+        .collect()
+}
+
 fn map_operation(operation: u8) -> DidAction {
     match operation {
         0 => DidAction::Created,
@@ -672,6 +770,11 @@ fn bytes_to_string(value: &[u8]) -> String {
 
 fn to_hex_hash(hash: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(hash.as_ref()))
+}
+
+fn timestamp_from_unix_millis(value: u64) -> chrono::DateTime<Utc> {
+    let millis = i64::try_from(value).unwrap_or(i64::MAX);
+    chrono::DateTime::<Utc>::from_timestamp_millis(millis).unwrap_or_else(Utc::now)
 }
 
 #[cfg(test)]
@@ -838,26 +941,80 @@ mod tests {
         assert!(deactivate.finalized);
         assert!(recover.finalized);
 
-        let record = client
-            .fetch_did_record(&did, None)
+        let latest_record = client
+            .replay_did_record_from_events(&did, None)
             .await
-            .expect("fetch did record")
+            .expect("replay latest did record")
             .expect("did record should exist");
-        assert_eq!(record.document.id, did);
-        assert_eq!(record.document.version, 5);
-        assert!(!record.document.deactivated);
+        assert_eq!(latest_record.document.id, did);
+        assert_eq!(latest_record.document.version, 5);
+        assert!(!latest_record.document.deactivated);
 
-        let events = client
-            .query_did_events(
-                create.block_number,
-                recover.block_number,
-                Some(&record.document.id),
-            )
+        let replay_at_create = client
+            .replay_did_record_from_events(&did, Some(create.block_number))
             .await
-            .expect("query did events");
-        assert!(events.len() >= 5);
+            .expect("replay at create block")
+            .expect("did must exist at create block");
+        assert_eq!(replay_at_create.document.version, 1);
+        assert!(!replay_at_create.document.deactivated);
 
-        let actions: Vec<DidAction> = record.history.iter().map(|entry| entry.action).collect();
+        let replay_at_update = client
+            .replay_did_record_from_events(&did, Some(update.block_number))
+            .await
+            .expect("replay at update block")
+            .expect("did must exist at update block");
+        assert_eq!(replay_at_update.document.version, 2);
+        assert!(!replay_at_update.document.deactivated);
+
+        let replay_at_rotate = client
+            .replay_did_record_from_events(&did, Some(rotate.block_number))
+            .await
+            .expect("replay at rotate block")
+            .expect("did must exist at rotate block");
+        assert_eq!(replay_at_rotate.document.version, 3);
+        assert!(!replay_at_rotate.document.deactivated);
+
+        let replay_at_deactivate = client
+            .replay_did_record_from_events(&did, Some(deactivate.block_number))
+            .await
+            .expect("replay at deactivate block")
+            .expect("did must exist at deactivate block");
+        assert_eq!(replay_at_deactivate.document.version, 4);
+        assert!(replay_at_deactivate.document.deactivated);
+
+        let replay_history = client
+            .replay_did_history_from_events(&did, Some(recover.block_number))
+            .await
+            .expect("replay did history")
+            .expect("history should exist");
+        let replay_actions: Vec<DidAction> =
+            replay_history.iter().map(|entry| entry.action).collect();
+        assert_eq!(
+            replay_actions,
+            vec![
+                DidAction::Created,
+                DidAction::Updated,
+                DidAction::KeyRotated,
+                DidAction::Deactivated,
+                DidAction::Recovered
+            ]
+        );
+
+        let finalized = client
+            .finalized_block_number()
+            .await
+            .expect("read finalized block");
+        let future_error = client
+            .replay_did_record_from_events(&did, Some(finalized.saturating_add(100)))
+            .await
+            .expect_err("future atBlock should fail");
+        assert!(matches!(future_error, ChainClientError::InvalidData(_)));
+
+        let actions: Vec<DidAction> = latest_record
+            .history
+            .iter()
+            .map(|entry| entry.action)
+            .collect();
         assert!(actions.contains(&DidAction::Created));
         assert!(actions.contains(&DidAction::Updated));
         assert!(actions.contains(&DidAction::KeyRotated));

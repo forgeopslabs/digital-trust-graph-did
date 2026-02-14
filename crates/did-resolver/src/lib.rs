@@ -19,6 +19,8 @@ pub enum StoreError {
     AlreadyExists(String),
     #[error("did not found: {0}")]
     NotFound(String),
+    #[error("invalid query: {0}")]
+    InvalidQuery(String),
     #[error("store operation failed: {0}")]
     Operation(String),
 }
@@ -250,6 +252,13 @@ impl std::fmt::Debug for SubxtDidChainReader {
     }
 }
 
+fn map_chain_store_error(error: ChainClientError) -> StoreError {
+    match error {
+        ChainClientError::InvalidData(message) => StoreError::InvalidQuery(message),
+        other => StoreError::Operation(other.to_string()),
+    }
+}
+
 #[async_trait]
 impl DidChainReader for SubxtDidChainReader {
     async fn finalized_block_number(&self) -> Result<u64, StoreError> {
@@ -268,12 +277,12 @@ impl DidChainReader for SubxtDidChainReader {
         let at_block = at_block
             .map(u32::try_from)
             .transpose()
-            .map_err(|error| StoreError::Operation(error.to_string()))?;
+            .map_err(|error| StoreError::InvalidQuery(error.to_string()))?;
 
         self.client
-            .fetch_did_record(did, at_block)
+            .replay_did_record_from_events(did, at_block)
             .await
-            .map_err(|error| StoreError::Operation(error.to_string()))
+            .map_err(map_chain_store_error)
     }
 
     async fn history_at(
@@ -281,9 +290,15 @@ impl DidChainReader for SubxtDidChainReader {
         did: &str,
         at_block: Option<u64>,
     ) -> Result<Option<Vec<DidEvent>>, StoreError> {
-        self.record_at(did, at_block)
+        let at_block = at_block
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|error| StoreError::InvalidQuery(error.to_string()))?;
+
+        self.client
+            .replay_did_history_from_events(did, at_block)
             .await
-            .map(|record| record.map(|entry| entry.history))
+            .map_err(map_chain_store_error)
     }
 }
 
@@ -312,6 +327,11 @@ impl ChainResolverEngine {
             None => self.cached_chain_resolver.resolve(did).await,
             Some(target_block) => {
                 let finalized = self.chain_reader.finalized_block_number().await?;
+                if target_block > finalized {
+                    return Err(ResolverError::Store(StoreError::InvalidQuery(format!(
+                        "atBlock ({target_block}) exceeds finalized block ({finalized})"
+                    ))));
+                }
                 let Some(record) = self.chain_reader.record_at(did, Some(target_block)).await?
                 else {
                     return Ok(None);
@@ -339,6 +359,11 @@ impl ChainResolverEngine {
     ) -> Result<Option<Vec<DidEvent>>, ResolverError> {
         let finalized = self.chain_reader.finalized_block_number().await?;
         let target_block = at_block.unwrap_or(finalized);
+        if target_block > finalized {
+            return Err(ResolverError::Store(StoreError::InvalidQuery(format!(
+                "atBlock ({target_block}) exceeds finalized block ({finalized})"
+            ))));
+        }
         self.chain_reader
             .history_at(did, Some(target_block))
             .await
@@ -660,6 +685,14 @@ mod tests {
     use super::*;
     use did_core::{DidPatch, KeyType, VerificationMethod};
     use did_runtime::DidRuntime;
+
+    #[test]
+    fn chain_invalid_data_maps_to_invalid_query_store_error() {
+        let mapped = map_chain_store_error(ChainClientError::InvalidData(
+            "atBlock exceeds finalized".to_string(),
+        ));
+        assert!(matches!(mapped, StoreError::InvalidQuery(_)));
+    }
 
     #[tokio::test]
     async fn create_and_resolve_roundtrip() {

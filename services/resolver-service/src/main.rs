@@ -975,6 +975,9 @@ impl From<ResolverError> for ApiError {
         match value {
             ResolverError::Store(StoreError::AlreadyExists(message)) => ApiError::Conflict(message),
             ResolverError::Store(StoreError::NotFound(message)) => ApiError::NotFound(message),
+            ResolverError::Store(StoreError::InvalidQuery(message)) => {
+                ApiError::BadRequest(message)
+            }
             ResolverError::Store(StoreError::Operation(message)) => ApiError::Internal(message),
             ResolverError::Domain(error) => ApiError::BadRequest(error.to_string()),
             ResolverError::Runtime(error) => match error.code {
@@ -1057,6 +1060,14 @@ mod tests {
     struct CompatibilityProfile {
         additive_v1_fields_default_empty: bool,
         legacy_payloads_supported: bool,
+    }
+
+    #[test]
+    fn api_error_maps_invalid_query_to_bad_request() {
+        let error =
+            ResolverError::Store(StoreError::InvalidQuery("atBlock exceeds finalized".into()));
+        let response = ApiError::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
