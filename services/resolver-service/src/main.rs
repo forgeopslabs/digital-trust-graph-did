@@ -550,15 +550,13 @@ async fn dereference_did_url(
             .find(|item| item.id == absolute_id)
         {
             Some(representation_value(json!(method), representation))
-        } else if let Some(service) = resolution
-            .document
-            .service
-            .iter()
-            .find(|item| item.id == absolute_id)
-        {
-            Some(representation_value(json!(service), representation))
         } else {
-            None
+            resolution
+                .document
+                .service
+                .iter()
+                .find(|item| item.id == absolute_id)
+                .map(|service| representation_value(json!(service), representation))
         }
     } else {
         Some(did_document_representation(

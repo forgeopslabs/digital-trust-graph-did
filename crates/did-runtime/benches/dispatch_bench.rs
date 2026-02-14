@@ -13,6 +13,8 @@ fn bench_runtime_dispatch(c: &mut Criterion) {
             let request = CreateDidRequest {
                 did: did.to_string(),
                 controller: None,
+                controllers: vec![],
+                also_known_as: vec![],
                 verification_method: vec![VerificationMethod {
                     id: format!("{did}#key-1"),
                     controller: did.to_string(),
@@ -21,6 +23,9 @@ fn bench_runtime_dispatch(c: &mut Criterion) {
                 }],
                 authentication: vec![format!("{did}#key-1")],
                 assertion_method: vec![format!("{did}#key-1")],
+                key_agreement: vec![],
+                capability_invocation: vec![],
+                capability_delegation: vec![],
                 service: vec![],
                 recovery_commitment: None,
                 actor: "alice".to_string(),
@@ -53,6 +58,8 @@ fn bench_runtime_dispatch(c: &mut Criterion) {
             let request = CreateDidRequest {
                 did: did.to_string(),
                 controller: None,
+                controllers: vec![],
+                also_known_as: vec![],
                 verification_method: vec![VerificationMethod {
                     id: format!("{did}#key-1"),
                     controller: did.to_string(),
@@ -61,6 +68,9 @@ fn bench_runtime_dispatch(c: &mut Criterion) {
                 }],
                 authentication: vec![format!("{did}#key-1")],
                 assertion_method: vec![format!("{did}#key-1")],
+                key_agreement: vec![],
+                capability_invocation: vec![],
+                capability_delegation: vec![],
                 service: vec![],
                 recovery_commitment: None,
                 actor: "alice".to_string(),
