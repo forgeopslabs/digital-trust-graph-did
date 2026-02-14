@@ -1,4 +1,11 @@
-use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt, fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Schema, SimpleObject};
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
@@ -18,14 +25,16 @@ use did_api_types::{
     VcVerifyRequest, VerifyRequest,
 };
 use reqwest::{Client, redirect::Policy};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::RwLock;
 use tower_http::{
     cors::CorsLayer,
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::TraceLayer,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Clone)]
 struct AppState {
@@ -35,9 +44,564 @@ struct AppState {
     vc_base_url: String,
     upstream_timeout: Duration,
     upstream_retries: usize,
+    abuse_limiter: AbuseLimiter,
 }
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
+const DEFAULT_ABUSE_BURST_WINDOW_SECONDS: i64 = 10;
+const DEFAULT_ABUSE_BURST_MAX_REQUESTS: u32 = 30;
+const DEFAULT_ABUSE_SUSTAINED_WINDOW_SECONDS: i64 = 60;
+const DEFAULT_ABUSE_SUSTAINED_MAX_REQUESTS: u32 = 120;
+const DEFAULT_ABUSE_CLEANUP_INTERVAL_SECONDS: i64 = 30;
+const MAX_ABUSE_WINDOW_SECONDS: i64 = 3_600;
+const MAX_ABUSE_MAX_REQUESTS: u32 = 100_000;
+const MAX_ABUSE_CLEANUP_INTERVAL_SECONDS: i64 = 3_600;
+
+#[derive(Clone, Copy, Debug)]
+enum AbuseProfile {
+    Normal,
+    Strict,
+    Lockdown,
+}
+
+impl AbuseProfile {
+    fn from_env() -> Self {
+        match std::env::var("ABUSE_LOCKDOWN_PROFILE")
+            .unwrap_or_else(|_| "normal".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "normal" => Self::Normal,
+            "strict" => Self::Strict,
+            "lockdown" => Self::Lockdown,
+            other => panic!(
+                "ABUSE_LOCKDOWN_PROFILE must be one of normal|strict|lockdown (received {other})"
+            ),
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Strict => "strict",
+            Self::Lockdown => "lockdown",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AbusePolicy {
+    burst_window_seconds: i64,
+    burst_max_requests: u32,
+    sustained_window_seconds: i64,
+    sustained_max_requests: u32,
+}
+
+impl AbusePolicy {
+    fn from_env(profile: AbuseProfile) -> Self {
+        let base = Self {
+            burst_window_seconds: parse_env_i64_in_range(
+                "ABUSE_BURST_WINDOW_SECONDS",
+                DEFAULT_ABUSE_BURST_WINDOW_SECONDS,
+                1,
+                MAX_ABUSE_WINDOW_SECONDS,
+            ),
+            burst_max_requests: parse_env_u32_in_range(
+                "ABUSE_BURST_MAX_REQUESTS",
+                DEFAULT_ABUSE_BURST_MAX_REQUESTS,
+                1,
+                MAX_ABUSE_MAX_REQUESTS,
+            ),
+            sustained_window_seconds: parse_env_i64_in_range(
+                "ABUSE_SUSTAINED_WINDOW_SECONDS",
+                DEFAULT_ABUSE_SUSTAINED_WINDOW_SECONDS,
+                1,
+                MAX_ABUSE_WINDOW_SECONDS,
+            ),
+            sustained_max_requests: parse_env_u32_in_range(
+                "ABUSE_SUSTAINED_MAX_REQUESTS",
+                DEFAULT_ABUSE_SUSTAINED_MAX_REQUESTS,
+                1,
+                MAX_ABUSE_MAX_REQUESTS,
+            ),
+        };
+        base.apply_profile(profile)
+    }
+
+    fn apply_profile(&self, profile: AbuseProfile) -> Self {
+        match profile {
+            AbuseProfile::Normal => self.clone(),
+            AbuseProfile::Strict => Self {
+                burst_window_seconds: self.burst_window_seconds,
+                burst_max_requests: (self.burst_max_requests / 2).max(1),
+                sustained_window_seconds: self.sustained_window_seconds,
+                sustained_max_requests: (self.sustained_max_requests / 2).max(1),
+            },
+            AbuseProfile::Lockdown => Self {
+                burst_window_seconds: self.burst_window_seconds.min(5),
+                burst_max_requests: 1,
+                sustained_window_seconds: self.sustained_window_seconds,
+                sustained_max_requests: 5,
+            },
+        }
+    }
+
+    fn cleanup_retention_seconds(&self) -> i64 {
+        self.sustained_window_seconds.max(self.burst_window_seconds) * 3
+    }
+}
+
+type AbuseWindowKey = (String, i64, i64);
+type AbuseCounterMap = HashMap<AbuseWindowKey, u32>;
+
+#[derive(Clone, Debug)]
+struct InMemoryAbuseStore {
+    counters: Arc<RwLock<AbuseCounterMap>>,
+}
+
+impl Default for InMemoryAbuseStore {
+    fn default() -> Self {
+        Self {
+            counters: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SqliteAbuseStore {
+    db_path: Arc<PathBuf>,
+}
+
+impl SqliteAbuseStore {
+    fn new(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let db_path = path.into();
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "create abuse-store sqlite parent directory {} failed: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        let connection = Connection::open(&db_path).map_err(|error| {
+            format!(
+                "open abuse-store sqlite database {} failed: {error}",
+                db_path.display()
+            )
+        })?;
+        configure_sqlite_connection(&connection).map_err(|error| {
+            format!(
+                "configure abuse-store sqlite database {} failed: {error}",
+                db_path.display()
+            )
+        })?;
+        initialize_abuse_schema(&connection).map_err(|error| {
+            format!(
+                "initialize abuse-store sqlite schema {} failed: {error}",
+                db_path.display()
+            )
+        })?;
+
+        Ok(Self {
+            db_path: Arc::new(db_path),
+        })
+    }
+
+    async fn with_connection<T, F>(&self, operation: &'static str, op: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, ApiError> + Send + 'static,
+    {
+        let db_path = (*self.db_path).clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = Connection::open(&db_path).map_err(|error| {
+                ApiError::ServiceUnavailable(format!(
+                    "abuse store ({operation}) open failed: {error}"
+                ))
+            })?;
+            configure_sqlite_connection(&connection).map_err(|error| {
+                ApiError::ServiceUnavailable(format!(
+                    "abuse store ({operation}) configure failed: {error}"
+                ))
+            })?;
+            op(&mut connection)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::ServiceUnavailable(format!("abuse store ({operation}) unavailable: {error}"))
+        })?
+    }
+}
+
+#[derive(Clone, Debug)]
+enum AbuseStoreBackend {
+    Memory(InMemoryAbuseStore),
+    Sqlite(SqliteAbuseStore),
+}
+
+impl AbuseStoreBackend {
+    fn from_env() -> Result<Self, String> {
+        let backend = std::env::var("ABUSE_LIMIT_BACKEND")
+            .unwrap_or_else(|_| "memory".to_string())
+            .trim()
+            .to_ascii_lowercase();
+
+        match backend.as_str() {
+            "memory" => Ok(Self::Memory(InMemoryAbuseStore::default())),
+            "sqlite" => {
+                let path = std::env::var("ABUSE_LIMIT_SQLITE_PATH")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("./data/gateway-abuse-limit.db"));
+                Ok(Self::Sqlite(SqliteAbuseStore::new(path)?))
+            }
+            unknown => Err(format!(
+                "ABUSE_LIMIT_BACKEND must be one of memory|sqlite (received {unknown})"
+            )),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Memory(_) => "memory",
+            Self::Sqlite(_) => "sqlite",
+        }
+    }
+
+    async fn increment_and_get(
+        &self,
+        key: &str,
+        window_seconds: i64,
+        now_epoch_seconds: i64,
+    ) -> Result<u32, ApiError> {
+        let bucket_start = now_epoch_seconds - now_epoch_seconds.rem_euclid(window_seconds);
+        match self {
+            Self::Memory(store) => {
+                let mut counters = store.counters.write().await;
+                let counter = counters
+                    .entry((key.to_string(), window_seconds, bucket_start))
+                    .or_insert(0);
+                *counter = counter.saturating_add(1);
+                Ok(*counter)
+            }
+            Self::Sqlite(store) => {
+                let key = key.to_string();
+                store
+                    .with_connection("increment_and_get", move |connection| {
+                        let tx = connection
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "abuse store (increment_and_get) transaction start failed: {error}"
+                                ))
+                            })?;
+
+                        tx.execute(
+                            "INSERT INTO gateway_rate_limit_windows (counter_key, window_seconds, bucket_start, count, updated_at)
+                             VALUES (?1, ?2, ?3, 1, ?4)
+                             ON CONFLICT(counter_key, window_seconds, bucket_start)
+                             DO UPDATE SET count = count + 1, updated_at = excluded.updated_at",
+                            params![&key, window_seconds, bucket_start, now_epoch_seconds],
+                        )
+                        .map_err(|error| {
+                            ApiError::ServiceUnavailable(format!(
+                                "abuse store (increment_and_get) upsert failed: {error}"
+                            ))
+                        })?;
+
+                        let count: i64 = tx
+                            .query_row(
+                                "SELECT count FROM gateway_rate_limit_windows
+                                 WHERE counter_key = ?1 AND window_seconds = ?2 AND bucket_start = ?3",
+                                params![&key, window_seconds, bucket_start],
+                                |row| row.get(0),
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "abuse store (increment_and_get) read failed: {error}"
+                                ))
+                            })?;
+
+                        tx.commit().map_err(|error| {
+                            ApiError::ServiceUnavailable(format!(
+                                "abuse store (increment_and_get) transaction commit failed: {error}"
+                            ))
+                        })?;
+                        Ok(count as u32)
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn cleanup(
+        &self,
+        now_epoch_seconds: i64,
+        retention_seconds: i64,
+    ) -> Result<usize, ApiError> {
+        match self {
+            Self::Memory(store) => {
+                let mut counters = store.counters.write().await;
+                let before = counters.len();
+                counters.retain(|(_, window_seconds, bucket_start), _| {
+                    let expiry = bucket_start.saturating_add(*window_seconds);
+                    expiry >= now_epoch_seconds.saturating_sub(retention_seconds)
+                });
+                Ok(before.saturating_sub(counters.len()))
+            }
+            Self::Sqlite(store) => {
+                let delete_before = now_epoch_seconds.saturating_sub(retention_seconds);
+                store
+                    .with_connection("cleanup", move |connection| {
+                        let removed = connection
+                            .execute(
+                                "DELETE FROM gateway_rate_limit_windows WHERE updated_at < ?1",
+                                params![delete_before],
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "abuse store (cleanup) failed: {error}"
+                                ))
+                            })?;
+                        Ok(removed)
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn counts(&self) -> Result<usize, ApiError> {
+        match self {
+            Self::Memory(store) => Ok(store.counters.read().await.len()),
+            Self::Sqlite(store) => {
+                store
+                    .with_connection("counts", move |connection| {
+                        let count: i64 = connection
+                            .query_row(
+                                "SELECT COUNT(*) FROM gateway_rate_limit_windows",
+                                [],
+                                |row| row.get(0),
+                            )
+                            .map_err(|error| {
+                                ApiError::ServiceUnavailable(format!(
+                                    "abuse store (counts) failed: {error}"
+                                ))
+                            })?;
+                        Ok(count as usize)
+                    })
+                    .await
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AbuseLimiter {
+    backend: AbuseStoreBackend,
+    policy: AbusePolicy,
+    profile: AbuseProfile,
+    cleanup_interval_seconds: i64,
+    last_cleanup_at: Arc<RwLock<i64>>,
+}
+
+impl AbuseLimiter {
+    fn from_env() -> Result<Self, String> {
+        let profile = AbuseProfile::from_env();
+        let policy = AbusePolicy::from_env(profile);
+        let backend = AbuseStoreBackend::from_env()?;
+        let cleanup_interval_seconds = parse_env_i64_in_range(
+            "ABUSE_LIMIT_CLEANUP_INTERVAL_SECONDS",
+            DEFAULT_ABUSE_CLEANUP_INTERVAL_SECONDS,
+            1,
+            MAX_ABUSE_CLEANUP_INTERVAL_SECONDS,
+        );
+        let now = unix_now_seconds();
+
+        Ok(Self {
+            backend,
+            policy,
+            profile,
+            cleanup_interval_seconds,
+            last_cleanup_at: Arc::new(RwLock::new(now)),
+        })
+    }
+
+    async fn enforce(
+        &self,
+        scope: &'static str,
+        headers: &HeaderMap,
+        client_id: Option<&str>,
+        did: Option<&str>,
+    ) -> Result<(), ApiError> {
+        self.maybe_cleanup().await?;
+        let identity = rate_limit_identity(headers);
+        let mut layered_keys = vec![
+            format!("scope:{scope}:endpoint"),
+            format!("scope:{scope}:ip:{identity}"),
+        ];
+        if let Some(client_id) = normalize_limit_identity(client_id) {
+            layered_keys.push(format!("scope:{scope}:client_id:{client_id}"));
+        }
+        if let Some(did) = normalize_limit_identity(did) {
+            layered_keys.push(format!("scope:{scope}:did:{did}"));
+        }
+
+        for key in layered_keys {
+            let decision = self.enforce_single_key(&key).await?;
+            if let Some(reason) = decision {
+                warn!(
+                    event = "abuse_control_decision",
+                    result = "rejected",
+                    reason = reason,
+                    scope = scope,
+                    profile = self.profile.as_str(),
+                    key = %key,
+                    "request rejected by gateway abuse controls"
+                );
+                return Err(ApiError::TooManyRequests(format!(
+                    "rate limit exceeded for {scope} under {} profile",
+                    self.profile.as_str()
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn enforce_single_key(&self, key: &str) -> Result<Option<&'static str>, ApiError> {
+        let now = unix_now_seconds();
+        let burst_count = self
+            .backend
+            .increment_and_get(key, self.policy.burst_window_seconds, now)
+            .await?;
+        if burst_count > self.policy.burst_max_requests {
+            return Ok(Some("burst_limit_exceeded"));
+        }
+
+        if self.policy.sustained_window_seconds == self.policy.burst_window_seconds {
+            if burst_count > self.policy.sustained_max_requests {
+                return Ok(Some("sustained_limit_exceeded"));
+            }
+            return Ok(None);
+        }
+
+        let sustained_count = self
+            .backend
+            .increment_and_get(key, self.policy.sustained_window_seconds, now)
+            .await?;
+        if sustained_count > self.policy.sustained_max_requests {
+            return Ok(Some("sustained_limit_exceeded"));
+        }
+
+        Ok(None)
+    }
+
+    async fn maybe_cleanup(&self) -> Result<(), ApiError> {
+        let now = unix_now_seconds();
+        {
+            let last_cleanup = self.last_cleanup_at.read().await;
+            if now.saturating_sub(*last_cleanup) < self.cleanup_interval_seconds {
+                return Ok(());
+            }
+        }
+
+        {
+            let mut last_cleanup = self.last_cleanup_at.write().await;
+            if now.saturating_sub(*last_cleanup) < self.cleanup_interval_seconds {
+                return Ok(());
+            }
+            *last_cleanup = now;
+        }
+
+        let removed = self
+            .backend
+            .cleanup(now, self.policy.cleanup_retention_seconds())
+            .await?;
+        if removed > 0 {
+            info!(
+                event = "abuse_control_cleanup",
+                removed_entries = removed,
+                backend = self.backend.name(),
+                "removed stale abuse-control counters"
+            );
+        }
+        Ok(())
+    }
+
+    async fn counter_count(&self) -> Result<usize, ApiError> {
+        self.backend.counts().await
+    }
+}
+
+fn normalize_limit_identity(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase())
+}
+
+fn unix_now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_env_i64_in_range(key: &str, default: i64, min: i64, max: i64) -> i64 {
+    let value = match std::env::var(key) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<i64>()
+            .unwrap_or_else(|_| panic!("{key} must be a valid integer")),
+        Err(_) => default,
+    };
+    if !(min..=max).contains(&value) {
+        panic!("{key} must be between {min} and {max}");
+    }
+    value
+}
+
+fn parse_env_u32_in_range(key: &str, default: u32, min: u32, max: u32) -> u32 {
+    let value = match std::env::var(key) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .unwrap_or_else(|_| panic!("{key} must be a valid unsigned integer")),
+        Err(_) => default,
+    };
+    if !(min..=max).contains(&value) {
+        panic!("{key} must be between {min} and {max}");
+    }
+    value
+}
+
+fn configure_sqlite_connection(connection: &Connection) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
+    connection.pragma_update(None, "busy_timeout", 5_000)?;
+    Ok(())
+}
+
+fn initialize_abuse_schema(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS gateway_rate_limit_windows (
+            counter_key TEXT NOT NULL,
+            window_seconds INTEGER NOT NULL,
+            bucket_start INTEGER NOT NULL,
+            count INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (counter_key, window_seconds, bucket_start)
+        );
+        CREATE INDEX IF NOT EXISTS idx_gateway_rate_limit_windows_updated_at
+            ON gateway_rate_limit_windows (updated_at);
+        ",
+    )?;
+    Ok(())
+}
 
 fn build_http_client() -> Client {
     Client::builder()
@@ -128,6 +692,8 @@ async fn main() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(1);
+    let abuse_limiter = AbuseLimiter::from_env()
+        .unwrap_or_else(|error| panic!("configure abuse limiter failed: {error}"));
 
     let state = AppState {
         http: build_http_client(),
@@ -139,6 +705,7 @@ async fn main() {
             .unwrap_or_else(|_| "http://127.0.0.1:8083".to_string()),
         upstream_timeout: Duration::from_millis(upstream_timeout_ms),
         upstream_retries,
+        abuse_limiter: abuse_limiter.clone(),
     };
 
     let app = build_app(state.clone());
@@ -156,6 +723,12 @@ async fn main() {
         vc_base_url = state.vc_base_url,
         upstream_timeout_ms,
         upstream_retries,
+        abuse_backend = abuse_limiter.backend.name(),
+        abuse_profile = abuse_limiter.profile.as_str(),
+        abuse_burst_window_seconds = abuse_limiter.policy.burst_window_seconds,
+        abuse_burst_max_requests = abuse_limiter.policy.burst_max_requests,
+        abuse_sustained_window_seconds = abuse_limiter.policy.sustained_window_seconds,
+        abuse_sustained_max_requests = abuse_limiter.policy.sustained_max_requests,
         "starting api gateway"
     );
 
@@ -220,6 +793,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
     check_upstream_health(&state, &state.resolver_base_url, "resolver").await?;
     check_upstream_health(&state, &state.oidc_base_url, "oidc").await?;
     check_upstream_health(&state, &state.vc_base_url, "vc").await?;
+    let abuse_counter_count = state.abuse_limiter.counter_count().await?;
 
     Ok(Json(json!({
         "status": "ready",
@@ -227,7 +801,14 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
         "oidcBaseUrl": state.oidc_base_url,
         "vcBaseUrl": state.vc_base_url,
         "upstreamTimeoutMs": state.upstream_timeout.as_millis(),
-        "upstreamRetries": state.upstream_retries
+        "upstreamRetries": state.upstream_retries,
+        "abuseLimitBackend": state.abuse_limiter.backend.name(),
+        "abuseLimitProfile": state.abuse_limiter.profile.as_str(),
+        "abuseBurstWindowSeconds": state.abuse_limiter.policy.burst_window_seconds,
+        "abuseBurstMaxRequests": state.abuse_limiter.policy.burst_max_requests,
+        "abuseSustainedWindowSeconds": state.abuse_limiter.policy.sustained_window_seconds,
+        "abuseSustainedMaxRequests": state.abuse_limiter.policy.sustained_max_requests,
+        "abuseCounterCount": abuse_counter_count
     })))
 }
 
@@ -236,6 +817,10 @@ async fn proxy_resolve_did(
     headers: HeaderMap,
     Path(did): Path<String>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_resolve_did", &headers, None, Some(&did))
+        .await?;
     let endpoint = format!("{}/v1/dids/{}", state.resolver_base_url, did);
     proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
 }
@@ -245,6 +830,10 @@ async fn proxy_resolve_identifier(
     headers: HeaderMap,
     Path(did): Path<String>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_resolve_identifier", &headers, None, Some(&did))
+        .await?;
     let endpoint = format!("{}/v1/identifiers/{}", state.resolver_base_url, did);
     proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
 }
@@ -254,6 +843,10 @@ async fn proxy_dereference(
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_dereference", &headers, None, None)
+        .await?;
     let endpoint = if let Some(query) = uri.query() {
         format!("{}/v1/dereference?{query}", state.resolver_base_url)
     } else {
@@ -263,11 +856,39 @@ async fn proxy_dereference(
     proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct AuthorizeIdentityQuery {
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    did: Option<String>,
+}
+
+fn parse_authorize_query(query: Option<&str>) -> Result<AuthorizeIdentityQuery, ApiError> {
+    let Some(query) = query else {
+        return Ok(AuthorizeIdentityQuery::default());
+    };
+    serde_urlencoded::from_str(query).map_err(|error| {
+        ApiError::BadRequest(format!("invalid authorize query parameters: {error}"))
+    })
+}
+
 async fn proxy_authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, ApiError> {
+    let authorize_query = parse_authorize_query(uri.query())?;
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_authorize",
+            &headers,
+            authorize_query.client_id.as_deref(),
+            authorize_query.did.as_deref(),
+        )
+        .await?;
+
     let endpoint = if let Some(query) = uri.query() {
         format!("{}/authorize?{query}", state.oidc_base_url)
     } else {
@@ -282,6 +903,16 @@ async fn proxy_challenge(
     headers: HeaderMap,
     Json(payload): Json<ChallengeRequest>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_did_challenge",
+            &headers,
+            Some(&payload.client_id),
+            Some(&payload.did),
+        )
+        .await?;
+
     let endpoint = format!("{}/did/challenge", state.oidc_base_url);
     proxy_upstream(&state, "oidc", headers, || {
         state.http.post(&endpoint).json(&payload)
@@ -294,6 +925,11 @@ async fn proxy_verify(
     headers: HeaderMap,
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_did_verify", &headers, None, Some(&payload.did))
+        .await?;
+
     let endpoint = format!("{}/did/verify", state.oidc_base_url);
     proxy_upstream(&state, "oidc", headers, || {
         state.http.post(&endpoint).json(&payload)
@@ -306,6 +942,16 @@ async fn proxy_token(
     headers: HeaderMap,
     Json(payload): Json<TokenRequest>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_token_exchange",
+            &headers,
+            Some(&payload.client_id),
+            None,
+        )
+        .await?;
+
     let endpoint = format!("{}/token", state.oidc_base_url);
     proxy_upstream(&state, "oidc", headers, || {
         state.http.post(&endpoint).json(&payload)
@@ -318,6 +964,16 @@ async fn proxy_vc_issue(
     headers: HeaderMap,
     Json(payload): Json<VcIssueRequest>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_vc_issue",
+            &headers,
+            None,
+            Some(&payload.issuer_did),
+        )
+        .await?;
+
     let endpoint = format!("{}/v1/vc/issue", state.vc_base_url);
     proxy_upstream(&state, "vc", headers, || {
         state.http.post(&endpoint).json(&payload)
@@ -330,6 +986,11 @@ async fn proxy_vc_verify(
     headers: HeaderMap,
     Json(payload): Json<VcVerifyRequest>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_vc_verify", &headers, None, None)
+        .await?;
+
     let endpoint = format!("{}/v1/vc/verify", state.vc_base_url);
     proxy_upstream(&state, "vc", headers, || {
         state.http.post(&endpoint).json(&payload)
@@ -342,6 +1003,16 @@ async fn proxy_vc_revoke(
     headers: HeaderMap,
     Json(payload): Json<VcRevokeRequest>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_vc_revoke",
+            &headers,
+            None,
+            Some(&payload.issuer_did),
+        )
+        .await?;
+
     let endpoint = format!("{}/v1/vc/revoke", state.vc_base_url);
     proxy_upstream(&state, "vc", headers, || {
         state.http.post(&endpoint).json(&payload)
@@ -354,6 +1025,11 @@ async fn proxy_vc_status(
     headers: HeaderMap,
     Path(credential_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_vc_status", &headers, None, None)
+        .await?;
+
     let endpoint = format!("{}/v1/vc/status/{}", state.vc_base_url, credential_id);
     proxy_upstream(&state, "vc", headers, || state.http.get(&endpoint)).await
 }
@@ -420,6 +1096,9 @@ async fn graphql_playground() -> impl IntoResponse {
 
 #[derive(Debug)]
 enum ApiError {
+    BadRequest(String),
+    TooManyRequests(String),
+    ServiceUnavailable(String),
     Upstream(String),
     UpstreamTimeout(String),
     NotReady(String),
@@ -428,6 +1107,9 @@ enum ApiError {
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ApiError::BadRequest(message) => write!(f, "{message}"),
+            ApiError::TooManyRequests(message) => write!(f, "{message}"),
+            ApiError::ServiceUnavailable(message) => write!(f, "{message}"),
             ApiError::Upstream(message) => write!(f, "{message}"),
             ApiError::UpstreamTimeout(message) => write!(f, "{message}"),
             ApiError::NotReady(message) => write!(f, "{message}"),
@@ -438,6 +1120,9 @@ impl fmt::Display for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
+            ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
+            ApiError::ServiceUnavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             ApiError::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
             ApiError::UpstreamTimeout(message) => (StatusCode::GATEWAY_TIMEOUT, message),
             ApiError::NotReady(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
@@ -516,6 +1201,26 @@ async fn check_upstream_health(
     Ok(())
 }
 
+fn rate_limit_identity(headers: &HeaderMap) -> String {
+    for header in ["x-forwarded-for", "x-real-ip"] {
+        let value = headers
+            .get(header)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .trim();
+        if !value.is_empty() {
+            return value
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|candidate| !candidate.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
 fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get(REQUEST_ID_HEADER)
@@ -551,6 +1256,7 @@ mod tests {
     use super::*;
     use axum::{
         extract::{Path, Query},
+        http::HeaderValue,
         routing::get,
     };
     use serde_json::json;
@@ -855,6 +1561,121 @@ mod tests {
         resolver_handle.abort();
     }
 
+    #[tokio::test]
+    async fn gateway_abuse_controls_reject_when_layered_limit_is_exceeded() {
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:alice",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 1,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+
+        let state = AppState {
+            http: build_http_client(),
+            resolver_base_url: resolver_url,
+            oidc_base_url: oidc_url,
+            vc_base_url: vc_url,
+            upstream_timeout: Duration::from_millis(500),
+            upstream_retries: 0,
+            abuse_limiter: test_abuse_limiter(1, 1),
+        };
+        let (gateway_url, gateway_handle) = spawn_server(build_app(state)).await;
+
+        let client = Client::new();
+        let request = || {
+            client
+                .get(format!("{gateway_url}/v1/auth/authorize"))
+                .query(&[
+                    ("response_type", "code"),
+                    ("client_id", "wallet-ui"),
+                    ("redirect_uri", "http://localhost:3000/callback"),
+                    ("did", "did:dtg:dev:alice"),
+                    ("domain", "wallet.local"),
+                ])
+                .header("x-forwarded-for", "203.0.113.10")
+        };
+
+        let first = request().send().await.expect("first authorize request");
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = request().send().await.expect("second authorize request");
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: ErrorResponse = second.json().await.expect("rate-limit response");
+        assert_eq!(body.code, "429");
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn sqlite_abuse_limits_are_consistent_across_replicas() {
+        let db_path = unique_sqlite_test_path("gateway-abuse-limit");
+        let limiter_a = AbuseLimiter {
+            backend: AbuseStoreBackend::Sqlite(
+                SqliteAbuseStore::new(db_path.clone()).expect("sqlite backend a"),
+            ),
+            policy: AbusePolicy {
+                burst_window_seconds: 60,
+                burst_max_requests: 1,
+                sustained_window_seconds: 60,
+                sustained_max_requests: 1,
+            },
+            profile: AbuseProfile::Normal,
+            cleanup_interval_seconds: 60,
+            last_cleanup_at: Arc::new(RwLock::new(unix_now_seconds())),
+        };
+        let limiter_b = AbuseLimiter {
+            backend: AbuseStoreBackend::Sqlite(
+                SqliteAbuseStore::new(db_path.clone()).expect("sqlite backend b"),
+            ),
+            policy: AbusePolicy {
+                burst_window_seconds: 60,
+                burst_max_requests: 1,
+                sustained_window_seconds: 60,
+                sustained_max_requests: 1,
+            },
+            profile: AbuseProfile::Normal,
+            cleanup_interval_seconds: 60,
+            last_cleanup_at: Arc::new(RwLock::new(unix_now_seconds())),
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+
+        limiter_a
+            .enforce(
+                "gateway_authorize",
+                &headers,
+                Some("wallet-ui"),
+                Some("did:dtg:dev:alice"),
+            )
+            .await
+            .expect("first request should pass");
+
+        let second = limiter_b
+            .enforce(
+                "gateway_authorize",
+                &headers,
+                Some("wallet-ui"),
+                Some("did:dtg:dev:alice"),
+            )
+            .await
+            .expect_err("second request should be rejected across replica");
+        assert!(matches!(second, ApiError::TooManyRequests(_)));
+
+        let _ = fs::remove_file(db_path);
+    }
+
     async fn spawn_gateway(
         resolver_base_url: String,
         oidc_base_url: String,
@@ -869,6 +1690,7 @@ mod tests {
             vc_base_url,
             upstream_timeout: Duration::from_millis(timeout_ms),
             upstream_retries: retries,
+            abuse_limiter: test_abuse_limiter(10_000, 10_000),
         };
         let app = build_app(state);
         spawn_server(app).await
@@ -962,5 +1784,34 @@ mod tests {
         });
 
         (format!("http://{}", addr), handle)
+    }
+
+    fn test_abuse_limiter(burst_max_requests: u32, sustained_max_requests: u32) -> AbuseLimiter {
+        AbuseLimiter {
+            backend: AbuseStoreBackend::Memory(InMemoryAbuseStore::default()),
+            policy: AbusePolicy {
+                burst_window_seconds: 60,
+                burst_max_requests,
+                sustained_window_seconds: 300,
+                sustained_max_requests,
+            },
+            profile: AbuseProfile::Normal,
+            cleanup_interval_seconds: 60,
+            last_cleanup_at: Arc::new(RwLock::new(unix_now_seconds())),
+        }
+    }
+
+    fn unique_sqlite_test_path(prefix: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let mut path = std::env::temp_dir();
+        path.push(format!("{prefix}-{nonce}-{}", std::process::id()));
+        path.push("rate-limits.db");
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        path
     }
 }

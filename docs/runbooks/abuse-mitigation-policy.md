@@ -12,7 +12,13 @@ This policy defines baseline abuse controls for public DID/auth/VC endpoints.
 
 ### Fixed-Window Rate Limiting
 
-- In-memory per-service, per-identity limiter.
+- Layered gateway limiter with distributed backend support.
+- Key dimensions:
+  1. endpoint scope
+  2. source IP (`x-forwarded-for` -> `x-real-ip` -> `unknown`)
+  3. `client_id` (when available)
+  4. `did` (when available)
+- Gateway and upstream services both enforce limits; gateway is the internet edge guardrail.
 - Identity extraction order:
   1. `x-forwarded-for`
   2. `x-real-ip`
@@ -20,8 +26,18 @@ This policy defines baseline abuse controls for public DID/auth/VC endpoints.
 
 Configuration environment variables:
 
-- `RATE_LIMIT_WINDOW_SECONDS` (default `60`)
-- `RATE_LIMIT_MAX_REQUESTS` (default `120`)
+- gateway abuse control:
+  - `ABUSE_LIMIT_BACKEND` (`memory` or `sqlite`)
+  - `ABUSE_LIMIT_SQLITE_PATH` (when backend is `sqlite`)
+  - `ABUSE_BURST_WINDOW_SECONDS` (default `10`)
+  - `ABUSE_BURST_MAX_REQUESTS` (default `30`)
+  - `ABUSE_SUSTAINED_WINDOW_SECONDS` (default `60`)
+  - `ABUSE_SUSTAINED_MAX_REQUESTS` (default `120`)
+  - `ABUSE_LOCKDOWN_PROFILE` (`normal`, `strict`, `lockdown`)
+  - `ABUSE_LIMIT_CLEANUP_INTERVAL_SECONDS` (default `30`)
+- upstream service defaults:
+  - `RATE_LIMIT_WINDOW_SECONDS` (default `60`)
+  - `RATE_LIMIT_MAX_REQUESTS` (default `120`)
 
 ### OIDC Bridge Protected Scopes
 
@@ -50,12 +66,22 @@ When blocked, services return:
 ## Operational Guidance
 
 1. Start with conservative defaults in production.
-2. Reduce `RATE_LIMIT_MAX_REQUESTS` temporarily during active abuse.
-3. Prefer tightening high-risk scopes before broad global restrictions.
-4. Track request IDs and abuse decision logs for forensics.
+2. During active abuse, move profile from `normal` -> `strict` -> `lockdown`.
+3. If needed, reduce `ABUSE_BURST_MAX_REQUESTS` and `ABUSE_SUSTAINED_MAX_REQUESTS`.
+4. Prefer tightening high-risk scopes before broad global restrictions.
+5. Track request IDs and abuse decision logs for forensics.
+
+## Emergency Rollback
+
+1. If distributed backend is unavailable, fail closed is expected (`503`) to avoid bypassing controls.
+2. Restore backend availability first; avoid disabling gateway abuse controls during incidents.
+3. As a temporary break-glass action, switch `ABUSE_LIMIT_BACKEND=memory` on a single replica and scale horizontally only after restoring shared backend.
+4. After incident closure, revert to distributed backend and verify `/readyz` fields:
+   - `abuseLimitBackend`
+   - `abuseLimitProfile`
+   - `abuseCounterCount`
 
 ## Known Limitations
 
-- Rate limits are process-local and reset on restart.
-- Multi-instance global consistency is not yet implemented.
+- SQLite backend requires durable shared storage planning for true multi-node production.
 - Identity quality depends on trusted proxy header handling.

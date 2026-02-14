@@ -263,6 +263,19 @@ Public mutation/auth endpoints are rate-limited via fixed-window controls.
 - configuration:
   - `RATE_LIMIT_WINDOW_SECONDS`
   - `RATE_LIMIT_MAX_REQUESTS`
+  - `ABUSE_LIMIT_BACKEND`
+  - `ABUSE_LIMIT_SQLITE_PATH`
+  - `ABUSE_BURST_WINDOW_SECONDS`
+  - `ABUSE_BURST_MAX_REQUESTS`
+  - `ABUSE_SUSTAINED_WINDOW_SECONDS`
+  - `ABUSE_SUSTAINED_MAX_REQUESTS`
+  - `ABUSE_LOCKDOWN_PROFILE`
+  - `ABUSE_LIMIT_CLEANUP_INTERVAL_SECONDS`
+- gateway layered keys:
+  - endpoint scope
+  - source IP
+  - `client_id` (when available)
+  - DID (when available)
 - rejection contract:
   - HTTP `429`
   - `{ "code": "429", "message": "rate limit exceeded for <scope>; retry in <window> seconds" }`

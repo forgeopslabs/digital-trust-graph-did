@@ -50,3 +50,23 @@ groups:
         annotations:
           summary: "Rate-limit rejections are spiking"
           runbook: "docs/runbooks/abuse-mitigation-policy.md"
+
+      - alert: OidcSignatureFailuresSpike
+        expr: sum(rate(did_auth_signature_failures_total{service="oidc"}[5m])) > 2
+        for: 5m
+        labels:
+          severity: warn
+          service: oidc
+        annotations:
+          summary: "OIDC signature verification failures are spiking"
+          runbook: "docs/runbooks/security-incident-response.md"
+
+      - alert: GatewayRateLimitSaturation
+        expr: (sum(rate(http_requests_total{service="gateway",status="429"}[5m])) / clamp_min(sum(rate(http_requests_total{service="gateway"}[5m])), 1)) > 0.15
+        for: 5m
+        labels:
+          severity: warn
+          service: gateway
+        annotations:
+          summary: "Gateway 429 saturation above 15%"
+          runbook: "docs/runbooks/abuse-mitigation-policy.md"
