@@ -229,6 +229,19 @@ Expected: `307 Temporary Redirect` with a `Location` containing `code` and `stat
 
 ### 9. Exchange authorization code for tokens
 
+OIDC-standard form request:
+
+```bash
+curl -sS "${BASE_AUTH}/token" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  --data-urlencode "grant_type=authorization_code" \
+  --data-urlencode "code=${AUTHORIZATION_CODE}" \
+  --data-urlencode "client_id=${CLIENT_ID}" \
+  --data-urlencode "redirect_uri=${REDIRECT_URI}" | jq .
+```
+
+Alternative JSON request (also supported):
+
 ```bash
 curl -sS "${BASE_AUTH}/token" \
   -H 'content-type: application/json' \
@@ -246,6 +259,18 @@ curl -sS "${BASE_AUTH}/token" \
       }'
   )" | jq .
 ```
+
+### 10. Optional signing-key rotation windows
+
+The OIDC bridge supports activation windows per signing key:
+
+- `OIDC_PRIMARY_SIGNING_ACTIVE_FROM`
+- `OIDC_PRIMARY_SIGNING_ACTIVE_UNTIL`
+- `OIDC_NEXT_SIGNING_ACTIVE_FROM`
+- `OIDC_NEXT_SIGNING_ACTIVE_UNTIL`
+
+Each value accepts either unix epoch seconds or RFC3339.
+Published JWKS can include overlapping keys while token signing automatically selects the currently active key.
 
 ### Troubleshooting
 

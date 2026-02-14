@@ -22,7 +22,8 @@ This document defines how OIDC authorization code flow is mapped to DID-native p
 - RP may call `GET /authorize?...&code=<code>` to obtain redirect URL semantics with `code` and `state`.
 
 5. Token exchange:
-- RP calls `POST /token` with `grantType=authorization_code`, `code`, `clientId`, and `redirectUri` when bound.
+- RP calls `POST /token` with either camelCase JSON (`grantType`, `clientId`, `redirectUri`) or OIDC-standard form fields (`grant_type`, `client_id`, `redirect_uri`), plus `code`.
+- OIDC-form requests receive snake_case token response fields (`access_token`, `id_token`, `token_type`, `expires_in`).
 - Service enforces code TTL, one-time use, client binding, and redirect URI binding.
 
 ## Security Invariants

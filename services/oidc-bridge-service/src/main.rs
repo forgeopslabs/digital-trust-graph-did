@@ -2,8 +2,9 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration as St
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Query, State},
-    http::{HeaderName, Request, StatusCode},
+    http::{HeaderMap, HeaderName, Request, StatusCode, header::CONTENT_TYPE},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -54,6 +55,59 @@ struct AuthCodeRecord {
     expires_at: chrono::DateTime<Utc>,
 }
 
+#[derive(Clone, Debug)]
+struct AppRuntimeConfig {
+    access_token_ttl_seconds: i64,
+    id_token_ttl_seconds: i64,
+    challenge_ttl_seconds: i64,
+    auth_code_ttl_seconds: i64,
+    rate_limit_window_seconds: i64,
+    rate_limit_max_requests: u32,
+}
+
+impl AppRuntimeConfig {
+    fn from_env() -> Self {
+        Self {
+            access_token_ttl_seconds: parse_env_i64_in_range(
+                "ACCESS_TOKEN_TTL_SECONDS",
+                DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
+                1,
+                MAX_ACCESS_TOKEN_TTL_SECONDS,
+            ),
+            id_token_ttl_seconds: parse_env_i64_in_range(
+                "ID_TOKEN_TTL_SECONDS",
+                DEFAULT_ID_TOKEN_TTL_SECONDS,
+                1,
+                MAX_ID_TOKEN_TTL_SECONDS,
+            ),
+            challenge_ttl_seconds: parse_env_i64_in_range(
+                "CHALLENGE_TTL_SECONDS",
+                DEFAULT_CHALLENGE_TTL_SECONDS,
+                1,
+                MAX_CHALLENGE_TTL_SECONDS,
+            ),
+            auth_code_ttl_seconds: parse_env_i64_in_range(
+                "AUTH_CODE_TTL_SECONDS",
+                DEFAULT_AUTH_CODE_TTL_SECONDS,
+                1,
+                MAX_AUTH_CODE_TTL_SECONDS,
+            ),
+            rate_limit_window_seconds: parse_env_i64_in_range(
+                "RATE_LIMIT_WINDOW_SECONDS",
+                DEFAULT_RATE_LIMIT_WINDOW_SECONDS,
+                1,
+                MAX_RATE_LIMIT_WINDOW_SECONDS,
+            ),
+            rate_limit_max_requests: parse_env_u32_in_range(
+                "RATE_LIMIT_MAX_REQUESTS",
+                DEFAULT_RATE_LIMIT_MAX_REQUESTS,
+                1,
+                MAX_RATE_LIMIT_MAX_REQUESTS,
+            ),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     challenges: Arc<RwLock<HashMap<Uuid, ChallengeRecord>>>,
@@ -70,6 +124,7 @@ struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
     fn new(
         resolver_base_url: String,
         challenge_ttl_seconds: i64,
@@ -81,27 +136,18 @@ impl AppState {
             .unwrap_or_else(|_| "http://127.0.0.1:8082".to_string())
             .trim_end_matches('/')
             .to_string();
-        let access_token_ttl_seconds = std::env::var("ACCESS_TOKEN_TTL_SECONDS")
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECONDS)
-            .max(1);
-        let id_token_ttl_seconds = std::env::var("ID_TOKEN_TTL_SECONDS")
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(DEFAULT_ID_TOKEN_TTL_SECONDS)
-            .max(1);
-
         Self::with_token_signing(
             resolver_base_url,
             issuer,
             load_token_signing_keys(),
-            access_token_ttl_seconds,
-            id_token_ttl_seconds,
-            challenge_ttl_seconds,
-            auth_code_ttl_seconds,
-            rate_limit_window_seconds,
-            rate_limit_max_requests,
+            AppRuntimeConfig {
+                access_token_ttl_seconds: DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
+                id_token_ttl_seconds: DEFAULT_ID_TOKEN_TTL_SECONDS,
+                challenge_ttl_seconds,
+                auth_code_ttl_seconds,
+                rate_limit_window_seconds: rate_limit_window_seconds.max(1),
+                rate_limit_max_requests: rate_limit_max_requests.max(1),
+            },
         )
     }
 
@@ -109,32 +155,82 @@ impl AppState {
         resolver_base_url: String,
         issuer: String,
         token_signing_keys: Vec<TokenSigningKey>,
-        access_token_ttl_seconds: i64,
-        id_token_ttl_seconds: i64,
-        challenge_ttl_seconds: i64,
-        auth_code_ttl_seconds: i64,
-        rate_limit_window_seconds: i64,
-        rate_limit_max_requests: u32,
+        config: AppRuntimeConfig,
     ) -> Self {
         Self {
             challenges: Arc::new(RwLock::new(HashMap::new())),
             auth_codes: Arc::new(RwLock::new(HashMap::new())),
-            rate_limiter: RateLimiter::new(rate_limit_window_seconds, rate_limit_max_requests),
+            rate_limiter: RateLimiter::new(
+                config.rate_limit_window_seconds,
+                config.rate_limit_max_requests,
+            ),
             http: Client::new(),
             resolver_base_url,
             issuer,
             token_signing_keys: Arc::new(token_signing_keys),
-            access_token_ttl_seconds,
-            id_token_ttl_seconds,
-            challenge_ttl_seconds,
-            auth_code_ttl_seconds,
+            access_token_ttl_seconds: config.access_token_ttl_seconds,
+            id_token_ttl_seconds: config.id_token_ttl_seconds,
+            challenge_ttl_seconds: config.challenge_ttl_seconds,
+            auth_code_ttl_seconds: config.auth_code_ttl_seconds,
         }
     }
 
     fn active_signing_key(&self) -> Result<&TokenSigningKey, ApiError> {
+        self.active_signing_key_at(Utc::now())
+    }
+
+    fn active_signing_key_at(
+        &self,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<&TokenSigningKey, ApiError> {
         self.token_signing_keys
-            .first()
-            .ok_or_else(|| ApiError::Internal("no active token signing key configured".to_string()))
+            .iter()
+            .filter(|key| key.signing_window.is_active(now))
+            .max_by(|left, right| {
+                left.signing_window
+                    .activation_priority()
+                    .cmp(&right.signing_window.activation_priority())
+                    .then_with(|| right.order.cmp(&left.order))
+                    .then_with(|| right.kid.cmp(&left.kid))
+            })
+            .ok_or_else(|| {
+                ApiError::Internal(format!(
+                    "no active token signing key configured at {}",
+                    now.to_rfc3339()
+                ))
+            })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SigningWindow {
+    active_from: Option<chrono::DateTime<Utc>>,
+    active_until: Option<chrono::DateTime<Utc>>,
+}
+
+impl SigningWindow {
+    #[cfg(test)]
+    fn always_active() -> Self {
+        Self {
+            active_from: None,
+            active_until: None,
+        }
+    }
+
+    fn is_active(&self, now: chrono::DateTime<Utc>) -> bool {
+        if self.active_from.is_some_and(|start| now < start) {
+            return false;
+        }
+        if self.active_until.is_some_and(|end| now >= end) {
+            return false;
+        }
+        true
+    }
+
+    fn activation_priority(&self) -> i64 {
+        self.active_from
+            .map(|timestamp| timestamp.timestamp())
+            .unwrap_or(i64::MIN)
     }
 }
 
@@ -143,6 +239,8 @@ struct TokenSigningKey {
     kid: String,
     signing_key: SigningKey,
     jwk: JwkPublicKey,
+    signing_window: SigningWindow,
+    order: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -240,6 +338,12 @@ const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
 const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 600;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
+const MAX_CHALLENGE_TTL_SECONDS: i64 = 900;
+const MAX_AUTH_CODE_TTL_SECONDS: i64 = 600;
+const MAX_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
+const MAX_ID_TOKEN_TTL_SECONDS: i64 = 900;
+const MAX_RATE_LIMIT_WINDOW_SECONDS: i64 = 3600;
+const MAX_RATE_LIMIT_MAX_REQUESTS: u32 = 10_000;
 
 #[tokio::main]
 async fn main() {
@@ -256,46 +360,14 @@ async fn main() {
         .unwrap_or_else(|_| "http://127.0.0.1:8082".to_string())
         .trim_end_matches('/')
         .to_string();
-    let access_token_ttl_seconds = std::env::var("ACCESS_TOKEN_TTL_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECONDS)
-        .max(1);
-    let id_token_ttl_seconds = std::env::var("ID_TOKEN_TTL_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_ID_TOKEN_TTL_SECONDS)
-        .max(1);
-    let challenge_ttl_seconds = std::env::var("CHALLENGE_TTL_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_CHALLENGE_TTL_SECONDS);
-    let auth_code_ttl_seconds = std::env::var("AUTH_CODE_TTL_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_AUTH_CODE_TTL_SECONDS);
-    let rate_limit_window_seconds = std::env::var("RATE_LIMIT_WINDOW_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_RATE_LIMIT_WINDOW_SECONDS)
-        .max(1);
-    let rate_limit_max_requests = std::env::var("RATE_LIMIT_MAX_REQUESTS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(DEFAULT_RATE_LIMIT_MAX_REQUESTS)
-        .max(1);
+    let config = AppRuntimeConfig::from_env();
     let token_signing_keys = load_token_signing_keys();
 
     let state = AppState::with_token_signing(
         resolver_base_url.clone(),
         issuer.clone(),
         token_signing_keys,
-        access_token_ttl_seconds,
-        id_token_ttl_seconds,
-        challenge_ttl_seconds,
-        auth_code_ttl_seconds,
-        rate_limit_window_seconds,
-        rate_limit_max_requests,
+        config.clone(),
     );
     let app = build_app(state.clone());
 
@@ -309,12 +381,12 @@ async fn main() {
         %addr,
         resolver_base_url = resolver_base_url,
         issuer = issuer,
-        access_token_ttl_seconds = access_token_ttl_seconds,
-        id_token_ttl_seconds = id_token_ttl_seconds,
-        challenge_ttl_seconds = challenge_ttl_seconds,
-        auth_code_ttl_seconds = auth_code_ttl_seconds,
-        rate_limit_window_seconds = rate_limit_window_seconds,
-        rate_limit_max_requests = rate_limit_max_requests,
+        access_token_ttl_seconds = config.access_token_ttl_seconds,
+        id_token_ttl_seconds = config.id_token_ttl_seconds,
+        challenge_ttl_seconds = config.challenge_ttl_seconds,
+        auth_code_ttl_seconds = config.auth_code_ttl_seconds,
+        rate_limit_window_seconds = config.rate_limit_window_seconds,
+        rate_limit_max_requests = config.rate_limit_max_requests,
         "starting oidc bridge service"
     );
 
@@ -375,10 +447,9 @@ async fn readyz(State(state): State<AppState>) -> Json<serde_json::Value> {
     let challenge_count = state.challenges.read().await.len();
     let auth_code_count = state.auth_codes.read().await.len();
     let active_signing_kid = state
-        .token_signing_keys
-        .first()
+        .active_signing_key()
         .map(|item| item.kid.clone())
-        .unwrap_or_else(|| "unconfigured".to_string());
+        .unwrap_or_else(|_| "unconfigured".to_string());
 
     Json(json!({
         "status": "ready",
@@ -439,7 +510,8 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "grant_types_supported": ["authorization_code"],
         "subject_types_supported": ["public"],
         "scopes_supported": ["openid", "profile", "did_auth"],
-        "claims_supported": ["sub", "did", "client_id"],
+        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "did", "client_id"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
         "id_token_signing_alg_values_supported": ["EdDSA"]
     }))
 }
@@ -836,8 +908,84 @@ async fn verify_challenge(
 
 async fn token(
     State(state): State<AppState>,
-    Json(request): Json<TokenRequest>,
-) -> Result<Json<TokenResponse>, ApiError> {
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let (request, response_format) = parse_token_request(&headers, &body)?;
+    let token = token_exchange(state, request).await?;
+    Ok(match response_format {
+        TokenResponseFormat::CamelCaseJson => Json(token).into_response(),
+        TokenResponseFormat::OidcSnakeCase => Json(OidcTokenResponse {
+            access_token: token.access_token,
+            id_token: token.id_token,
+            token_type: token.token_type,
+            expires_in: token.expires_in,
+        })
+        .into_response(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenResponseFormat {
+    CamelCaseJson,
+    OidcSnakeCase,
+}
+
+#[derive(Debug, Serialize)]
+struct OidcTokenResponse {
+    access_token: String,
+    id_token: String,
+    token_type: String,
+    expires_in: u64,
+}
+
+fn parse_token_request(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(TokenRequest, TokenResponseFormat), ApiError> {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/x-www-form-urlencoded")
+        .trim()
+        .to_ascii_lowercase();
+
+    if content_type.starts_with("application/json") {
+        return serde_json::from_slice(body)
+            .map(|request| (request, TokenResponseFormat::CamelCaseJson))
+            .map_err(|error| {
+                ApiError::BadRequest(format!("invalid JSON token request payload: {error}"))
+            });
+    }
+
+    if content_type.is_empty() || content_type.starts_with("application/x-www-form-urlencoded") {
+        return serde_urlencoded::from_bytes(body)
+            .map(|request| (request, TokenResponseFormat::OidcSnakeCase))
+            .map_err(|error| {
+                ApiError::BadRequest(format!(
+                    "invalid form-urlencoded token request payload: {error}"
+                ))
+            });
+    }
+
+    Err(ApiError::BadRequest(format!(
+        "unsupported content-type for token endpoint: {content_type}"
+    )))
+}
+
+async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenResponse, ApiError> {
+    if request.client_id.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "client_id must not be empty".to_string(),
+        ));
+    }
+    if request.code.trim().is_empty() {
+        return Err(ApiError::BadRequest("code must not be empty".to_string()));
+    }
+    if let Some(redirect_uri) = request.redirect_uri.as_deref() {
+        validate_redirect_uri(redirect_uri)?;
+    }
+
     if request.grant_type != "authorization_code" {
         log_token_decision(
             "rejected",
@@ -955,7 +1103,7 @@ async fn token(
         &request.client_id,
         Some(&code_record.did),
     );
-    Ok(Json(token))
+    Ok(token)
 }
 
 async fn resolve_verifying_key(
@@ -1141,6 +1289,10 @@ fn sign_jwt<T: Serialize>(
 fn load_token_signing_keys() -> Vec<TokenSigningKey> {
     let primary_kid =
         std::env::var("OIDC_SIGNING_KID").unwrap_or_else(|_| "dtg-signing-key-1".to_string());
+    let primary_window = parse_signing_window(
+        "OIDC_PRIMARY_SIGNING_ACTIVE_FROM",
+        "OIDC_PRIMARY_SIGNING_ACTIVE_UNTIL",
+    );
     let primary_material = std::env::var("OIDC_SIGNING_KEY_MULTIBASE").ok();
     let primary_signing_key = match primary_material {
         Some(value) => match decode_signing_key_material(&value) {
@@ -1167,11 +1319,17 @@ fn load_token_signing_keys() -> Vec<TokenSigningKey> {
             alg: "EdDSA".to_string(),
             use_field: "sig".to_string(),
         },
+        signing_window: primary_window,
+        order: 0,
     }];
 
-    if let Some(next_material) = std::env::var("OIDC_NEXT_SIGNING_KEY_MULTIBASE").ok() {
+    if let Ok(next_material) = std::env::var("OIDC_NEXT_SIGNING_KEY_MULTIBASE") {
         let next_kid = std::env::var("OIDC_NEXT_SIGNING_KID")
             .unwrap_or_else(|_| "dtg-signing-key-2".to_string());
+        let next_window = parse_signing_window(
+            "OIDC_NEXT_SIGNING_ACTIVE_FROM",
+            "OIDC_NEXT_SIGNING_ACTIVE_UNTIL",
+        );
         let next_signing_key = match decode_signing_key_material(&next_material) {
             Ok(key) => key,
             Err(error) => panic!("invalid OIDC_NEXT_SIGNING_KEY_MULTIBASE: {error}"),
@@ -1189,6 +1347,8 @@ fn load_token_signing_keys() -> Vec<TokenSigningKey> {
                 alg: "EdDSA".to_string(),
                 use_field: "sig".to_string(),
             },
+            signing_window: next_window,
+            order: 1,
         });
     }
 
@@ -1210,6 +1370,71 @@ fn decode_signing_key_material(material: &str) -> Result<SigningKey, String> {
         .try_into()
         .map_err(|_| "ed25519 signing key must be 32 bytes".to_string())?;
     Ok(SigningKey::from_bytes(&key_bytes))
+}
+
+fn parse_signing_window(from_key: &str, until_key: &str) -> SigningWindow {
+    let active_from = parse_optional_timestamp_env(from_key);
+    let active_until = parse_optional_timestamp_env(until_key);
+
+    if let (Some(start), Some(end)) = (active_from, active_until)
+        && start >= end
+    {
+        panic!("{from_key} must be before {until_key}");
+    }
+
+    SigningWindow {
+        active_from,
+        active_until,
+    }
+}
+
+fn parse_optional_timestamp_env(key: &str) -> Option<chrono::DateTime<Utc>> {
+    let Ok(raw_value) = std::env::var(key) else {
+        return None;
+    };
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        panic!("{key} must not be empty");
+    }
+
+    if let Ok(unix_seconds) = trimmed.parse::<i64>() {
+        let Some(timestamp) = chrono::DateTime::from_timestamp(unix_seconds, 0) else {
+            panic!("{key} is not a valid unix timestamp");
+        };
+        return Some(timestamp);
+    }
+
+    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
+        .unwrap_or_else(|_| panic!("{key} must be unix seconds or RFC3339"));
+    Some(parsed.with_timezone(&Utc))
+}
+
+fn parse_env_i64_in_range(key: &str, default: i64, min: i64, max: i64) -> i64 {
+    let value = match std::env::var(key) {
+        Ok(raw_value) => raw_value
+            .trim()
+            .parse::<i64>()
+            .unwrap_or_else(|_| panic!("{key} must be a valid integer")),
+        Err(_) => default,
+    };
+    if !(min..=max).contains(&value) {
+        panic!("{key} must be between {min} and {max}");
+    }
+    value
+}
+
+fn parse_env_u32_in_range(key: &str, default: u32, min: u32, max: u32) -> u32 {
+    let value = match std::env::var(key) {
+        Ok(raw_value) => raw_value
+            .trim()
+            .parse::<u32>()
+            .unwrap_or_else(|_| panic!("{key} must be a valid unsigned integer")),
+        Err(_) => default,
+    };
+    if !(min..=max).contains(&value) {
+        panic!("{key} must be between {min} and {max}");
+    }
+    value
 }
 
 fn validate_redirect_uri(redirect_uri: &str) -> Result<(), ApiError> {
@@ -1369,6 +1594,12 @@ mod tests {
     use super::*;
     use axum::{extract::Path, http::StatusCode, routing::get};
     use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+    use openidconnect::{
+        AuthorizationCode, ClientId, IssuerUrl, Nonce, OAuth2TokenResponse, RedirectUrl,
+        TokenResponse,
+        core::{CoreClient, CoreProviderMetadata},
+        reqwest,
+    };
 
     #[test]
     fn signature_verification_succeeds_for_valid_payload() {
@@ -1530,18 +1761,17 @@ mod tests {
             .authorization_code
             .expect("authorization code should be present");
 
-        let token_response = token(
-            State(state.clone()),
-            Json(TokenRequest {
+        let token_response = token_exchange(
+            state.clone(),
+            TokenRequest {
                 grant_type: "authorization_code".to_string(),
                 code: auth_code,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
-            }),
+            },
         )
         .await
-        .expect("token exchange should succeed")
-        .0;
+        .expect("token exchange should succeed");
 
         assert_eq!(token_response.token_type, "Bearer");
 
@@ -1697,14 +1927,14 @@ mod tests {
         let code = verify_response
             .authorization_code
             .expect("authorization code");
-        let token_error = token(
-            State(state.clone()),
-            Json(TokenRequest {
+        let token_error = token_exchange(
+            state.clone(),
+            TokenRequest {
                 grant_type: "authorization_code".to_string(),
                 code,
                 client_id: "untrusted-rp".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
-            }),
+            },
         )
         .await
         .expect_err("client mismatch should fail");
@@ -1729,14 +1959,14 @@ mod tests {
             },
         );
 
-        let token_error = token(
-            State(state),
-            Json(TokenRequest {
+        let token_error = token_exchange(
+            state,
+            TokenRequest {
                 grant_type: "authorization_code".to_string(),
                 code: "expired-code".to_string(),
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
-            }),
+            },
         )
         .await
         .expect_err("expired code should fail");
@@ -1942,12 +2172,14 @@ mod tests {
             "http://127.0.0.1:1".to_string(),
             issuer.clone(),
             vec![primary, secondary],
-            900,
-            300,
-            300,
-            120,
-            60,
-            120,
+            AppRuntimeConfig {
+                access_token_ttl_seconds: 900,
+                id_token_ttl_seconds: 300,
+                challenge_ttl_seconds: 300,
+                auth_code_ttl_seconds: 120,
+                rate_limit_window_seconds: 60,
+                rate_limit_max_requests: 120,
+            },
         );
         state.auth_codes.write().await.insert(
             "valid-code".to_string(),
@@ -1962,18 +2194,17 @@ mod tests {
             },
         );
 
-        let token_response = token(
-            State(state.clone()),
-            Json(TokenRequest {
+        let token_response = token_exchange(
+            state.clone(),
+            TokenRequest {
                 grant_type: "authorization_code".to_string(),
                 code: "valid-code".to_string(),
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
-            }),
+            },
         )
         .await
-        .expect("token exchange should succeed")
-        .0;
+        .expect("token exchange should succeed");
 
         assert_eq!(token_response.token_type, "Bearer");
         assert_eq!(token_response.expires_in, 900);
@@ -2051,6 +2282,131 @@ mod tests {
         );
     }
 
+    #[test]
+    fn signing_key_rotation_window_switches_active_signing_key() {
+        let now = Utc::now();
+        let mut primary = test_signing_key("kid-primary", [71u8; 32]);
+        primary.order = 0;
+        primary.signing_window = SigningWindow {
+            active_from: None,
+            active_until: Some(now + Duration::minutes(30)),
+        };
+
+        let mut next = test_signing_key("kid-next", [72u8; 32]);
+        next.order = 1;
+        next.signing_window = SigningWindow {
+            active_from: Some(now + Duration::minutes(10)),
+            active_until: None,
+        };
+
+        let state = AppState::with_token_signing(
+            "http://127.0.0.1:1".to_string(),
+            "https://issuer.wallet.example".to_string(),
+            vec![primary, next],
+            AppRuntimeConfig {
+                access_token_ttl_seconds: 900,
+                id_token_ttl_seconds: 300,
+                challenge_ttl_seconds: 300,
+                auth_code_ttl_seconds: 120,
+                rate_limit_window_seconds: 60,
+                rate_limit_max_requests: 120,
+            },
+        );
+
+        let active_now = state
+            .active_signing_key_at(now)
+            .expect("active key should be available");
+        assert_eq!(active_now.kid, "kid-primary");
+
+        let active_after_cutover = state
+            .active_signing_key_at(now + Duration::minutes(15))
+            .expect("next key should be active after cutover");
+        assert_eq!(active_after_cutover.kid, "kid-next");
+    }
+
+    #[tokio::test]
+    async fn interoperability_openidconnect_rp_can_exchange_and_verify_id_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind interop test server");
+        let addr = listener.local_addr().expect("interop server local addr");
+        let issuer = format!("http://{addr}");
+
+        let state = AppState::with_token_signing(
+            "http://127.0.0.1:1".to_string(),
+            issuer.clone(),
+            vec![test_signing_key("kid-primary", [73u8; 32])],
+            AppRuntimeConfig {
+                access_token_ttl_seconds: 900,
+                id_token_ttl_seconds: 300,
+                challenge_ttl_seconds: 300,
+                auth_code_ttl_seconds: 120,
+                rate_limit_window_seconds: 60,
+                rate_limit_max_requests: 120,
+            },
+        );
+        let app = build_app(state.clone());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("interop test server should run");
+        });
+        let nonce = Nonce::new("interop-nonce".to_string());
+        let auth_code = "interop-code".to_string();
+        let redirect_uri = "http://localhost:3000/callback".to_string();
+
+        state.auth_codes.write().await.insert(
+            auth_code.clone(),
+            AuthCodeRecord {
+                did: "did:dtg:dev:interop".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some(redirect_uri.clone()),
+                state: Some("state-1".to_string()),
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some(nonce.secret().to_string()),
+                expires_at: Utc::now() + Duration::seconds(120),
+            },
+        );
+
+        let http_client = reqwest::ClientBuilder::new()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("http client should build");
+
+        let provider_metadata = CoreProviderMetadata::discover_async(
+            IssuerUrl::new(issuer.clone()).expect("issuer url"),
+            &http_client,
+        )
+        .await
+        .expect("provider metadata should resolve");
+
+        let client = CoreClient::from_provider_metadata(
+            provider_metadata,
+            ClientId::new("wallet-ui".to_string()),
+            None,
+        )
+        .set_redirect_uri(RedirectUrl::new(redirect_uri).expect("redirect uri"));
+
+        let token_response = client
+            .exchange_code(AuthorizationCode::new(auth_code))
+            .expect("token exchange request should build")
+            .request_async(&http_client)
+            .await
+            .expect("token exchange should succeed");
+
+        let id_token = token_response
+            .id_token()
+            .expect("id token should be returned");
+        let claims = id_token
+            .claims(&client.id_token_verifier(), &nonce)
+            .expect("id token should verify via RP library");
+
+        assert_eq!(claims.subject().as_str(), "did:dtg:dev:interop");
+        assert!(token_response.access_token().secret().len() > 20);
+
+        handle.abort();
+    }
+
     fn test_signing_key(kid: &str, seed: [u8; 32]) -> TokenSigningKey {
         let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
@@ -2066,6 +2422,8 @@ mod tests {
                 alg: "EdDSA".to_string(),
                 use_field: "sig".to_string(),
             },
+            signing_window: SigningWindow::always_active(),
+            order: 0,
         }
     }
 

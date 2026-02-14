@@ -114,9 +114,12 @@ pub struct VerifyResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRequest {
+    #[serde(alias = "grant_type")]
     pub grant_type: String,
     pub code: String,
+    #[serde(alias = "client_id")]
     pub client_id: String,
+    #[serde(alias = "redirect_uri")]
     pub redirect_uri: Option<String>,
 }
 
@@ -306,5 +309,26 @@ mod tests {
         assert!(document.key_agreement.is_empty());
         assert!(document.capability_invocation.is_empty());
         assert!(document.capability_delegation.is_empty());
+    }
+
+    #[test]
+    fn token_request_accepts_snake_case_oidc_fields() {
+        let payload = json!({
+            "grant_type": "authorization_code",
+            "code": "abc123",
+            "client_id": "wallet-ui",
+            "redirect_uri": "http://localhost:3000/callback"
+        });
+
+        let request: TokenRequest =
+            serde_json::from_value(payload).expect("snake_case token payload should deserialize");
+
+        assert_eq!(request.grant_type, "authorization_code");
+        assert_eq!(request.code, "abc123");
+        assert_eq!(request.client_id, "wallet-ui");
+        assert_eq!(
+            request.redirect_uri.as_deref(),
+            Some("http://localhost:3000/callback")
+        );
     }
 }

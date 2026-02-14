@@ -126,7 +126,13 @@ curl -i -sS \
 Wire-format notes:
 - `/authorize` accepts query parameters only (HTTP `GET`); do not send JSON request body.
 - `/authorize` field names are snake_case (`client_id`, `redirect_uri`).
-- `/did/challenge`, `/did/verify`, and `/token` expect JSON with camelCase fields (`clientId`, `redirectUri`, etc.).
+- `/did/challenge` and `/did/verify` expect JSON with camelCase fields (`clientId`, `redirectUri`, etc.).
+- `/token` accepts either:
+  - JSON body with camelCase fields (`grantType`, `clientId`, `redirectUri`)
+  - `application/x-www-form-urlencoded` body with OIDC-standard snake_case fields (`grant_type`, `client_id`, `redirect_uri`)
+- `/token` response shape follows request interoperability mode:
+  - form-urlencoded requests return OIDC snake_case token fields (`access_token`, `id_token`, `token_type`, `expires_in`)
+  - JSON requests return camelCase token fields (`accessToken`, `idToken`, `tokenType`, `expiresIn`) for backward compatibility
 
 `POST /did/challenge` request fields:
 - `did`
@@ -145,10 +151,10 @@ Wire-format notes:
 - `verificationMethodId`
 
 `POST /token` request fields:
-- `grantType` (must be `authorization_code`)
+- `grantType` or `grant_type` (must be `authorization_code`)
 - `code`
-- `clientId`
-- `redirectUri` (required when code was minted with redirect URI binding)
+- `clientId` or `client_id`
+- `redirectUri` or `redirect_uri` (required when code was minted with redirect URI binding)
 
 ## API Gateway (`:8080`)
 
