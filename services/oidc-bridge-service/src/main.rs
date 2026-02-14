@@ -46,6 +46,8 @@ struct ChallengeRecord {
     message: String,
     expires_at: chrono::DateTime<Utc>,
     used: bool,
+    #[serde(default)]
+    did_snapshot: Option<DidStateSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +59,23 @@ struct AuthCodeRecord {
     scope: Option<String>,
     nonce: Option<String>,
     expires_at: chrono::DateTime<Utc>,
+    #[serde(default)]
+    verification_method_id: Option<String>,
+    #[serde(default)]
+    did_snapshot: Option<DidStateSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct DidStateSnapshot {
+    did: String,
+    version: u64,
+    controller: Option<String>,
+    #[serde(default)]
+    controllers: Vec<String>,
+    deactivated: bool,
+    resolved_block: u64,
+    finalized_block: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -988,6 +1007,9 @@ struct ResolverDidResponse {
 #[serde(rename_all = "camelCase")]
 struct ResolverDidDocument {
     id: String,
+    controller: Option<String>,
+    #[serde(default)]
+    controllers: Vec<String>,
     verification_method: Vec<ResolverVerificationMethod>,
 }
 
@@ -996,6 +1018,12 @@ struct ResolverDidDocument {
 struct ResolverDidMetadata {
     #[serde(default)]
     deactivated: bool,
+    #[serde(default)]
+    version: u64,
+    #[serde(default)]
+    resolved_block: Option<u64>,
+    #[serde(default)]
+    finalized_block: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1394,6 +1422,23 @@ async fn create_challenge(
         ));
     }
 
+    let did_state = match resolve_did_state_snapshot(&state, &request.did).await {
+        Ok(snapshot) => snapshot,
+        Err((error, reason)) => {
+            warn!(
+                event = "did_auth_challenge",
+                result = "rejected",
+                reason = reason,
+                did = %request.did,
+                "challenge rejected before issuance"
+            );
+            return Err(error);
+        }
+    };
+    if did_state.deactivated {
+        return Err(ApiError::BadRequest("did is deactivated".to_string()));
+    }
+
     let challenge_id = Uuid::new_v4();
     let nonce = Uuid::new_v4().to_string();
     let expires_at = Utc::now() + Duration::seconds(state.challenge_ttl_seconds);
@@ -1430,6 +1475,7 @@ async fn create_challenge(
         message: message.clone(),
         expires_at,
         used: false,
+        did_snapshot: Some(did_state.clone()),
     };
 
     state
@@ -1443,6 +1489,8 @@ async fn create_challenge(
         did = %request.did,
         audience = %audience,
         challenge_id = %challenge_id,
+        did_version = did_state.version,
+        finalized_block = did_state.finalized_block,
         auth_state_backend = state.auth_state_backend.name(),
         "challenge issued"
     );
@@ -1509,19 +1557,45 @@ async fn verify_challenge(
         ));
     }
 
-    let did_verifying_key =
-        match resolve_verifying_key(&state, &request.did, &request.verification_method_id).await {
-            Ok(key) => key,
+    let Some(challenge_snapshot) = challenge.did_snapshot.clone() else {
+        log_auth_decision(
+            "rejected",
+            "challenge_snapshot_missing",
+            &request.did,
+            request.challenge_id,
+        );
+        return Err(ApiError::BadRequest(
+            "challenge is stale; restart authorization flow".to_string(),
+        ));
+    };
+
+    let verification_context =
+        match resolve_verification_context(&state, &request.did, &request.verification_method_id)
+            .await
+        {
+            Ok(context) => context,
             Err((error, reason)) => {
                 log_auth_decision("rejected", reason, &request.did, request.challenge_id);
                 return Err(error);
             }
         };
 
+    if did_state_changed(&challenge_snapshot, &verification_context.did_snapshot) {
+        log_auth_decision(
+            "rejected",
+            "did_state_changed_since_challenge",
+            &request.did,
+            request.challenge_id,
+        );
+        return Err(ApiError::BadRequest(
+            "challenge is stale; DID state changed, restart authorization flow".to_string(),
+        ));
+    }
+
     let is_valid = match verify_signature(
         challenge.message.as_bytes(),
         &request.signature_base64,
-        &did_verifying_key,
+        &verification_context.verifying_key,
     ) {
         Ok(valid) => valid,
         Err(error) => {
@@ -1578,6 +1652,8 @@ async fn verify_challenge(
                 scope: challenge.scope.clone(),
                 nonce: challenge.nonce.clone(),
                 expires_at: auth_code_expires_at,
+                verification_method_id: Some(request.verification_method_id.clone()),
+                did_snapshot: Some(verification_context.did_snapshot.clone()),
             },
         )
         .await?;
@@ -1738,6 +1814,56 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
         ));
     }
 
+    let Some(code_snapshot) = code_record.did_snapshot.clone() else {
+        log_token_decision(
+            "rejected",
+            "authorization_code_snapshot_missing",
+            &request.client_id,
+            Some(&code_record.did),
+        );
+        return Err(ApiError::BadRequest(
+            "authorization code is stale; restart authorization flow".to_string(),
+        ));
+    };
+
+    let Some(verification_method_id) = code_record.verification_method_id.as_deref() else {
+        log_token_decision(
+            "rejected",
+            "authorization_code_snapshot_missing",
+            &request.client_id,
+            Some(&code_record.did),
+        );
+        return Err(ApiError::BadRequest(
+            "authorization code is stale; restart authorization flow".to_string(),
+        ));
+    };
+
+    let current_context =
+        resolve_verification_context(&state, &code_record.did, verification_method_id)
+            .await
+            .map_err(|(error, _)| error)?;
+    if did_state_changed(&code_snapshot, &current_context.did_snapshot) {
+        log_token_decision(
+            "rejected",
+            "did_state_changed_since_verify",
+            &request.client_id,
+            Some(&code_record.did),
+        );
+        return Err(ApiError::BadRequest(
+            "authorization code is stale; DID state changed, restart authorization flow"
+                .to_string(),
+        ));
+    }
+
+    let token_controller = if code_snapshot.controllers.is_empty() {
+        code_snapshot
+            .controller
+            .clone()
+            .map(|controller| vec![controller])
+    } else {
+        Some(code_snapshot.controllers.clone())
+    };
+
     let signing_key = state.active_signing_key()?;
     let now = Utc::now();
     let iat = now.timestamp();
@@ -1754,6 +1880,10 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
             nonce: code_record.nonce.clone(),
             did: code_record.did.clone(),
             client_id: request.client_id.clone(),
+            did_version: Some(code_snapshot.version),
+            did_controller: token_controller.clone(),
+            did_verified_block: Some(code_snapshot.finalized_block),
+            did_verification_method: code_record.verification_method_id.clone(),
         },
         "JWT",
         signing_key,
@@ -1770,6 +1900,9 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
             client_id: request.client_id.clone(),
             scope: code_record.scope.clone(),
             token_use: "access".to_string(),
+            did_version: Some(code_snapshot.version),
+            did_controller: token_controller,
+            did_verified_block: Some(code_snapshot.finalized_block),
         },
         "at+jwt",
         signing_key,
@@ -1790,6 +1923,8 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
         did = %code_record.did,
         scope = ?code_record.scope,
         nonce = ?code_record.nonce,
+        did_version = code_snapshot.version,
+        did_verified_block = code_snapshot.finalized_block,
         auth_state_backend = state.auth_state_backend.name(),
         "token exchange succeeded"
     );
@@ -1802,11 +1937,78 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
     Ok(token)
 }
 
-async fn resolve_verifying_key(
+#[derive(Debug)]
+struct DidVerificationContext {
+    did_snapshot: DidStateSnapshot,
+    verifying_key: VerifyingKey,
+}
+
+#[derive(Debug)]
+struct ResolvedDidDocument {
+    document: ResolverDidDocument,
+    did_snapshot: DidStateSnapshot,
+}
+
+async fn resolve_did_state_snapshot(
+    state: &AppState,
+    did: &str,
+) -> Result<DidStateSnapshot, (ApiError, &'static str)> {
+    let resolved = fetch_resolved_did(state, did).await?;
+    Ok(resolved.did_snapshot)
+}
+
+async fn resolve_verification_context(
     state: &AppState,
     did: &str,
     verification_method_id: &str,
-) -> Result<VerifyingKey, (ApiError, &'static str)> {
+) -> Result<DidVerificationContext, (ApiError, &'static str)> {
+    let resolved = fetch_resolved_did(state, did).await?;
+    if resolved.did_snapshot.deactivated {
+        return Err((
+            ApiError::BadRequest("did is deactivated".to_string()),
+            "did_deactivated",
+        ));
+    }
+
+    let method = resolved
+        .document
+        .verification_method
+        .iter()
+        .find(|method| method.id == verification_method_id)
+        .ok_or_else(|| {
+            (
+                ApiError::BadRequest("verification method not found for did".to_string()),
+                "verification_method_not_found",
+            )
+        })?;
+
+    if !method.key_type.eq_ignore_ascii_case("ed25519") {
+        return Err((
+            ApiError::BadRequest("verification method key type is not supported".to_string()),
+            "unsupported_key_type",
+        ));
+    }
+
+    let public_key = decode_public_key_material(&method.public_key_multibase)
+        .map_err(|error| (error, "invalid_verification_key_material"))?;
+
+    let verifying_key = VerifyingKey::from_bytes(&public_key).map_err(|_| {
+        (
+            ApiError::BadRequest("public key format is invalid".to_string()),
+            "invalid_verification_key_material",
+        )
+    })?;
+
+    Ok(DidVerificationContext {
+        did_snapshot: resolved.did_snapshot,
+        verifying_key,
+    })
+}
+
+async fn fetch_resolved_did(
+    state: &AppState,
+    did: &str,
+) -> Result<ResolvedDidDocument, (ApiError, &'static str)> {
     let endpoint = format!("{}/v1/dids/{did}", state.resolver_base_url);
     let response = state
         .http
@@ -1851,42 +2053,52 @@ async fn resolve_verifying_key(
             "resolver_did_mismatch",
         ));
     }
-
-    if payload.metadata.deactivated {
-        return Err((
-            ApiError::BadRequest("did is deactivated".to_string()),
-            "did_deactivated",
-        ));
-    }
-
-    let method = payload
-        .document
-        .verification_method
-        .into_iter()
-        .find(|method| method.id == verification_method_id)
-        .ok_or_else(|| {
-            (
-                ApiError::BadRequest("verification method not found for did".to_string()),
-                "verification_method_not_found",
-            )
-        })?;
-
-    if !method.key_type.eq_ignore_ascii_case("ed25519") {
-        return Err((
-            ApiError::BadRequest("verification method key type is not supported".to_string()),
-            "unsupported_key_type",
-        ));
-    }
-
-    let public_key = decode_public_key_material(&method.public_key_multibase)
-        .map_err(|error| (error, "invalid_verification_key_material"))?;
-
-    VerifyingKey::from_bytes(&public_key).map_err(|_| {
+    let finalized_block = payload.metadata.finalized_block.ok_or_else(|| {
         (
-            ApiError::BadRequest("public key format is invalid".to_string()),
-            "invalid_verification_key_material",
+            ApiError::Upstream("resolver did not provide finalizedBlock metadata".to_string()),
+            "resolver_missing_finalized_metadata",
         )
+    })?;
+    let resolved_block = payload.metadata.resolved_block.ok_or_else(|| {
+        (
+            ApiError::Upstream("resolver did not provide resolvedBlock metadata".to_string()),
+            "resolver_missing_finalized_metadata",
+        )
+    })?;
+    if resolved_block != finalized_block {
+        return Err((
+            ApiError::Upstream(
+                "resolver returned non-finalized DID state; retry challenge flow".to_string(),
+            ),
+            "resolver_non_finalized_state",
+        ));
+    }
+    if payload.metadata.version == 0 {
+        return Err((
+            ApiError::Upstream("resolver returned invalid DID version metadata".to_string()),
+            "resolver_invalid_metadata",
+        ));
+    }
+
+    Ok(ResolvedDidDocument {
+        did_snapshot: DidStateSnapshot {
+            did: did.to_string(),
+            version: payload.metadata.version,
+            controller: payload.document.controller.clone(),
+            controllers: payload.document.controllers.clone(),
+            deactivated: payload.metadata.deactivated,
+            resolved_block,
+            finalized_block,
+        },
+        document: payload.document,
     })
+}
+
+fn did_state_changed(previous: &DidStateSnapshot, current: &DidStateSnapshot) -> bool {
+    previous.version != current.version
+        || previous.deactivated != current.deactivated
+        || previous.controller != current.controller
+        || previous.controllers != current.controllers
 }
 
 fn verify_signature(
@@ -1939,6 +2151,14 @@ struct IdTokenClaims {
     nonce: Option<String>,
     did: String,
     client_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    did_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    did_controller: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    did_verified_block: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    did_verification_method: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1953,6 +2173,12 @@ struct AccessTokenClaims {
     client_id: String,
     scope: Option<String>,
     token_use: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    did_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    did_controller: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    did_verified_block: Option<u64>,
 }
 
 fn sign_jwt<T: Serialize>(
@@ -2357,6 +2583,8 @@ mod tests {
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
                     expires_at: Utc::now() + Duration::seconds(60),
+                    verification_method_id: Some("did:dtg:dev:alice#key-1".to_string()),
+                    did_snapshot: Some(test_did_snapshot("did:dtg:dev:alice")),
                 },
             )
             .await
@@ -2404,6 +2632,8 @@ mod tests {
         let resolver_payload = json!({
             "document": {
                 "id": did,
+                "controller": did,
+                "controllers": [did],
                 "verificationMethod": [{
                     "id": verification_method_id,
                     "keyType": "ed25519",
@@ -2411,7 +2641,10 @@ mod tests {
                 }]
             },
             "metadata": {
-                "deactivated": false
+                "deactivated": false,
+                "version": 1,
+                "resolvedBlock": 100,
+                "finalizedBlock": 100
             }
         });
 
@@ -2485,16 +2718,291 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_challenge_rejects_expired_and_mismatched_did() {
+    async fn verify_challenge_rejects_key_rotation_race_after_challenge() {
+        let did = "did:dtg:dev:rotate-race";
+        let verification_method_id = format!("{did}#key-1");
+        let signing_key = SigningKey::from_bytes(&[41u8; 32]);
+        let rotated_signing_key = SigningKey::from_bytes(&[42u8; 32]);
+
+        let (resolver_base_url, resolver_payload_state, resolver_handle) =
+            spawn_stateful_resolver_stub(resolver_payload(
+                did,
+                &verification_method_id,
+                multibase::encode(
+                    multibase::Base::Base58Btc,
+                    signing_key.verifying_key().to_bytes(),
+                ),
+                1,
+                100,
+                false,
+            ))
+            .await;
+
         let state = AppState::new(
-            "http://127.0.0.1:1".to_string(),
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
+        let challenge_response = create_challenge(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: None,
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: None,
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-123".to_string()),
+            }),
+        )
+        .await
+        .expect("challenge should be created")
+        .0;
+
+        *resolver_payload_state.write().await = resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                rotated_signing_key.verifying_key().to_bytes(),
+            ),
+            2,
+            101,
+            false,
+        );
+
+        let signature = signing_key.sign(challenge_response.message.as_bytes());
+        let signature_base64 =
+            base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+        let verify_error = verify_challenge(
+            State(state),
+            Json(VerifyRequest {
+                challenge_id: challenge_response.challenge_id,
+                did: did.to_string(),
+                signature_base64,
+                verification_method_id,
+            }),
+        )
+        .await
+        .expect_err("rotation race should reject challenge");
+
+        match verify_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("stale"), "{message}");
+            }
+            _ => panic!("expected bad request for stale challenge"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_challenge_rejects_deactivation_race_after_challenge() {
+        let did = "did:dtg:dev:deactivate-race";
+        let verification_method_id = format!("{did}#key-1");
+        let signing_key = SigningKey::from_bytes(&[43u8; 32]);
+
+        let (resolver_base_url, resolver_payload_state, resolver_handle) =
+            spawn_stateful_resolver_stub(resolver_payload(
+                did,
+                &verification_method_id,
+                multibase::encode(
+                    multibase::Base::Base58Btc,
+                    signing_key.verifying_key().to_bytes(),
+                ),
+                1,
+                100,
+                false,
+            ))
+            .await;
+
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
+        let challenge_response = create_challenge(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: None,
+                redirect_uri: None,
+                state: None,
+                scope: None,
+                nonce: None,
+            }),
+        )
+        .await
+        .expect("challenge should be created")
+        .0;
+
+        *resolver_payload_state.write().await = resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                signing_key.verifying_key().to_bytes(),
+            ),
+            2,
+            101,
+            true,
+        );
+
+        let signature = signing_key.sign(challenge_response.message.as_bytes());
+        let signature_base64 =
+            base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+        let verify_error = verify_challenge(
+            State(state),
+            Json(VerifyRequest {
+                challenge_id: challenge_response.challenge_id,
+                did: did.to_string(),
+                signature_base64,
+                verification_method_id,
+            }),
+        )
+        .await
+        .expect_err("deactivation race should reject challenge");
+
+        match verify_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("deactivated"), "{message}");
+            }
+            _ => panic!("expected bad request for deactivated did"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn token_exchange_rejects_stale_code_after_key_rotation() {
+        let did = "did:dtg:dev:code-race";
+        let verification_method_id = format!("{did}#key-1");
+        let signing_key = SigningKey::from_bytes(&[44u8; 32]);
+        let rotated_signing_key = SigningKey::from_bytes(&[45u8; 32]);
+
+        let (resolver_base_url, resolver_payload_state, resolver_handle) =
+            spawn_stateful_resolver_stub(resolver_payload(
+                did,
+                &verification_method_id,
+                multibase::encode(
+                    multibase::Base::Base58Btc,
+                    signing_key.verifying_key().to_bytes(),
+                ),
+                1,
+                120,
+                false,
+            ))
+            .await;
+        let state = AppState::new(
+            resolver_base_url,
             DEFAULT_CHALLENGE_TTL_SECONDS,
             120,
             60,
             120,
         );
 
+        let challenge_response = create_challenge(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: None,
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: None,
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-abc".to_string()),
+            }),
+        )
+        .await
+        .expect("challenge should be created")
+        .0;
+
+        let signature = signing_key.sign(challenge_response.message.as_bytes());
+        let signature_base64 =
+            base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+        let verify_response = verify_challenge(
+            State(state.clone()),
+            Json(VerifyRequest {
+                challenge_id: challenge_response.challenge_id,
+                did: did.to_string(),
+                signature_base64,
+                verification_method_id: verification_method_id.clone(),
+            }),
+        )
+        .await
+        .expect("verification should succeed")
+        .0;
+        let authorization_code = verify_response
+            .authorization_code
+            .expect("authorization code expected");
+
+        *resolver_payload_state.write().await = resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                rotated_signing_key.verifying_key().to_bytes(),
+            ),
+            2,
+            121,
+            false,
+        );
+
+        let token_error = token_exchange(
+            state,
+            TokenRequest {
+                grant_type: "authorization_code".to_string(),
+                code: authorization_code,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+            },
+        )
+        .await
+        .expect_err("token exchange must reject stale code");
+
+        match token_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("stale"), "{message}");
+            }
+            _ => panic!("expected bad request for stale authorization code"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_challenge_rejects_expired_and_mismatched_did() {
         let did = "did:dtg:dev:bob";
+        let verification_method_id = format!("{did}#key-1");
+        let signing_key = SigningKey::from_bytes(&[31u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                signing_key.verifying_key().to_bytes(),
+            ),
+            1,
+            100,
+            false,
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
+
         let challenge_response = create_challenge(
             State(state.clone()),
             Json(ChallengeRequest {
@@ -2557,6 +3065,7 @@ mod tests {
             }
             _ => panic!("expected bad request for expired challenge"),
         }
+        resolver_handle.abort();
     }
 
     #[tokio::test]
@@ -2572,6 +3081,8 @@ mod tests {
         let resolver_payload = json!({
             "document": {
                 "id": did,
+                "controller": did,
+                "controllers": [did],
                 "verificationMethod": [{
                     "id": verification_method_id,
                     "keyType": "ed25519",
@@ -2579,7 +3090,10 @@ mod tests {
                 }]
             },
             "metadata": {
-                "deactivated": false
+                "deactivated": false,
+                "version": 1,
+                "resolvedBlock": 100,
+                "finalizedBlock": 100
             }
         });
 
@@ -2658,6 +3172,8 @@ mod tests {
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
                     expires_at: Utc::now() - Duration::seconds(1),
+                    verification_method_id: Some("did:dtg:dev:expired#key-1".to_string()),
+                    did_snapshot: Some(test_did_snapshot("did:dtg:dev:expired")),
                 },
             )
             .await
@@ -2693,6 +3209,8 @@ mod tests {
         let resolver_payload = json!({
             "document": {
                 "id": did,
+                "controller": did,
+                "controllers": [did],
                 "verificationMethod": [{
                     "id": verification_method_id,
                     "keyType": "ed25519",
@@ -2703,7 +3221,10 @@ mod tests {
                 }]
             },
             "metadata": {
-                "deactivated": false
+                "deactivated": false,
+                "version": 1,
+                "resolvedBlock": 100,
+                "finalizedBlock": 100
             }
         });
 
@@ -2762,6 +3283,8 @@ mod tests {
         let resolver_payload = json!({
             "document": {
                 "id": did,
+                "controller": did,
+                "controllers": [did],
                 "verificationMethod": [{
                     "id": verification_method_id,
                     "keyType": "ed25519",
@@ -2772,7 +3295,10 @@ mod tests {
                 }]
             },
             "metadata": {
-                "deactivated": false
+                "deactivated": false,
+                "version": 1,
+                "resolvedBlock": 100,
+                "finalizedBlock": 100
             }
         });
 
@@ -2827,11 +3353,26 @@ mod tests {
 
     #[tokio::test]
     async fn security_rate_limit_blocks_repeated_challenge_requests() {
-        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 1);
+        let did = "did:dtg:dev:limited";
+        let verification_method_id = format!("{did}#key-1");
+        let signing_key = SigningKey::from_bytes(&[33u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                signing_key.verifying_key().to_bytes(),
+            ),
+            1,
+            100,
+            false,
+        ))
+        .await;
+        let state = AppState::new(resolver_base_url, 300, 120, 60, 1);
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
         let payload = ChallengeRequest {
-            did: "did:dtg:dev:limited".to_string(),
+            did: did.to_string(),
             client_id: "wallet-ui".to_string(),
             domain: "wallet.local".to_string(),
             audience: None,
@@ -2862,10 +3403,27 @@ mod tests {
         assert_eq!(body.code, "429");
 
         handle.abort();
+        resolver_handle.abort();
     }
 
     #[tokio::test]
     async fn token_and_jwks_use_primary_signing_key_with_valid_claims() {
+        let did = "did:dtg:dev:token-user";
+        let verification_method_id = format!("{did}#key-1");
+        let did_signing_key = SigningKey::from_bytes(&[63u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                did_signing_key.verifying_key().to_bytes(),
+            ),
+            1,
+            111,
+            false,
+        ))
+        .await;
+
         let primary = test_signing_key("kid-primary", [61u8; 32]);
         let primary_verifier = primary.signing_key.verifying_key();
         let primary_x = primary.jwk.x.clone();
@@ -2873,7 +3431,7 @@ mod tests {
         let issuer = "https://issuer.wallet.example".to_string();
 
         let state = AppState::with_token_signing(
-            "http://127.0.0.1:1".to_string(),
+            resolver_base_url,
             issuer.clone(),
             vec![primary, secondary],
             AppRuntimeConfig {
@@ -2890,13 +3448,23 @@ mod tests {
             .insert_auth_code_for_test(
                 "valid-code",
                 AuthCodeRecord {
-                    did: "did:dtg:dev:token-user".to_string(),
+                    did: did.to_string(),
                     client_id: "wallet-ui".to_string(),
                     redirect_uri: Some("http://localhost:3000/callback".to_string()),
                     state: Some("state-1".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-123".to_string()),
                     expires_at: Utc::now() + Duration::seconds(60),
+                    verification_method_id: Some(verification_method_id.clone()),
+                    did_snapshot: Some(DidStateSnapshot {
+                        did: did.to_string(),
+                        version: 1,
+                        controller: Some(did.to_string()),
+                        controllers: vec![did.to_string()],
+                        deactivated: false,
+                        resolved_block: 111,
+                        finalized_block: 111,
+                    }),
                 },
             )
             .await
@@ -2928,6 +3496,16 @@ mod tests {
         assert_eq!(id_claims["did"], json!("did:dtg:dev:token-user"));
         assert_eq!(id_claims["client_id"], json!("wallet-ui"));
         assert_eq!(id_claims["nonce"], json!("nonce-123"));
+        assert_eq!(id_claims["did_version"], json!(1));
+        assert_eq!(
+            id_claims["did_controller"],
+            json!(["did:dtg:dev:token-user"])
+        );
+        assert_eq!(id_claims["did_verified_block"], json!(111));
+        assert_eq!(
+            id_claims["did_verification_method"],
+            json!("did:dtg:dev:token-user#key-1")
+        );
         assert!(
             id_claims["exp"].as_i64().unwrap_or_default()
                 > id_claims["iat"].as_i64().unwrap_or_default()
@@ -2950,6 +3528,12 @@ mod tests {
         assert_eq!(access_claims["client_id"], json!("wallet-ui"));
         assert_eq!(access_claims["scope"], json!("openid did_auth"));
         assert_eq!(access_claims["token_use"], json!("access"));
+        assert_eq!(access_claims["did_version"], json!(1));
+        assert_eq!(
+            access_claims["did_controller"],
+            json!(["did:dtg:dev:token-user"])
+        );
+        assert_eq!(access_claims["did_verified_block"], json!(111));
         assert!(
             access_claims["exp"].as_i64().unwrap_or_default()
                 > access_claims["iat"].as_i64().unwrap_or_default()
@@ -2988,6 +3572,7 @@ mod tests {
             metadata["jwks_uri"],
             json!("https://issuer.wallet.example/jwks.json")
         );
+        resolver_handle.abort();
     }
 
     #[test]
@@ -3035,6 +3620,22 @@ mod tests {
 
     #[tokio::test]
     async fn interoperability_openidconnect_rp_can_exchange_and_verify_id_token() {
+        let did = "did:dtg:dev:interop";
+        let verification_method_id = format!("{did}#key-1");
+        let did_signing_key = SigningKey::from_bytes(&[74u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                did_signing_key.verifying_key().to_bytes(),
+            ),
+            1,
+            211,
+            false,
+        ))
+        .await;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind interop test server");
@@ -3042,7 +3643,7 @@ mod tests {
         let issuer = format!("http://{addr}");
 
         let state = AppState::with_token_signing(
-            "http://127.0.0.1:1".to_string(),
+            resolver_base_url,
             issuer.clone(),
             vec![test_signing_key("kid-primary", [73u8; 32])],
             AppRuntimeConfig {
@@ -3069,13 +3670,23 @@ mod tests {
             .insert_auth_code_for_test(
                 auth_code.clone(),
                 AuthCodeRecord {
-                    did: "did:dtg:dev:interop".to_string(),
+                    did: did.to_string(),
                     client_id: "wallet-ui".to_string(),
                     redirect_uri: Some(redirect_uri.clone()),
                     state: Some("state-1".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some(nonce.secret().to_string()),
                     expires_at: Utc::now() + Duration::seconds(120),
+                    verification_method_id: Some(verification_method_id),
+                    did_snapshot: Some(DidStateSnapshot {
+                        did: did.to_string(),
+                        version: 1,
+                        controller: Some(did.to_string()),
+                        controllers: vec![did.to_string()],
+                        deactivated: false,
+                        resolved_block: 211,
+                        finalized_block: 211,
+                    }),
                 },
             )
             .await
@@ -3118,6 +3729,7 @@ mod tests {
         assert!(token_response.access_token().secret().len() > 20);
 
         handle.abort();
+        resolver_handle.abort();
     }
 
     #[tokio::test]
@@ -3142,6 +3754,7 @@ mod tests {
                     message: "did-auth\nnonce=nonce-1".to_string(),
                     expires_at: Utc::now() + Duration::seconds(120),
                     used: false,
+                    did_snapshot: Some(test_did_snapshot("did:dtg:dev:shared")),
                 },
             )
             .await
@@ -3170,6 +3783,8 @@ mod tests {
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
                     expires_at: Utc::now() + Duration::seconds(120),
+                    verification_method_id: Some("did:dtg:dev:shared#key-1".to_string()),
+                    did_snapshot: Some(test_did_snapshot("did:dtg:dev:shared")),
                 },
             )
             .await
@@ -3208,6 +3823,18 @@ mod tests {
         assert!(matches!(error, ApiError::ServiceUnavailable(_)));
 
         let _ = fs::remove_file(db_path);
+    }
+
+    fn test_did_snapshot(did: &str) -> DidStateSnapshot {
+        DidStateSnapshot {
+            did: did.to_string(),
+            version: 1,
+            controller: Some(did.to_string()),
+            controllers: vec![did.to_string()],
+            deactivated: false,
+            resolved_block: 10,
+            finalized_block: 10,
+        }
     }
 
     fn test_signing_key(kid: &str, seed: [u8; 32]) -> TokenSigningKey {
@@ -3276,6 +3903,69 @@ mod tests {
         });
 
         (format!("http://{}", addr), handle)
+    }
+
+    async fn spawn_stateful_resolver_stub(
+        initial_payload: serde_json::Value,
+    ) -> (
+        String,
+        Arc<RwLock<serde_json::Value>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let payload = Arc::new(RwLock::new(initial_payload));
+        let app = Router::new().route(
+            "/v1/dids/{did}",
+            get({
+                let payload = Arc::clone(&payload);
+                move |Path(_did): Path<String>| {
+                    let payload = Arc::clone(&payload);
+                    async move {
+                        let current = payload.read().await.clone();
+                        (StatusCode::OK, Json(current))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind resolver stub");
+        let addr = listener.local_addr().expect("resolver stub local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("resolver stub should run");
+        });
+
+        (format!("http://{}", addr), payload, handle)
+    }
+
+    fn resolver_payload(
+        did: &str,
+        verification_method_id: &str,
+        public_key_multibase: String,
+        version: u64,
+        finalized_block: u64,
+        deactivated: bool,
+    ) -> serde_json::Value {
+        json!({
+            "document": {
+                "id": did,
+                "controller": did,
+                "controllers": [did],
+                "verificationMethod": [{
+                    "id": verification_method_id,
+                    "keyType": "ed25519",
+                    "publicKeyMultibase": public_key_multibase
+                }]
+            },
+            "metadata": {
+                "deactivated": deactivated,
+                "version": version,
+                "resolvedBlock": finalized_block,
+                "finalizedBlock": finalized_block
+            }
+        })
     }
 
     async fn spawn_test_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {

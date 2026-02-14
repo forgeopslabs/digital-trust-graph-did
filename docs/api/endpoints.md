@@ -174,6 +174,12 @@ Wire-format notes:
 - `scope` (optional)
 - `nonce` (optional)
 
+Finality-gated OIDC behavior:
+- `POST /did/challenge` resolves the DID at resolver finalized head and binds the challenge to a DID snapshot (`version`, `controller(s)`, finalized block).
+- `POST /did/verify` rejects stale challenges when DID state changes between challenge and verify (for example deactivation or key rotation).
+- `POST /token` re-checks DID finalized state against the authorization-code snapshot and rejects stale codes if DID state changed after verify.
+- JWT claims include DID verification snapshot fields: `did_version`, `did_controller`, `did_verified_block`; ID token also includes `did_verification_method`.
+
 `POST /did/verify` request fields:
 - `challengeId`
 - `did`
