@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, RecoverDidRequest, RotateKeyRequest, UpdateDidRequest,
 };
-use did_core::{CreateDidInput, DidError, DidEvent, DidRecord};
+use did_core::{CreateDidInput, DidError, DidEvent, DidRecord, RecoverDidInput};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -233,20 +233,20 @@ impl DidRuntime {
                 } if event_did == did => {
                     let record = replayed.as_mut()?;
                     record
-                        .recover(
-                            request.replacement_methods.clone(),
-                            request.authentication.clone(),
-                            request.assertion_method.clone(),
-                            request.key_agreement.clone(),
-                            request.capability_invocation.clone(),
-                            request.capability_delegation.clone(),
-                            request.also_known_as.clone(),
-                            request.controller.clone(),
-                            request.controllers.clone(),
-                            request.prev_version,
-                            &request.recovery_proof,
-                            request.actor.clone(),
-                        )
+                        .recover(RecoverDidInput {
+                            replacement_methods: request.replacement_methods.clone(),
+                            authentication: request.authentication.clone(),
+                            assertion_method: request.assertion_method.clone(),
+                            key_agreement: request.key_agreement.clone(),
+                            capability_invocation: request.capability_invocation.clone(),
+                            capability_delegation: request.capability_delegation.clone(),
+                            also_known_as: request.also_known_as.clone(),
+                            controller: request.controller.clone(),
+                            controllers: request.controllers.clone(),
+                            prev_version: request.prev_version,
+                            recovery_proof: request.recovery_proof.clone(),
+                            actor: request.actor.clone(),
+                        })
                         .ok()?;
                     normalize_latest_event(record, emitted_event);
                 }
@@ -528,20 +528,20 @@ impl DidRuntime {
         })?;
 
         updated_record
-            .recover(
-                request.replacement_methods,
-                request.authentication,
-                request.assertion_method,
-                request.key_agreement,
-                request.capability_invocation,
-                request.capability_delegation,
-                request.also_known_as,
-                request.controller,
-                request.controllers,
-                request.prev_version,
-                &request.recovery_proof,
-                request.actor.clone(),
-            )
+            .recover(RecoverDidInput {
+                replacement_methods: request.replacement_methods,
+                authentication: request.authentication,
+                assertion_method: request.assertion_method,
+                key_agreement: request.key_agreement,
+                capability_invocation: request.capability_invocation,
+                capability_delegation: request.capability_delegation,
+                also_known_as: request.also_known_as,
+                controller: request.controller,
+                controllers: request.controllers,
+                prev_version: request.prev_version,
+                recovery_proof: request.recovery_proof,
+                actor: request.actor,
+            })
             .map_err(Self::map_did_error)?;
         self.ensure_limits(&updated_record)?;
 

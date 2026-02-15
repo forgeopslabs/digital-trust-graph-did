@@ -128,6 +128,28 @@ pub struct CreateDidInput {
     pub actor: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverDidInput {
+    pub replacement_methods: Vec<VerificationMethod>,
+    pub authentication: Vec<String>,
+    pub assertion_method: Vec<String>,
+    #[serde(default)]
+    pub key_agreement: Vec<String>,
+    #[serde(default)]
+    pub capability_invocation: Vec<String>,
+    #[serde(default)]
+    pub capability_delegation: Vec<String>,
+    #[serde(default)]
+    pub also_known_as: Vec<String>,
+    pub controller: Option<String>,
+    #[serde(default)]
+    pub controllers: Vec<String>,
+    pub prev_version: u64,
+    pub recovery_proof: String,
+    pub actor: String,
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DidError {
     #[error("invalid DID: {0}")]
@@ -412,21 +434,22 @@ impl DidRecord {
         Ok(())
     }
 
-    pub fn recover(
-        &mut self,
-        replacement_methods: Vec<VerificationMethod>,
-        authentication: Vec<String>,
-        assertion_method: Vec<String>,
-        key_agreement: Vec<String>,
-        capability_invocation: Vec<String>,
-        capability_delegation: Vec<String>,
-        also_known_as: Vec<String>,
-        controller: Option<String>,
-        controllers: Vec<String>,
-        prev_version: u64,
-        recovery_proof: &str,
-        actor: String,
-    ) -> Result<(), DidError> {
+    pub fn recover(&mut self, input: RecoverDidInput) -> Result<(), DidError> {
+        let RecoverDidInput {
+            replacement_methods,
+            authentication,
+            assertion_method,
+            key_agreement,
+            capability_invocation,
+            capability_delegation,
+            also_known_as,
+            controller,
+            controllers,
+            prev_version,
+            recovery_proof,
+            actor,
+        } = input;
+
         self.ensure_version(prev_version)?;
         let commitment = self
             .document
@@ -434,7 +457,7 @@ impl DidRecord {
             .as_ref()
             .ok_or(DidError::RecoveryNotConfigured)?;
 
-        if commitment != recovery_proof {
+        if commitment != &recovery_proof {
             return Err(DidError::RecoveryFailed);
         }
 
@@ -949,36 +972,36 @@ mod tests {
         })
         .expect("create should pass");
 
-        let invalid = record.recover(
-            vec![sample_method("did:dtg:dev:alice#key-2")],
-            vec!["did:dtg:dev:alice#key-2".to_string()],
-            vec!["did:dtg:dev:alice#key-2".to_string()],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            None,
-            vec![],
-            1,
-            "wrong-proof",
-            "recovery-controller".to_string(),
-        );
+        let invalid = record.recover(RecoverDidInput {
+            replacement_methods: vec![sample_method("did:dtg:dev:alice#key-2")],
+            authentication: vec!["did:dtg:dev:alice#key-2".to_string()],
+            assertion_method: vec!["did:dtg:dev:alice#key-2".to_string()],
+            key_agreement: vec![],
+            capability_invocation: vec![],
+            capability_delegation: vec![],
+            also_known_as: vec![],
+            controller: None,
+            controllers: vec![],
+            prev_version: 1,
+            recovery_proof: "wrong-proof".to_string(),
+            actor: "recovery-controller".to_string(),
+        });
         assert_eq!(invalid, Err(DidError::RecoveryFailed));
 
-        let valid = record.recover(
-            vec![sample_method("did:dtg:dev:alice#key-2")],
-            vec!["did:dtg:dev:alice#key-2".to_string()],
-            vec!["did:dtg:dev:alice#key-2".to_string()],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            None,
-            vec![],
-            1,
-            "correct-proof",
-            "recovery-controller".to_string(),
-        );
+        let valid = record.recover(RecoverDidInput {
+            replacement_methods: vec![sample_method("did:dtg:dev:alice#key-2")],
+            authentication: vec!["did:dtg:dev:alice#key-2".to_string()],
+            assertion_method: vec!["did:dtg:dev:alice#key-2".to_string()],
+            key_agreement: vec![],
+            capability_invocation: vec![],
+            capability_delegation: vec![],
+            also_known_as: vec![],
+            controller: None,
+            controllers: vec![],
+            prev_version: 1,
+            recovery_proof: "correct-proof".to_string(),
+            actor: "recovery-controller".to_string(),
+        });
         assert!(valid.is_ok());
         assert_eq!(record.document.version, 2);
         assert_eq!(
@@ -1100,23 +1123,23 @@ mod tests {
         .expect("create should pass");
 
         record
-            .recover(
-                vec![sample_method("did:dtg:dev:alice#key-2")],
-                vec!["did:dtg:dev:alice#key-2".to_string()],
-                vec!["did:dtg:dev:alice#key-2".to_string()],
-                vec!["#key-2".to_string()],
-                vec!["#key-2".to_string()],
-                vec!["#key-2".to_string()],
-                vec!["https://wallet.example/alice-v2".to_string()],
-                Some("did:dtg:dev:controller-2".to_string()),
-                vec![
+            .recover(RecoverDidInput {
+                replacement_methods: vec![sample_method("did:dtg:dev:alice#key-2")],
+                authentication: vec!["did:dtg:dev:alice#key-2".to_string()],
+                assertion_method: vec!["did:dtg:dev:alice#key-2".to_string()],
+                key_agreement: vec!["#key-2".to_string()],
+                capability_invocation: vec!["#key-2".to_string()],
+                capability_delegation: vec!["#key-2".to_string()],
+                also_known_as: vec!["https://wallet.example/alice-v2".to_string()],
+                controller: Some("did:dtg:dev:controller-2".to_string()),
+                controllers: vec![
                     "did:dtg:dev:controller-3".to_string(),
                     "did:dtg:dev:controller-2".to_string(),
                 ],
-                1,
-                "proof-1",
-                "recovery-controller".to_string(),
-            )
+                prev_version: 1,
+                recovery_proof: "proof-1".to_string(),
+                actor: "recovery-controller".to_string(),
+            })
             .expect("recover with extended fields should pass");
 
         assert_eq!(
@@ -1145,20 +1168,20 @@ mod tests {
         );
 
         record
-            .recover(
-                vec![sample_method("did:dtg:dev:alice#key-3")],
-                vec!["did:dtg:dev:alice#key-3".to_string()],
-                vec!["did:dtg:dev:alice#key-3".to_string()],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                None,
-                vec![],
-                2,
-                "proof-1",
-                "recovery-controller".to_string(),
-            )
+            .recover(RecoverDidInput {
+                replacement_methods: vec![sample_method("did:dtg:dev:alice#key-3")],
+                authentication: vec!["did:dtg:dev:alice#key-3".to_string()],
+                assertion_method: vec!["did:dtg:dev:alice#key-3".to_string()],
+                key_agreement: vec![],
+                capability_invocation: vec![],
+                capability_delegation: vec![],
+                also_known_as: vec![],
+                controller: None,
+                controllers: vec![],
+                prev_version: 2,
+                recovery_proof: "proof-1".to_string(),
+                actor: "recovery-controller".to_string(),
+            })
             .expect("legacy recover payload should preserve optional fields");
 
         assert_eq!(
