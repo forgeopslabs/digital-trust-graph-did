@@ -33,6 +33,8 @@ pub mod pallet {
     pub type ServiceId<T> = BoundedVec<u8, <T as Config>::MaxServiceIdLength>;
     pub type ServiceType<T> = BoundedVec<u8, <T as Config>::MaxServiceTypeLength>;
     pub type ServiceEndpointValue<T> = BoundedVec<u8, <T as Config>::MaxServiceEndpointLength>;
+    pub type ControllerAccounts<T> =
+        BoundedVec<<T as frame_system::Config>::AccountId, <T as Config>::MaxControllerAccounts>;
 
     #[derive(
         Encode, Decode, DecodeWithMemTracking, TypeInfo, Clone, PartialEq, Eq, RuntimeDebug,
@@ -172,6 +174,8 @@ pub mod pallet {
         type MaxServices: Get<u32>;
         #[pallet::constant]
         type MaxHistoryEntries: Get<u32>;
+        #[pallet::constant]
+        type MaxControllerAccounts: Get<u32>;
     }
 
     #[pallet::pallet]
@@ -188,6 +192,10 @@ pub mod pallet {
         BoundedVec<DidHistoryEntry<T>, T::MaxHistoryEntries>,
         ValueQuery,
     >;
+
+    #[pallet::storage]
+    pub type DidControllerAccounts<T: Config> =
+        StorageMap<_, Blake2_128Concat, Did<T>, ControllerAccounts<T>, ValueQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -226,6 +234,9 @@ pub mod pallet {
         InvalidControllerReference,
         ActorTooLong,
         HistoryCapacityExceeded,
+        TooManyControllerAccounts,
+        MissingControllerAccounts,
+        UnauthorizedSigner,
     }
 
     #[pallet::hooks]
@@ -244,11 +255,15 @@ pub mod pallet {
             services: Vec<ServiceInput>,
             actor: Vec<u8>,
         ) -> DispatchResult {
-            let _caller = ensure_signed(origin)?;
+            let caller = ensure_signed(origin)?;
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             ensure!(
                 !DidDocuments::<T>::contains_key(&did),
+                Error::<T>::DidAlreadyExists
+            );
+            ensure!(
+                !DidControllerAccounts::<T>::contains_key(&did),
                 Error::<T>::DidAlreadyExists
             );
 
@@ -266,6 +281,11 @@ pub mod pallet {
             )?;
 
             DidDocuments::<T>::insert(&did, document.clone());
+            let mut controller_accounts: ControllerAccounts<T> = BoundedVec::default();
+            controller_accounts
+                .try_push(caller)
+                .map_err(|_| Error::<T>::TooManyControllerAccounts)?;
+            DidControllerAccounts::<T>::insert(&did, controller_accounts);
             Self::append_history(
                 &did,
                 OP_CREATED,
@@ -295,10 +315,11 @@ pub mod pallet {
             services: Vec<ServiceInput>,
             actor: Vec<u8>,
         ) -> DispatchResult {
-            let _caller = ensure_signed(origin)?;
+            let caller = ensure_signed(origin)?;
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             let existing = DidDocuments::<T>::get(&did).ok_or(Error::<T>::DidNotFound)?;
+            Self::ensure_controller_authorized(&did, &caller)?;
             ensure!(!existing.deactivated, Error::<T>::DidDeactivated);
 
             let block_number = frame_system::Pallet::<T>::block_number();
@@ -344,10 +365,11 @@ pub mod pallet {
             assertion_method: Vec<Vec<u8>>,
             actor: Vec<u8>,
         ) -> DispatchResult {
-            let _caller = ensure_signed(origin)?;
+            let caller = ensure_signed(origin)?;
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             let existing = DidDocuments::<T>::get(&did).ok_or(Error::<T>::DidNotFound)?;
+            Self::ensure_controller_authorized(&did, &caller)?;
             ensure!(!existing.deactivated, Error::<T>::DidDeactivated);
 
             let block_number = frame_system::Pallet::<T>::block_number();
@@ -399,10 +421,11 @@ pub mod pallet {
             did: Vec<u8>,
             actor: Vec<u8>,
         ) -> DispatchResult {
-            let _caller = ensure_signed(origin)?;
+            let caller = ensure_signed(origin)?;
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             let mut existing = DidDocuments::<T>::get(&did).ok_or(Error::<T>::DidNotFound)?;
+            Self::ensure_controller_authorized(&did, &caller)?;
             ensure!(!existing.deactivated, Error::<T>::DidDeactivated);
 
             let block_number = frame_system::Pallet::<T>::block_number();
@@ -440,10 +463,11 @@ pub mod pallet {
             services: Vec<ServiceInput>,
             actor: Vec<u8>,
         ) -> DispatchResult {
-            let _caller = ensure_signed(origin)?;
+            let caller = ensure_signed(origin)?;
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             let existing = DidDocuments::<T>::get(&did).ok_or(Error::<T>::DidNotFound)?;
+            Self::ensure_controller_authorized(&did, &caller)?;
             ensure!(existing.deactivated, Error::<T>::DidNotDeactivated);
 
             let block_number = frame_system::Pallet::<T>::block_number();
@@ -481,6 +505,22 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        fn ensure_controller_authorized(
+            did: &Did<T>,
+            caller: &<T as frame_system::Config>::AccountId,
+        ) -> DispatchResult {
+            let controller_accounts = DidControllerAccounts::<T>::get(did);
+            ensure!(
+                !controller_accounts.is_empty(),
+                Error::<T>::MissingControllerAccounts
+            );
+            ensure!(
+                controller_accounts.iter().any(|account| account == caller),
+                Error::<T>::UnauthorizedSigner
+            );
+            Ok(())
+        }
+
         fn to_did(value: Vec<u8>) -> Result<Did<T>, DispatchError> {
             value.try_into().map_err(|_| Error::<T>::DidTooLong.into())
         }

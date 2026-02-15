@@ -357,4 +357,5 @@ impl pallet_did::Config for Runtime {
     type MaxAssertionMethods = ConstU32<8>;
     type MaxServices = ConstU32<8>;
     type MaxHistoryEntries = ConstU32<64>;
+    type MaxControllerAccounts = ConstU32<8>;
 }

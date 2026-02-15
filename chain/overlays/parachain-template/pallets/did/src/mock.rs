@@ -53,6 +53,7 @@ impl crate::Config for Test {
     type MaxAssertionMethods = ConstU32<8>;
     type MaxServices = ConstU32<8>;
     type MaxHistoryEntries = ConstU32<32>;
+    type MaxControllerAccounts = ConstU32<8>;
 }
 
 // Build genesis storage according to the mock runtime.

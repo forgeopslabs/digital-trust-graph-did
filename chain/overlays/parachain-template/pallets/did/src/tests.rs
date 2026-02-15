@@ -1,5 +1,6 @@
 use crate::{
-    mock::*, DidDocuments, DidHistory, Error, ServiceInput, VerificationMethodInput, OP_CREATED,
+    mock::*, DidControllerAccounts, DidDocuments, DidHistory, Error, ServiceInput,
+    VerificationMethodInput, OP_CREATED,
 };
 use frame::testing_prelude::*;
 
@@ -64,6 +65,12 @@ fn create_did_persists_document_and_history() {
             .expect("history should exist");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].operation, OP_CREATED);
+
+        let controllers = DidControllerAccounts::<Test>::iter_values()
+            .next()
+            .expect("controller accounts should exist");
+        assert_eq!(controllers.len(), 1);
+        assert_eq!(controllers[0], 1);
     });
 }
 
@@ -195,6 +202,70 @@ fn authentication_reference_must_exist() {
                 actor(),
             ),
             Error::<Test>::InvalidAuthenticationReference
+        );
+    });
+}
+
+#[test]
+fn unauthorized_account_cannot_mutate_existing_did() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Did::create_did(
+            RuntimeOrigin::signed(1),
+            did(),
+            verification_methods(),
+            authentication(),
+            assertion_method(),
+            services(),
+            actor(),
+        ));
+
+        assert_noop!(
+            Did::update_did(
+                RuntimeOrigin::signed(2),
+                did(),
+                verification_methods(),
+                authentication(),
+                assertion_method(),
+                services(),
+                actor(),
+            ),
+            Error::<Test>::UnauthorizedSigner
+        );
+
+        assert_noop!(
+            Did::rotate_keys(
+                RuntimeOrigin::signed(2),
+                did(),
+                verification_methods(),
+                authentication(),
+                assertion_method(),
+                actor(),
+            ),
+            Error::<Test>::UnauthorizedSigner
+        );
+
+        assert_noop!(
+            Did::deactivate_did(RuntimeOrigin::signed(2), did(), actor()),
+            Error::<Test>::UnauthorizedSigner
+        );
+
+        assert_ok!(Did::deactivate_did(
+            RuntimeOrigin::signed(1),
+            did(),
+            actor()
+        ));
+
+        assert_noop!(
+            Did::recover_did(
+                RuntimeOrigin::signed(2),
+                did(),
+                verification_methods(),
+                authentication(),
+                assertion_method(),
+                services(),
+                actor(),
+            ),
+            Error::<Test>::UnauthorizedSigner
         );
     });
 }
