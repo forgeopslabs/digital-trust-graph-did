@@ -22,8 +22,11 @@ pub mod pallet {
     use crate::weights::WeightInfo;
     use alloc::vec::Vec;
     use frame::prelude::*;
+    use frame::traits::StorageVersion;
     use frame_system::ensure_signed;
     use frame_system::pallet_prelude::BlockNumberFor;
+
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
     pub type Did<T> = BoundedVec<u8, <T as Config>::MaxDidLength>;
     pub type MethodId<T> = BoundedVec<u8, <T as Config>::MaxMethodIdLength>;
@@ -179,6 +182,7 @@ pub mod pallet {
     }
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
 
     #[pallet::storage]
@@ -196,6 +200,10 @@ pub mod pallet {
     #[pallet::storage]
     pub type DidControllerAccounts<T: Config> =
         StorageMap<_, Blake2_128Concat, Did<T>, ControllerAccounts<T>, ValueQuery>;
+
+    #[pallet::storage]
+    pub type LegacyUnboundDids<T: Config> =
+        StorageMap<_, Blake2_128Concat, Did<T>, (), OptionQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -240,7 +248,30 @@ pub mod pallet {
     }
 
     #[pallet::hooks]
-    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {}
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            let on_chain = StorageVersion::get::<Pallet<T>>();
+            if on_chain >= STORAGE_VERSION {
+                return Weight::zero();
+            }
+
+            let mut reads: u64 = 1;
+            let mut writes: u64 = 0;
+
+            for did in DidDocuments::<T>::iter_keys() {
+                reads = reads.saturating_add(1);
+                if !DidControllerAccounts::<T>::contains_key(&did) {
+                    DidControllerAccounts::<T>::insert(&did, ControllerAccounts::<T>::default());
+                    LegacyUnboundDids::<T>::insert(&did, ());
+                    writes = writes.saturating_add(2);
+                }
+            }
+
+            STORAGE_VERSION.put::<Pallet<T>>();
+            writes = writes.saturating_add(1);
+            T::DbWeight::get().reads_writes(reads, writes)
+        }
+    }
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
@@ -286,6 +317,7 @@ pub mod pallet {
                 .try_push(caller)
                 .map_err(|_| Error::<T>::TooManyControllerAccounts)?;
             DidControllerAccounts::<T>::insert(&did, controller_accounts);
+            LegacyUnboundDids::<T>::remove(&did);
             Self::append_history(
                 &did,
                 OP_CREATED,
@@ -319,7 +351,7 @@ pub mod pallet {
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             let existing = DidDocuments::<T>::get(&did).ok_or(Error::<T>::DidNotFound)?;
-            Self::ensure_controller_authorized(&did, &caller)?;
+            let legacy_unbound = Self::ensure_controller_authorized(&did, &caller)?;
             ensure!(!existing.deactivated, Error::<T>::DidDeactivated);
 
             let block_number = frame_system::Pallet::<T>::block_number();
@@ -337,6 +369,7 @@ pub mod pallet {
             )?;
 
             DidDocuments::<T>::insert(&did, document.clone());
+            Self::bind_legacy_controller_if_required(&did, caller, legacy_unbound)?;
             Self::append_history(
                 &did,
                 OP_UPDATED,
@@ -369,7 +402,7 @@ pub mod pallet {
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             let existing = DidDocuments::<T>::get(&did).ok_or(Error::<T>::DidNotFound)?;
-            Self::ensure_controller_authorized(&did, &caller)?;
+            let legacy_unbound = Self::ensure_controller_authorized(&did, &caller)?;
             ensure!(!existing.deactivated, Error::<T>::DidDeactivated);
 
             let block_number = frame_system::Pallet::<T>::block_number();
@@ -396,6 +429,7 @@ pub mod pallet {
             )?;
 
             DidDocuments::<T>::insert(&did, document.clone());
+            Self::bind_legacy_controller_if_required(&did, caller, legacy_unbound)?;
             Self::append_history(
                 &did,
                 OP_KEY_ROTATED,
@@ -425,7 +459,7 @@ pub mod pallet {
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             let mut existing = DidDocuments::<T>::get(&did).ok_or(Error::<T>::DidNotFound)?;
-            Self::ensure_controller_authorized(&did, &caller)?;
+            let legacy_unbound = Self::ensure_controller_authorized(&did, &caller)?;
             ensure!(!existing.deactivated, Error::<T>::DidDeactivated);
 
             let block_number = frame_system::Pallet::<T>::block_number();
@@ -434,6 +468,7 @@ pub mod pallet {
             existing.updated_block = block_number;
 
             DidDocuments::<T>::insert(&did, existing.clone());
+            Self::bind_legacy_controller_if_required(&did, caller, legacy_unbound)?;
             Self::append_history(
                 &did,
                 OP_DEACTIVATED,
@@ -467,7 +502,7 @@ pub mod pallet {
             let did = Self::to_did(did)?;
             let actor = Self::to_actor(actor)?;
             let existing = DidDocuments::<T>::get(&did).ok_or(Error::<T>::DidNotFound)?;
-            Self::ensure_controller_authorized(&did, &caller)?;
+            let legacy_unbound = Self::ensure_controller_authorized(&did, &caller)?;
             ensure!(existing.deactivated, Error::<T>::DidNotDeactivated);
 
             let block_number = frame_system::Pallet::<T>::block_number();
@@ -485,6 +520,7 @@ pub mod pallet {
             )?;
 
             DidDocuments::<T>::insert(&did, document.clone());
+            Self::bind_legacy_controller_if_required(&did, caller, legacy_unbound)?;
             Self::append_history(
                 &did,
                 OP_RECOVERED,
@@ -508,16 +544,43 @@ pub mod pallet {
         fn ensure_controller_authorized(
             did: &Did<T>,
             caller: &<T as frame_system::Config>::AccountId,
-        ) -> DispatchResult {
+        ) -> Result<bool, DispatchError> {
             let controller_accounts = DidControllerAccounts::<T>::get(did);
-            ensure!(
-                !controller_accounts.is_empty(),
-                Error::<T>::MissingControllerAccounts
-            );
+            if controller_accounts.is_empty() {
+                ensure!(
+                    LegacyUnboundDids::<T>::contains_key(did),
+                    Error::<T>::MissingControllerAccounts
+                );
+                return Ok(true);
+            }
+
             ensure!(
                 controller_accounts.iter().any(|account| account == caller),
                 Error::<T>::UnauthorizedSigner
             );
+            Ok(false)
+        }
+
+        fn bind_legacy_controller_if_required(
+            did: &Did<T>,
+            caller: <T as frame_system::Config>::AccountId,
+            legacy_unbound: bool,
+        ) -> DispatchResult {
+            if !legacy_unbound {
+                return Ok(());
+            }
+            if !LegacyUnboundDids::<T>::contains_key(did) {
+                return Ok(());
+            }
+
+            let mut controller_accounts = DidControllerAccounts::<T>::get(did);
+            if controller_accounts.is_empty() {
+                controller_accounts
+                    .try_push(caller)
+                    .map_err(|_| Error::<T>::TooManyControllerAccounts)?;
+                DidControllerAccounts::<T>::insert(did, controller_accounts);
+            }
+            LegacyUnboundDids::<T>::remove(did);
             Ok(())
         }
 

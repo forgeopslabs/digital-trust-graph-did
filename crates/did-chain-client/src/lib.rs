@@ -4,6 +4,7 @@ use chrono::Utc;
 use did_core::{
     DidAction, DidDocument, DidEvent, DidRecord, KeyType, ServiceEndpoint, VerificationMethod,
 };
+use sp_core::crypto::{AccountId32 as SpAccountId32, Ss58Codec};
 use sp_core::{Pair as _, sr25519};
 use sp_runtime::{
     MultiSignature as SpMultiSignature,
@@ -13,7 +14,7 @@ use subxt::{
     Config, OnlineClient, PolkadotConfig,
     config::substrate::{AccountId32, MultiSignature},
     tx::{Payload, Signer},
-    utils::H256,
+    utils::{AccountId32 as SubxtAccountId32, H256},
 };
 use thiserror::Error;
 use tokio::time::{sleep, timeout};
@@ -204,6 +205,7 @@ impl DidChainClient {
         let history_key = parachain::storage()
             .did()
             .did_history(bounded_bytes(did_bytes));
+        let controller_accounts = self.fetch_controller_accounts(did, at_block).await?;
 
         let document = match at_block {
             None => self
@@ -257,7 +259,7 @@ impl DidChainClient {
             }
         };
 
-        let document = map_document(document)?;
+        let document = map_document(document, controller_accounts)?;
         let history = map_history(history);
 
         Ok(Some(DidRecord { document, history }))
@@ -289,9 +291,12 @@ impl DidChainClient {
             .fetch_or_default(&history_key)
             .await
             .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+        let controller_accounts = self
+            .fetch_controller_accounts_at_hash(did, block_hash)
+            .await?;
 
         Ok(Some(DidRecord {
-            document: map_document(document)?,
+            document: map_document(document, controller_accounts)?,
             history: map_history(history),
         }))
     }
@@ -685,6 +690,63 @@ impl DidChainClient {
             Ok(None)
         }
     }
+
+    async fn fetch_controller_accounts(
+        &self,
+        did: &str,
+        at_block: Option<u32>,
+    ) -> Result<Vec<String>, ChainClientError> {
+        match at_block {
+            Some(target) => {
+                let hash = self
+                    .block_hash(target)
+                    .await?
+                    .ok_or_else(|| ChainClientError::NotFound(format!("block {target}")))?;
+                self.fetch_controller_accounts_at_hash(did, hash).await
+            }
+            None => {
+                let key = self.controller_accounts_storage_key(did)?;
+                let value = self
+                    .client
+                    .storage()
+                    .at_latest()
+                    .await
+                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+                    .fetch_raw(key)
+                    .await
+                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+                decode_controller_accounts(value)
+            }
+        }
+    }
+
+    async fn fetch_controller_accounts_at_hash(
+        &self,
+        did: &str,
+        block_hash: H256,
+    ) -> Result<Vec<String>, ChainClientError> {
+        let key = self.controller_accounts_storage_key(did)?;
+        let value = self
+            .client
+            .storage()
+            .at(block_hash)
+            .fetch_raw(key)
+            .await
+            .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+        decode_controller_accounts(value)
+    }
+
+    fn controller_accounts_storage_key(&self, did: &str) -> Result<Vec<u8>, ChainClientError> {
+        let query = subxt::dynamic::storage(
+            "Did",
+            "DidControllerAccounts",
+            vec![subxt::dynamic::Value::from_bytes(did.as_bytes())],
+        );
+        self.client
+            .storage()
+            .address_bytes(&query)
+            .map_err(|error| ChainClientError::Rpc(error.to_string()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -797,6 +859,7 @@ fn bounded_bytes(value: Vec<u8>) -> BoundedBytes {
 
 fn map_document(
     value: parachain::runtime_types::pallet_did::pallet::DidDocument,
+    controller_accounts: Vec<String>,
 ) -> Result<DidDocument, ChainClientError> {
     let id = bytes_to_string(&value.id.0);
     let verification_method = value
@@ -838,10 +901,11 @@ fn map_document(
     }
 
     let now = Utc::now();
+    let controller = controller_accounts.first().cloned();
     Ok(DidDocument {
         id,
-        controller: None,
-        controllers: vec![],
+        controller,
+        controllers: controller_accounts,
         also_known_as: vec![],
         verification_method,
         authentication,
@@ -913,6 +977,30 @@ fn parse_key_type(value: &str) -> KeyType {
         "secp256k1" => KeyType::Secp256k1,
         _ => KeyType::Ed25519,
     }
+}
+
+fn decode_controller_accounts(value: Option<Vec<u8>>) -> Result<Vec<String>, ChainClientError> {
+    let Some(raw) = value else {
+        return Ok(vec![]);
+    };
+
+    let mut bytes = raw.as_slice();
+    let accounts = <Vec<SubxtAccountId32> as subxt::ext::codec::Decode>::decode(&mut bytes)
+        .map_err(|error| ChainClientError::InvalidData(format!("controller accounts: {error}")))?;
+    if !bytes.is_empty() {
+        return Err(ChainClientError::InvalidData(
+            "controller accounts contain trailing bytes".to_string(),
+        ));
+    }
+
+    let mut controllers = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        let account_id = SpAccountId32::from(account.0);
+        controllers.push(format!("did:pkh:polkadot:{}", account_id.to_ss58check()));
+    }
+    controllers.sort();
+    controllers.dedup();
+    Ok(controllers)
 }
 
 fn bytes_to_string(value: &[u8]) -> String {

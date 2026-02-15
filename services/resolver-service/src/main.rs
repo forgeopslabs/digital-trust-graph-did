@@ -1075,6 +1075,9 @@ fn map_chain_rpc_error(message: String) -> ApiError {
     if lower.contains("didnotfound") {
         return ApiError::NotFound("did not found".to_string());
     }
+    if lower.contains("unauthorizedsigner") || lower.contains("missingcontrolleraccounts") {
+        return ApiError::Forbidden(message);
+    }
     if lower.contains("diddeactivated")
         || lower.contains("didnotdeactivated")
         || lower.contains("invalidauthenticationreference")
@@ -1172,6 +1175,15 @@ mod tests {
         ));
         let response = ApiError::from(error).into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn api_error_maps_chain_rpc_unauthorized_signer_to_forbidden() {
+        let error = ResolverError::Chain(ChainClientError::Rpc(
+            "Module error: Some(\"UnauthorizedSigner\")".to_string(),
+        ));
+        let response = ApiError::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

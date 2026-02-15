@@ -1,8 +1,10 @@
+use crate::pallet::Did as DidKey;
 use crate::{
-    mock::*, DidControllerAccounts, DidDocuments, DidHistory, Error, ServiceInput,
-    VerificationMethodInput, OP_CREATED,
+    mock::*, DidControllerAccounts, DidDocuments, DidHistory, Error, LegacyUnboundDids,
+    ServiceInput, VerificationMethodInput, OP_CREATED,
 };
 use frame::testing_prelude::*;
+use frame::traits::{Hooks, StorageVersion};
 
 fn did() -> Vec<u8> {
     b"did:dtg:dev:alice".to_vec()
@@ -14,6 +16,10 @@ fn actor() -> Vec<u8> {
 
 fn method_1() -> Vec<u8> {
     b"did:dtg:dev:alice#key-1".to_vec()
+}
+
+fn did_key() -> DidKey<Test> {
+    did().try_into().expect("did key fits configured bounds")
 }
 
 fn verification_methods() -> Vec<VerificationMethodInput> {
@@ -267,5 +273,75 @@ fn unauthorized_account_cannot_mutate_existing_did() {
             ),
             Error::<Test>::UnauthorizedSigner
         );
+    });
+}
+
+#[test]
+fn legacy_unbound_did_bootstraps_controller_on_first_mutation() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Did::create_did(
+            RuntimeOrigin::signed(1),
+            did(),
+            verification_methods(),
+            authentication(),
+            assertion_method(),
+            services(),
+            actor(),
+        ));
+
+        let did_key = did_key();
+        DidControllerAccounts::<Test>::remove(&did_key);
+        LegacyUnboundDids::<Test>::insert(&did_key, ());
+
+        assert_ok!(Did::update_did(
+            RuntimeOrigin::signed(2),
+            did(),
+            verification_methods(),
+            authentication(),
+            assertion_method(),
+            services(),
+            actor(),
+        ));
+
+        let controllers = DidControllerAccounts::<Test>::iter_values()
+            .next()
+            .expect("controller accounts should exist");
+        assert_eq!(controllers.len(), 1);
+        assert_eq!(controllers[0], 2);
+        assert!(!LegacyUnboundDids::<Test>::contains_key(&did_key));
+
+        assert_noop!(
+            Did::deactivate_did(RuntimeOrigin::signed(1), did(), actor()),
+            Error::<Test>::UnauthorizedSigner
+        );
+    });
+}
+
+#[test]
+fn runtime_upgrade_marks_existing_documents_without_controllers_as_legacy_unbound() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Did::create_did(
+            RuntimeOrigin::signed(1),
+            did(),
+            verification_methods(),
+            authentication(),
+            assertion_method(),
+            services(),
+            actor(),
+        ));
+
+        let did_key = did_key();
+        DidControllerAccounts::<Test>::remove(&did_key);
+        LegacyUnboundDids::<Test>::remove(&did_key);
+        StorageVersion::new(0).put::<Did>();
+
+        let _weight = <Did as Hooks<u64>>::on_runtime_upgrade();
+
+        assert!(DidControllerAccounts::<Test>::contains_key(&did_key));
+        let controllers = DidControllerAccounts::<Test>::iter_values()
+            .next()
+            .expect("controller account entry should be created");
+        assert!(controllers.is_empty());
+        assert!(LegacyUnboundDids::<Test>::contains_key(&did_key));
     });
 }
