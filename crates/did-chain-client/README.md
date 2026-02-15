@@ -21,5 +21,22 @@ The script fetches `state_getMetadata` and rewrites the pinned SCALE metadata fi
 Run the ignored local integration test when a DID-enabled chain is available:
 
 ```bash
-cargo test -p did-chain-client integration_create_and_query_roundtrip -- --ignored --nocapture
+cargo test -p did-chain-client -- --ignored --nocapture
 ```
+
+## External Signer / Offline Flow
+
+`did-chain-client` supports wallet/offline signing with these APIs:
+
+- Build deterministic unsigned payload metadata:
+  - `build_create_did_intent`
+  - `build_update_did_intent`
+  - `build_rotate_keys_intent`
+  - `build_deactivate_did_intent`
+  - `build_recover_did_intent`
+- Decode payload bytes for an external signer:
+  - `TxIntent::signer_payload_bytes()`
+  - `TxIntent::call_data_bytes()`
+- Submit externally signed extrinsics:
+  - `submit_signed_extrinsic(...)`
+  - `submit_signed_extrinsic_hex(...)`

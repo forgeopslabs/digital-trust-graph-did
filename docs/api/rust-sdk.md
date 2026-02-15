@@ -17,6 +17,10 @@ The Rust SDK crate is `did-sdk-rust` (`sdk/rust`).
   - JWT VC verification
   - JWT VC revocation
   - VC revocation/status lookup
+- Chain external signer APIs (`did-chain-client`):
+  - tx-intent builders for DID lifecycle writes
+  - signer payload decode helpers for offline wallets
+  - externally signed extrinsic submission (`submit_signed_extrinsic[_hex]`)
 - Typed error model with operation context (`DidClientError`).
 - Retry-safe request pattern:
   - GET operations retry automatically according to client config.

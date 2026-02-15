@@ -1163,6 +1163,10 @@ fn map_chain_client_error(error: ChainClientError) -> ApiError {
     match error {
         ChainClientError::NotFound(message) => ApiError::NotFound(message),
         ChainClientError::InvalidData(message) => ApiError::BadRequest(message),
+        ChainClientError::InvalidSignature(message) => ApiError::BadRequest(message),
+        ChainClientError::NonceConflict(message) => ApiError::Conflict(message),
+        ChainClientError::MortalityMismatch(message) => ApiError::BadRequest(message),
+        ChainClientError::MetadataMismatch(message) => ApiError::BadRequest(message),
         ChainClientError::TxTimeout => {
             ApiError::Internal("transaction timed out while waiting for finalization".to_string())
         }
@@ -1293,6 +1297,15 @@ mod tests {
         ));
         let response = ApiError::from(error).into_response();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn api_error_maps_chain_nonce_conflict_to_conflict() {
+        let error = ResolverError::Chain(ChainClientError::NonceConflict(
+            "Priority is too low: (2 vs 4)".to_string(),
+        ));
+        let response = ApiError::from(error).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
     #[test]

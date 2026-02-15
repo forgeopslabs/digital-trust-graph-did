@@ -14,7 +14,7 @@ use sp_runtime::{
 use subxt::{
     Config, OnlineClient, PolkadotConfig,
     config::substrate::{AccountId32, MultiSignature},
-    tx::{Payload, Signer},
+    tx::{Payload, Signer, SubmittableTransaction},
     utils::{AccountId32 as SubxtAccountId32, H256},
 };
 use thiserror::Error;
@@ -88,6 +88,10 @@ impl subxt::tx::Signer<PolkadotConfig> for Sr25519PairSigner {
     }
 }
 
+pub trait DidTransactionSigner: Signer<PolkadotConfig> + Send + Sync {}
+
+impl<T> DidTransactionSigner for T where T: Signer<PolkadotConfig> + Send + Sync {}
+
 #[derive(Debug, Clone)]
 pub struct VerificationMethodInput {
     pub id: String,
@@ -135,6 +139,16 @@ pub struct TxIntent {
     pub transaction_version: u32,
 }
 
+impl TxIntent {
+    pub fn signer_payload_bytes(&self) -> Result<Vec<u8>, ChainClientError> {
+        decode_prefixed_hex(&self.signer_payload_hex, "signer payload")
+    }
+
+    pub fn call_data_bytes(&self) -> Result<Vec<u8>, ChainClientError> {
+        decode_prefixed_hex(&self.call_data_hex, "call data")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TxLookupStatus {
@@ -172,6 +186,14 @@ pub enum ChainClientError {
     NotFound(String),
     #[error("invalid data: {0}")]
     InvalidData(String),
+    #[error("invalid signature: {0}")]
+    InvalidSignature(String),
+    #[error("nonce conflict: {0}")]
+    NonceConflict(String),
+    #[error("mortality mismatch: {0}")]
+    MortalityMismatch(String),
+    #[error("metadata mismatch: {0}")]
+    MetadataMismatch(String),
 }
 
 #[derive(Clone)]
@@ -591,7 +613,7 @@ impl DidChainClient {
         input: DidDocumentInput,
     ) -> Result<TxReceipt, ChainClientError>
     where
-        S: Signer<PolkadotConfig>,
+        S: DidTransactionSigner,
     {
         let tx = parachain::tx().did().create_did(
             input.did.into_bytes(),
@@ -611,7 +633,7 @@ impl DidChainClient {
         input: DidDocumentInput,
     ) -> Result<TxReceipt, ChainClientError>
     where
-        S: Signer<PolkadotConfig>,
+        S: DidTransactionSigner,
     {
         let tx = parachain::tx().did().update_did(
             input.did.into_bytes(),
@@ -635,7 +657,7 @@ impl DidChainClient {
         actor: String,
     ) -> Result<TxReceipt, ChainClientError>
     where
-        S: Signer<PolkadotConfig>,
+        S: DidTransactionSigner,
     {
         let tx = parachain::tx().did().rotate_keys(
             did.into_bytes(),
@@ -655,7 +677,7 @@ impl DidChainClient {
         actor: String,
     ) -> Result<TxReceipt, ChainClientError>
     where
-        S: Signer<PolkadotConfig>,
+        S: DidTransactionSigner,
     {
         let tx = parachain::tx()
             .did()
@@ -670,7 +692,7 @@ impl DidChainClient {
         input: DidDocumentInput,
     ) -> Result<TxReceipt, ChainClientError>
     where
-        S: Signer<PolkadotConfig>,
+        S: DidTransactionSigner,
     {
         let tx = parachain::tx().did().recover_did(
             input.did.into_bytes(),
@@ -684,6 +706,94 @@ impl DidChainClient {
         self.submit_payload(&tx, signer).await
     }
 
+    pub async fn submit_signed_extrinsic_hex(
+        &self,
+        signed_extrinsic_hex: &str,
+    ) -> Result<TxReceipt, ChainClientError> {
+        let signed_extrinsic = decode_prefixed_hex(signed_extrinsic_hex, "signed extrinsic")?;
+        self.submit_signed_extrinsic(signed_extrinsic).await
+    }
+
+    pub async fn submit_signed_extrinsic(
+        &self,
+        signed_extrinsic: Vec<u8>,
+    ) -> Result<TxReceipt, ChainClientError> {
+        if signed_extrinsic.is_empty() {
+            return Err(ChainClientError::InvalidData(
+                "signed extrinsic cannot be empty".to_string(),
+            ));
+        }
+
+        let retries = self.config.max_submit_retries.max(1);
+        for attempt in 1..=retries {
+            let transaction = SubmittableTransaction::from_bytes(
+                self.client.clone(),
+                signed_extrinsic.clone(),
+            );
+            let extrinsic_hash = to_hex_hash(transaction.hash());
+
+            let submit = timeout(self.config.request_timeout, transaction.submit_and_watch())
+                .await
+                .map_err(|_| ChainClientError::RequestTimeout);
+            let progress = match submit {
+                Ok(Ok(progress)) => progress,
+                Ok(Err(error)) if attempt < retries => {
+                    let message = error.to_string();
+                    if !is_retryable_submit_error(&message) {
+                        return Err(classify_transaction_error(message));
+                    }
+                    let backoff = retry_backoff(self.config.retry_backoff, attempt);
+                    let retry_class = retry_classification(&message);
+                    warn!(
+                        attempt,
+                        retries,
+                        ?retry_class,
+                        backoff_ms = backoff.as_millis(),
+                        error = %message,
+                        "retrying externally signed transaction submission"
+                    );
+                    sleep(backoff).await;
+                    continue;
+                }
+                Ok(Err(error)) => return Err(classify_transaction_error(error.to_string())),
+                Err(error) if attempt < retries => {
+                    let backoff = retry_backoff(self.config.retry_backoff, attempt);
+                    warn!(
+                        attempt,
+                        retries,
+                        backoff_ms = backoff.as_millis(),
+                        error = %error,
+                        "retrying timed out externally signed transaction submission"
+                    );
+                    sleep(backoff).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+
+            match self.finalize_progress(progress, extrinsic_hash).await {
+                Ok(receipt) => return Ok(receipt),
+                Err(error) if attempt < retries && is_retryable_chain_error(&error) => {
+                    let backoff = retry_backoff(self.config.retry_backoff, attempt);
+                    warn!(
+                        attempt,
+                        retries,
+                        backoff_ms = backoff.as_millis(),
+                        error = %error,
+                        "retrying externally signed transaction finalization wait"
+                    );
+                    sleep(backoff).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(ChainClientError::Rpc(
+            "unreachable retry state while submitting externally signed transaction".to_string(),
+        ))
+    }
+
     async fn submit_payload<Call, S>(
         &self,
         payload: &Call,
@@ -691,7 +801,7 @@ impl DidChainClient {
     ) -> Result<TxReceipt, ChainClientError>
     where
         Call: Payload,
-        S: Signer<PolkadotConfig>,
+        S: DidTransactionSigner,
     {
         let retries = self.config.max_submit_retries.max(1);
 
@@ -725,75 +835,69 @@ impl DidChainClient {
                     sleep(backoff).await;
                     continue;
                 }
-                Err(error) => return Err(ChainClientError::Rpc(error.to_string())),
+                Err(error) => return Err(classify_transaction_error(error.to_string())),
             };
-
             let extrinsic_hash = to_hex_hash(progress.extrinsic_hash());
-            let in_block = timeout(self.config.tx_timeout, progress.wait_for_finalized())
-                .await
-                .map_err(|_| ChainClientError::TxTimeout);
-
-            let in_block = match in_block {
-                Ok(Ok(in_block)) => in_block,
-                Ok(Err(error)) if attempt < retries => {
-                    let error_message = error.to_string();
-                    if !is_retryable_finalization_error(&error_message) {
-                        return Err(ChainClientError::Rpc(error_message));
-                    }
-                    let backoff = retry_backoff(self.config.retry_backoff, attempt);
-                    warn!(
-                        attempt,
-                        retries,
-                        backoff_ms = backoff.as_millis(),
-                        error = %error_message,
-                        "retrying transaction finalization wait"
-                    );
-                    sleep(backoff).await;
-                    continue;
-                }
-                Ok(Err(error)) => return Err(ChainClientError::Rpc(error.to_string())),
-                Err(error) if attempt < retries => {
+            match self.finalize_progress(progress, extrinsic_hash).await {
+                Ok(receipt) => return Ok(receipt),
+                Err(error) if attempt < retries && is_retryable_chain_error(&error) => {
                     let backoff = retry_backoff(self.config.retry_backoff, attempt);
                     warn!(
                         attempt,
                         retries,
                         backoff_ms = backoff.as_millis(),
                         error = %error,
-                        "retrying timed out transaction"
+                        "retrying transaction finalization wait"
                     );
                     sleep(backoff).await;
                     continue;
                 }
                 Err(error) => return Err(error),
-            };
-
-            let block_hash = in_block.block_hash();
-            in_block
-                .wait_for_success()
-                .await
-                .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
-
-            let block = self
-                .client
-                .blocks()
-                .at(block_hash)
-                .await
-                .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
-            let block_number_u64: u64 = block.number().into();
-            let block_number = u32::try_from(block_number_u64)
-                .map_err(|error| ChainClientError::InvalidData(error.to_string()))?;
-
-            return Ok(TxReceipt {
-                extrinsic_hash,
-                block_hash: to_hex_hash(block_hash),
-                block_number,
-                finalized: true,
-            });
+            }
         }
 
         Err(ChainClientError::Rpc(
             "unreachable retry state while submitting transaction".to_string(),
         ))
+    }
+
+    async fn finalize_progress(
+        &self,
+        progress: subxt::tx::TxProgress<PolkadotConfig, OnlineClient<PolkadotConfig>>,
+        extrinsic_hash: String,
+    ) -> Result<TxReceipt, ChainClientError> {
+        let in_block = timeout(self.config.tx_timeout, progress.wait_for_finalized())
+            .await
+            .map_err(|_| ChainClientError::TxTimeout);
+
+        let in_block = match in_block {
+            Ok(Ok(in_block)) => in_block,
+            Ok(Err(error)) => return Err(classify_transaction_error(error.to_string())),
+            Err(error) => return Err(error),
+        };
+
+        let block_hash = in_block.block_hash();
+        in_block
+            .wait_for_success()
+            .await
+            .map_err(|error| classify_transaction_error(error.to_string()))?;
+
+        let block = self
+            .client
+            .blocks()
+            .at(block_hash)
+            .await
+            .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+        let block_number_u64: u64 = block.number().into();
+        let block_number = u32::try_from(block_number_u64)
+            .map_err(|error| ChainClientError::InvalidData(error.to_string()))?;
+
+        Ok(TxReceipt {
+            extrinsic_hash,
+            block_hash: to_hex_hash(block_hash),
+            block_number,
+            finalized: true,
+        })
     }
 
     async fn build_tx_intent<Call>(
@@ -1047,6 +1151,72 @@ fn is_retryable_finalization_error(message: &str) -> bool {
     )
 }
 
+fn is_retryable_chain_error(error: &ChainClientError) -> bool {
+    match error {
+        ChainClientError::RequestTimeout | ChainClientError::TxTimeout => true,
+        ChainClientError::NonceConflict(_) => true,
+        ChainClientError::Rpc(message) => is_retryable_finalization_error(message),
+        _ => false,
+    }
+}
+
+fn classify_transaction_error(message: String) -> ChainClientError {
+    let lower = message.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &[
+            "bad proof",
+            "invalid signature",
+            "signature verification",
+            "bad signature",
+        ],
+    ) {
+        return ChainClientError::InvalidSignature(message);
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "priority is too low",
+            "invalid transaction: stale",
+            "transaction is outdated",
+            "already imported",
+            "future",
+            "invalid transaction: payment",
+        ],
+    ) {
+        return ChainClientError::NonceConflict(message);
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "mortality",
+            "bad era",
+            "ancient birth block",
+            "transaction has expired",
+            "invalid transaction: ancient birth block",
+        ],
+    ) {
+        return ChainClientError::MortalityMismatch(message);
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "spec version",
+            "transaction version",
+            "invalid transaction version",
+            "metadata mismatch",
+            "invalid transaction: bad version",
+        ],
+    ) {
+        return ChainClientError::MetadataMismatch(message);
+    }
+
+    ChainClientError::Rpc(message)
+}
+
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
@@ -1244,6 +1414,20 @@ fn to_hex_hash(hash: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(hash.as_ref()))
 }
 
+fn decode_prefixed_hex(value: &str, field_name: &str) -> Result<Vec<u8>, ChainClientError> {
+    let normalized = value.trim();
+    let normalized = normalized.strip_prefix("0x").unwrap_or(normalized);
+    let bytes = hex::decode(normalized).map_err(|error| {
+        ChainClientError::InvalidData(format!("invalid {field_name} hex: {error}"))
+    })?;
+    if bytes.is_empty() {
+        return Err(ChainClientError::InvalidData(format!(
+            "{field_name} cannot be empty",
+        )));
+    }
+    Ok(bytes)
+}
+
 fn normalize_hex_hash(value: &str) -> Result<String, ChainClientError> {
     let parsed = parse_h256_hex(value)?;
     Ok(to_hex_hash(parsed))
@@ -1375,6 +1559,72 @@ mod tests {
             decode_controller_accounts(Some(encoded)).expect("decode controller accounts");
         assert_eq!(controllers.len(), 1);
         assert!(controllers[0].starts_with("did:pkh:polkadot:"));
+    }
+
+    #[test]
+    fn tx_intent_hex_decoding_helpers_validate_input() {
+        let intent = TxIntent {
+            operation: "did.create".to_string(),
+            did: "did:dtg:dev:test".to_string(),
+            signer_account: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".to_string(),
+            signer_payload_hex: "0x010203".to_string(),
+            call_data_hex: "0x0405".to_string(),
+            nonce: 1,
+            genesis_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            spec_version: 1,
+            transaction_version: 1,
+        };
+
+        assert_eq!(
+            intent.signer_payload_bytes().expect("decode signer payload"),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            intent.call_data_bytes().expect("decode call data"),
+            vec![4, 5]
+        );
+
+        let invalid = TxIntent {
+            signer_payload_hex: "0xz-not-hex".to_string(),
+            ..intent
+        };
+        assert!(matches!(
+            invalid.signer_payload_bytes(),
+            Err(ChainClientError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn classify_transaction_error_maps_wallet_signing_and_metadata_failures() {
+        assert!(matches!(
+            classify_transaction_error("bad signature".to_string()),
+            ChainClientError::InvalidSignature(_)
+        ));
+        assert!(matches!(
+            classify_transaction_error("Priority is too low: (2 vs 4)".to_string()),
+            ChainClientError::NonceConflict(_)
+        ));
+        assert!(matches!(
+            classify_transaction_error("Invalid transaction: ancient birth block".to_string()),
+            ChainClientError::MortalityMismatch(_)
+        ));
+        assert!(matches!(
+            classify_transaction_error("invalid transaction version".to_string()),
+            ChainClientError::MetadataMismatch(_)
+        ));
+    }
+
+    #[test]
+    fn decode_prefixed_hex_rejects_invalid_or_empty_values() {
+        assert!(matches!(
+            decode_prefixed_hex("0x", "signed extrinsic"),
+            Err(ChainClientError::InvalidData(_))
+        ));
+        assert!(matches!(
+            decode_prefixed_hex("0xzz", "signed extrinsic"),
+            Err(ChainClientError::InvalidData(_))
+        ));
     }
 
     #[tokio::test]
@@ -1536,5 +1786,57 @@ mod tests {
         assert!(actions.contains(&DidAction::KeyRotated));
         assert!(actions.contains(&DidAction::Deactivated));
         assert!(actions.contains(&DidAction::Recovered));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local devnet with did-enabled runtime"]
+    async fn integration_submits_externally_signed_extrinsic_on_devnet() {
+        let client = DidChainClient::connect(ChainClientConfig::default())
+            .await
+            .expect("connect chain client");
+
+        let pair = sr25519::Pair::from_string("//Alice", None).expect("load Alice pair");
+        let account = <SpMultiSignature as Verify>::Signer::from(pair.public()).into_account();
+        let signer_account = account.to_ss58check();
+        let signer_account_id = parse_subxt_account_id(&signer_account).expect("parse account");
+
+        let did = unique_test_did();
+        let method = format!("{did}#key-1");
+        let input = lifecycle_input(&did, &method, "z6MkExternalSignKey111");
+        let tx = parachain::tx().did().create_did(
+            input.did.clone().into_bytes(),
+            convert_methods(input.verification_methods.clone()),
+            convert_strings(input.authentication.clone()),
+            convert_strings(input.assertion_method.clone()),
+            convert_services(input.services.clone()),
+            input.actor.clone().into_bytes(),
+        );
+        let mut partial = client
+            .client
+            .tx()
+            .create_partial(&tx, &signer_account_id, Default::default())
+            .await
+            .expect("create partial tx");
+
+        let signature = pair.sign(&partial.signer_payload());
+        let signed_tx = partial.sign_with_account_and_signature(
+            &signer_account_id,
+            &MultiSignature::Sr25519(signature.0),
+        );
+        let signed_extrinsic_hex = to_hex_hash(signed_tx.encoded());
+
+        let receipt = client
+            .submit_signed_extrinsic_hex(&signed_extrinsic_hex)
+            .await
+            .expect("submit signed extrinsic");
+        assert!(receipt.finalized);
+
+        let record = client
+            .replay_did_record_from_events(&did, None)
+            .await
+            .expect("replay did record")
+            .expect("did must exist");
+        assert_eq!(record.document.id, did);
+        assert_eq!(record.document.version, 1);
     }
 }

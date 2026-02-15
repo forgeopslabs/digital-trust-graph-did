@@ -1182,13 +1182,19 @@ fn is_reconnectable_chain_error(error: &ChainClientError) -> bool {
         ChainClientError::Rpc(message) => is_retryable_rpc_message(message),
         ChainClientError::TxTimeout
         | ChainClientError::NotFound(_)
-        | ChainClientError::InvalidData(_) => false,
+        | ChainClientError::InvalidData(_)
+        | ChainClientError::InvalidSignature(_)
+        | ChainClientError::NonceConflict(_)
+        | ChainClientError::MortalityMismatch(_)
+        | ChainClientError::MetadataMismatch(_) => false,
     }
 }
 
 fn is_ambiguous_chain_error(error: &ChainClientError) -> bool {
     match error {
-        ChainClientError::TxTimeout | ChainClientError::RequestTimeout => true,
+        ChainClientError::TxTimeout
+        | ChainClientError::RequestTimeout
+        | ChainClientError::NonceConflict(_) => true,
         ChainClientError::Rpc(message) => is_retryable_rpc_message(message),
         _ => false,
     }
