@@ -15,13 +15,18 @@
 - `POST /v1/dids/{did}/rotate-key`
 - `POST /v1/dids/{did}/deactivate`
 - `POST /v1/dids/{did}/recover`
+- `POST /v1/tx-intents/dids`
+- `POST /v1/tx-intents/dids/{did}/update`
+- `POST /v1/tx-intents/dids/{did}/rotate-key`
+- `POST /v1/tx-intents/dids/{did}/deactivate`
+- `POST /v1/tx-intents/dids/{did}/recover`
+- `GET /v1/tx-status/{extrinsicHash}`
 
 Resolver backend mode:
 - `RESOLVER_BACKEND=inmemory` (default)
 - `RESOLVER_BACKEND=runtime` (uses `did-runtime` dispatch and block snapshots)
 - `RESOLVER_BACKEND=chain` (uses `did-chain-client` event replay + typed storage reads)
   - required env: `CHAIN_WS_URL` (default `ws://127.0.0.1:9944`)
-  - required signer env: `CHAIN_SIGNER_URI` (default `//Alice` for local dev only)
 
 Backward-compatible DID model additions in `v1`:
 - `POST /v1/dids` accepts optional fields:
@@ -39,26 +44,46 @@ Backward-compatible DID model additions in `v1`:
   - `capabilityDelegation`
 - Legacy clients that omit these fields remain supported; omitted arrays default to `[]`.
 
-Chain mode mutation responses (`POST /v1/dids`, `PATCH /v1/dids/{did}`, `POST /rotate-key`, `POST /deactivate`, `POST /recover`) include an additional `tx` object:
+Chain mode write behavior:
+- `POST /v1/dids`, `PATCH /v1/dids/{did}`, `POST /rotate-key`, `POST /deactivate`, and `POST /recover` are blocked in `RESOLVER_BACKEND=chain`.
+- Those routes return `400` and instruct callers to use tx-intent endpoints.
+- Wallet clients must request a tx intent, sign/submit the extrinsic, then poll tx status.
+
+Tx-intent response contract (`POST /v1/tx-intents/...`):
 
 ```json
 {
-  "document": { "id": "did:dtg:dev:alice" },
-  "history": [],
-  "tx": {
-    "state": "finalized",
-    "extrinsicHash": "0x...",
-    "blockHash": "0x...",
-    "blockNumber": 42,
-    "finalized": true,
-    "detail": null
-  }
+  "operation": "did.create",
+  "did": "did:dtg:dev:alice",
+  "signerAccount": "5F...",
+  "signerPayloadHex": "0x...",
+  "callDataHex": "0x...",
+  "nonce": 7,
+  "genesisHash": "0x...",
+  "specVersion": 1,
+  "transactionVersion": 1
 }
 ```
 
-`tx.state` values:
-- `finalized`: extrinsic finalized and state read at finalized head.
-- `reconciled`: finalization/submit path returned an ambiguous transient error, but finalized chain state shows the mutation already applied.
+Tx-status response contract (`GET /v1/tx-status/{extrinsicHash}`):
+- Optional query: `blockHash=0x...` to check a specific block.
+- Without `blockHash`, resolver scans recent finalized blocks.
+
+```json
+{
+  "extrinsicHash": "0x...",
+  "blockHash": "0x...",
+  "blockNumber": 42,
+  "included": true,
+  "finalized": true,
+  "status": "finalized"
+}
+```
+
+`status` values:
+- `not_found`
+- `in_block`
+- `finalized`
 
 ### DID Representation And Content Negotiation (`#20`)
 
@@ -199,6 +224,12 @@ Finality-gated OIDC behavior:
 - `GET /v1/dids/{did}`
 - `GET /v1/identifiers/{did}`
 - `GET /v1/dereference?didUrl={did-url}`
+- `POST /v1/tx-intents/dids`
+- `POST /v1/tx-intents/dids/{did}/update`
+- `POST /v1/tx-intents/dids/{did}/rotate-key`
+- `POST /v1/tx-intents/dids/{did}/deactivate`
+- `POST /v1/tx-intents/dids/{did}/recover`
+- `GET /v1/tx-status/{extrinsic_hash}`
 - `GET /v1/auth/authorize`
 - `POST /v1/auth/challenge`
 - `POST /v1/auth/verify`

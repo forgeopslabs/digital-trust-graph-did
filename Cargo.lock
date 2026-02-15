@@ -1650,6 +1650,7 @@ dependencies = [
  "chrono",
  "did-core",
  "hex",
+ "serde",
  "sp-core",
  "sp-runtime",
  "subxt",

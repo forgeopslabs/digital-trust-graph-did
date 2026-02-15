@@ -8,7 +8,7 @@ use did_api_types::{
 };
 use did_chain_client::{
     ChainClientConfig, ChainClientError, DidChainClient, DidDocumentInput, ServiceInput,
-    Sr25519PairSigner, TxReceipt, VerificationMethodInput,
+    Sr25519PairSigner, TxIntent, TxLookupStatus, TxReceipt, VerificationMethodInput,
 };
 use did_core::{CreateDidInput, DidError, DidEvent, DidRecord, KeyType, RecoverDidInput};
 use did_runtime::{DidRuntime, RuntimeDispatchError};
@@ -299,6 +299,159 @@ impl SubxtDidChainReader {
         client.replay_did_history_from_events(did, at_block).await
     }
 
+    async fn build_create_did_intent(
+        &self,
+        signer_account: &str,
+        input: DidDocumentInput,
+    ) -> Result<TxIntent, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client
+                .build_create_did_intent(signer_account, input.clone())
+                .await
+        };
+        match first {
+            Ok(intent) => Ok(intent),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.build_create_did_intent(signer_account, input).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn build_update_did_intent(
+        &self,
+        signer_account: &str,
+        input: DidDocumentInput,
+    ) -> Result<TxIntent, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client
+                .build_update_did_intent(signer_account, input.clone())
+                .await
+        };
+        match first {
+            Ok(intent) => Ok(intent),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.build_update_did_intent(signer_account, input).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn build_rotate_keys_intent(
+        &self,
+        signer_account: &str,
+        did: String,
+        verification_methods: Vec<VerificationMethodInput>,
+        authentication: Vec<String>,
+        assertion_method: Vec<String>,
+        actor: String,
+    ) -> Result<TxIntent, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client
+                .build_rotate_keys_intent(
+                    signer_account,
+                    did.clone(),
+                    verification_methods.clone(),
+                    authentication.clone(),
+                    assertion_method.clone(),
+                    actor.clone(),
+                )
+                .await
+        };
+        match first {
+            Ok(intent) => Ok(intent),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client
+                    .build_rotate_keys_intent(
+                        signer_account,
+                        did,
+                        verification_methods,
+                        authentication,
+                        assertion_method,
+                        actor,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn build_deactivate_did_intent(
+        &self,
+        signer_account: &str,
+        did: String,
+        actor: String,
+    ) -> Result<TxIntent, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client
+                .build_deactivate_did_intent(signer_account, did.clone(), actor.clone())
+                .await
+        };
+        match first {
+            Ok(intent) => Ok(intent),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client
+                    .build_deactivate_did_intent(signer_account, did, actor)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn build_recover_did_intent(
+        &self,
+        signer_account: &str,
+        input: DidDocumentInput,
+    ) -> Result<TxIntent, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client
+                .build_recover_did_intent(signer_account, input.clone())
+                .await
+        };
+        match first {
+            Ok(intent) => Ok(intent),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.build_recover_did_intent(signer_account, input).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn lookup_tx_status(
+        &self,
+        extrinsic_hash: &str,
+        block_hash: Option<&str>,
+    ) -> Result<TxLookupStatus, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client.lookup_tx_status(extrinsic_hash, block_hash).await
+        };
+        match first {
+            Ok(status) => Ok(status),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.lookup_tx_status(extrinsic_hash, block_hash).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn submit_create_did(
         &self,
         signer: &Sr25519PairSigner,
@@ -505,18 +658,177 @@ impl DidChainReader for SubxtDidChainReader {
 pub struct ChainResolverEngine {
     chain_reader: SubxtDidChainReader,
     cached_chain_resolver: CachedChainResolver<SubxtDidChainReader>,
-    signer: Sr25519PairSigner,
+    signer: Option<Sr25519PairSigner>,
 }
 
 impl ChainResolverEngine {
-    pub fn new(client: DidChainClient, signer: Sr25519PairSigner) -> Self {
+    pub fn new(client: DidChainClient) -> Self {
         let chain_reader = SubxtDidChainReader::new(client);
         let cached_chain_resolver = CachedChainResolver::new(chain_reader.clone());
         Self {
             chain_reader,
             cached_chain_resolver,
-            signer,
+            signer: None,
         }
+    }
+
+    pub fn with_signer(client: DidChainClient, signer: Sr25519PairSigner) -> Self {
+        let mut engine = Self::new(client);
+        engine.signer = Some(signer);
+        engine
+    }
+
+    fn signer_required(&self) -> Result<&Sr25519PairSigner, ResolverError> {
+        self.signer.as_ref().ok_or_else(|| {
+            ResolverError::Store(StoreError::Operation(
+                "chain signer is disabled; use wallet tx-intent flow".to_string(),
+            ))
+        })
+    }
+
+    pub async fn create_did_tx_intent(
+        &self,
+        signer_account: &str,
+        request: CreateDidRequest,
+    ) -> Result<TxIntent, ResolverError> {
+        let did = request.did.clone();
+        if self.chain_reader.record_at(&did, None).await?.is_some() {
+            return Err(ResolverError::Store(StoreError::AlreadyExists(did)));
+        }
+
+        let actor = request.actor.clone();
+        let planned_record = DidRecord::create(CreateDidInput {
+            did: request.did,
+            controller: request.controller,
+            controllers: request.controllers,
+            also_known_as: request.also_known_as,
+            verification_method: request.verification_method,
+            authentication: request.authentication,
+            assertion_method: request.assertion_method,
+            key_agreement: request.key_agreement,
+            capability_invocation: request.capability_invocation,
+            capability_delegation: request.capability_delegation,
+            service: request.service,
+            recovery_commitment: request.recovery_commitment,
+            actor,
+        })?;
+        let chain_input = document_to_chain_input(&planned_record.document, request.actor);
+        self.chain_reader
+            .build_create_did_intent(signer_account, chain_input)
+            .await
+            .map_err(ResolverError::from)
+    }
+
+    pub async fn update_did_tx_intent(
+        &self,
+        signer_account: &str,
+        did: &str,
+        request: UpdateDidRequest,
+    ) -> Result<TxIntent, ResolverError> {
+        let mut current = self.fetch_required_record(did).await?;
+        current.apply_update(request.patch, request.prev_version, request.actor.clone())?;
+        let chain_input = document_to_chain_input(&current.document, request.actor);
+        self.chain_reader
+            .build_update_did_intent(signer_account, chain_input)
+            .await
+            .map_err(ResolverError::from)
+    }
+
+    pub async fn rotate_key_tx_intent(
+        &self,
+        signer_account: &str,
+        did: &str,
+        request: RotateKeyRequest,
+    ) -> Result<TxIntent, ResolverError> {
+        let mut current = self.fetch_required_record(did).await?;
+        let actor = request.actor.clone();
+        current.rotate_key(
+            &request.previous_key_id,
+            request.replacement,
+            request.prev_version,
+            actor.clone(),
+        )?;
+
+        self.chain_reader
+            .build_rotate_keys_intent(
+                signer_account,
+                current.document.id.clone(),
+                map_verification_methods(&current.document.verification_method),
+                current.document.authentication.clone(),
+                current.document.assertion_method.clone(),
+                actor,
+            )
+            .await
+            .map_err(ResolverError::from)
+    }
+
+    pub async fn deactivate_did_tx_intent(
+        &self,
+        signer_account: &str,
+        did: &str,
+        request: DeactivateDidRequest,
+    ) -> Result<TxIntent, ResolverError> {
+        let mut current = self.fetch_required_record(did).await?;
+        current.deactivate(request.prev_version, request.actor.clone())?;
+        self.chain_reader
+            .build_deactivate_did_intent(signer_account, current.document.id.clone(), request.actor)
+            .await
+            .map_err(ResolverError::from)
+    }
+
+    pub async fn recover_did_tx_intent(
+        &self,
+        signer_account: &str,
+        did: &str,
+        request: RecoverDidRequest,
+    ) -> Result<TxIntent, ResolverError> {
+        let mut current = self.fetch_required_record(did).await?;
+        let RecoverDidRequest {
+            replacement_methods,
+            authentication,
+            assertion_method,
+            key_agreement,
+            capability_invocation,
+            capability_delegation,
+            also_known_as,
+            controller,
+            controllers,
+            prev_version,
+            recovery_proof,
+            actor,
+        } = request;
+
+        current.recover(RecoverDidInput {
+            replacement_methods,
+            authentication,
+            assertion_method,
+            key_agreement,
+            capability_invocation,
+            capability_delegation,
+            also_known_as,
+            controller,
+            controllers,
+            prev_version,
+            recovery_proof,
+            actor: actor.clone(),
+        })?;
+
+        let chain_input = document_to_chain_input(&current.document, actor);
+        self.chain_reader
+            .build_recover_did_intent(signer_account, chain_input)
+            .await
+            .map_err(ResolverError::from)
+    }
+
+    pub async fn tx_status(
+        &self,
+        extrinsic_hash: &str,
+        block_hash: Option<&str>,
+    ) -> Result<TxLookupStatus, ResolverError> {
+        self.chain_reader
+            .lookup_tx_status(extrinsic_hash, block_hash)
+            .await
+            .map_err(ResolverError::from)
     }
 
     pub async fn create_did(
@@ -546,10 +858,11 @@ impl ChainResolverEngine {
         })?;
         let expected_version = planned_record.document.version;
         let chain_input = document_to_chain_input(&planned_record.document, request.actor);
+        let signer = self.signer_required()?;
 
         match self
             .chain_reader
-            .submit_create_did(&self.signer, chain_input)
+            .submit_create_did(signer, chain_input)
             .await
         {
             Ok(receipt) => self.finish_mutation(&did, receipt).await,
@@ -570,9 +883,10 @@ impl ChainResolverEngine {
 
         let expected_version = current.document.version;
         let chain_input = document_to_chain_input(&current.document, request.actor);
+        let signer = self.signer_required()?;
         match self
             .chain_reader
-            .submit_update_did(&self.signer, chain_input)
+            .submit_update_did(signer, chain_input)
             .await
         {
             Ok(receipt) => self.finish_mutation(did, receipt).await,
@@ -599,10 +913,11 @@ impl ChainResolverEngine {
 
         let expected_version = current.document.version;
         let chain_did = current.document.id.clone();
+        let signer = self.signer_required()?;
         match self
             .chain_reader
             .submit_rotate_keys(
-                &self.signer,
+                signer,
                 chain_did,
                 map_verification_methods(&current.document.verification_method),
                 current.document.authentication.clone(),
@@ -627,10 +942,11 @@ impl ChainResolverEngine {
         let mut current = self.fetch_required_record(did).await?;
         current.deactivate(request.prev_version, request.actor.clone())?;
         let expected_version = current.document.version;
+        let signer = self.signer_required()?;
 
         match self
             .chain_reader
-            .submit_deactivate_did(&self.signer, current.document.id.clone(), request.actor)
+            .submit_deactivate_did(signer, current.document.id.clone(), request.actor)
             .await
         {
             Ok(receipt) => self.finish_mutation(did, receipt).await,
@@ -678,9 +994,10 @@ impl ChainResolverEngine {
         })?;
         let expected_version = current.document.version;
         let chain_input = document_to_chain_input(&current.document, actor);
+        let signer = self.signer_required()?;
         match self
             .chain_reader
-            .submit_recover_did(&self.signer, chain_input)
+            .submit_recover_did(signer, chain_input)
             .await
         {
             Ok(receipt) => self.finish_mutation(did, receipt).await,

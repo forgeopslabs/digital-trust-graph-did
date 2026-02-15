@@ -750,6 +750,24 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/dids/{did}", get(proxy_resolve_did))
         .route("/v1/identifiers/{did}", get(proxy_resolve_identifier))
         .route("/v1/dereference", get(proxy_dereference))
+        .route("/v1/tx-intents/dids", post(proxy_create_did_tx_intent))
+        .route(
+            "/v1/tx-intents/dids/{did}/update",
+            post(proxy_update_did_tx_intent),
+        )
+        .route(
+            "/v1/tx-intents/dids/{did}/rotate-key",
+            post(proxy_rotate_key_tx_intent),
+        )
+        .route(
+            "/v1/tx-intents/dids/{did}/deactivate",
+            post(proxy_deactivate_did_tx_intent),
+        )
+        .route(
+            "/v1/tx-intents/dids/{did}/recover",
+            post(proxy_recover_did_tx_intent),
+        )
+        .route("/v1/tx-status/{extrinsic_hash}", get(proxy_tx_status))
         .route("/v1/auth/authorize", get(proxy_authorize))
         .route("/v1/auth/challenge", post(proxy_challenge))
         .route("/v1/auth/verify", post(proxy_verify))
@@ -853,6 +871,131 @@ async fn proxy_dereference(
         format!("{}/v1/dereference", state.resolver_base_url)
     };
 
+    proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_create_did_tx_intent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let did = payload
+        .get("did")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_did_create_intent",
+            &headers,
+            None,
+            did.as_deref(),
+        )
+        .await?;
+
+    let endpoint = format!("{}/v1/tx-intents/dids", state.resolver_base_url);
+    proxy_upstream(&state, "resolver", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_update_did_tx_intent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(did): Path<String>,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_did_update_intent", &headers, None, Some(&did))
+        .await?;
+
+    let endpoint = format!("{}/v1/tx-intents/dids/{did}/update", state.resolver_base_url);
+    proxy_upstream(&state, "resolver", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_rotate_key_tx_intent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(did): Path<String>,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_did_rotate_intent", &headers, None, Some(&did))
+        .await?;
+
+    let endpoint = format!(
+        "{}/v1/tx-intents/dids/{did}/rotate-key",
+        state.resolver_base_url
+    );
+    proxy_upstream(&state, "resolver", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_deactivate_did_tx_intent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(did): Path<String>,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_did_deactivate_intent", &headers, None, Some(&did))
+        .await?;
+
+    let endpoint = format!(
+        "{}/v1/tx-intents/dids/{did}/deactivate",
+        state.resolver_base_url
+    );
+    proxy_upstream(&state, "resolver", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_recover_did_tx_intent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(did): Path<String>,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_did_recover_intent", &headers, None, Some(&did))
+        .await?;
+
+    let endpoint = format!("{}/v1/tx-intents/dids/{did}/recover", state.resolver_base_url);
+    proxy_upstream(&state, "resolver", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_tx_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(extrinsic_hash): Path<String>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_tx_status", &headers, None, None)
+        .await?;
+    let endpoint = if let Some(query) = uri.query() {
+        format!(
+            "{}/v1/tx-status/{}?{}",
+            state.resolver_base_url, extrinsic_hash, query
+        )
+    } else {
+        format!("{}/v1/tx-status/{}", state.resolver_base_url, extrinsic_hash)
+    };
     proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
 }
 

@@ -13,11 +13,11 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, ErrorResponse, RecoverDidRequest, RotateKeyRequest,
     UpdateDidRequest,
 };
-use did_chain_client::{ChainClientConfig, ChainClientError, DidChainClient, Sr25519PairSigner};
+use did_chain_client::{ChainClientConfig, ChainClientError, DidChainClient};
 use did_core::validate_did;
 use did_resolver::{
-    ChainResolverEngine, InMemoryDidStore, MutationResult, ResolverEngine, ResolverError,
-    RuntimeResolverEngine, StoreError,
+    ChainResolverEngine, InMemoryDidStore, ResolverEngine, ResolverError, RuntimeResolverEngine,
+    StoreError,
 };
 use did_runtime::{DidRuntime, RuntimeErrorCode};
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,20 @@ struct BlockQuery {
     at_block: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TxIntentRequest<T> {
+    signer_account: String,
+    #[serde(flatten)]
+    request: T,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TxStatusQuery {
+    block_hash: Option<String>,
+}
+
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
@@ -151,16 +165,13 @@ async fn main() {
         "chain" => {
             let ws_url =
                 std::env::var("CHAIN_WS_URL").unwrap_or_else(|_| "ws://127.0.0.1:9944".into());
-            let signer_uri =
-                std::env::var("CHAIN_SIGNER_URI").unwrap_or_else(|_| "//Alice".to_string());
             let chain_client = DidChainClient::connect(ChainClientConfig {
                 ws_url,
                 ..ChainClientConfig::default()
             })
             .await
             .expect("connect did chain client");
-            let signer = Sr25519PairSigner::from_uri(&signer_uri).expect("load chain signer URI");
-            ResolverBackend::Chain(Box::new(ChainResolverEngine::new(chain_client, signer)))
+            ResolverBackend::Chain(Box::new(ChainResolverEngine::new(chain_client)))
         }
         _ => ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
     };
@@ -223,6 +234,18 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/dids/{did}/rotate-key", post(rotate_key))
         .route("/v1/dids/{did}/deactivate", post(deactivate_did))
         .route("/v1/dids/{did}/recover", post(recover_did))
+        .route("/v1/tx-intents/dids", post(create_did_tx_intent))
+        .route("/v1/tx-intents/dids/{did}/update", post(update_did_tx_intent))
+        .route(
+            "/v1/tx-intents/dids/{did}/rotate-key",
+            post(rotate_key_tx_intent),
+        )
+        .route(
+            "/v1/tx-intents/dids/{did}/deactivate",
+            post(deactivate_did_tx_intent),
+        )
+        .route("/v1/tx-intents/dids/{did}/recover", post(recover_did_tx_intent))
+        .route("/v1/tx-status/{extrinsicHash}", get(get_tx_status))
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
         .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
@@ -344,9 +367,10 @@ async fn create_did(
             )
         }
         ResolverBackend::Chain(engine) => {
-            let mutation = engine.create_did(request).await.map_err(ApiError::from)?;
-            log_chain_mutation("create", &mutation);
-            (mutation.record, Some(mutation.tx))
+            let _ = engine;
+            return Err(ApiError::BadRequest(
+                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids".to_string(),
+            ));
         }
     };
 
@@ -830,12 +854,10 @@ async fn update_did(
             )
         }
         ResolverBackend::Chain(engine) => {
-            let mutation = engine
-                .update_did(&did, request)
-                .await
-                .map_err(ApiError::from)?;
-            log_chain_mutation("update", &mutation);
-            (mutation.record, Some(mutation.tx))
+            let _ = engine;
+            return Err(ApiError::BadRequest(format!(
+                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids/{did}/update"
+            )));
         }
     };
 
@@ -868,12 +890,10 @@ async fn rotate_key(
             )
         }
         ResolverBackend::Chain(engine) => {
-            let mutation = engine
-                .rotate_key(&did, request)
-                .await
-                .map_err(ApiError::from)?;
-            log_chain_mutation("rotate-key", &mutation);
-            (mutation.record, Some(mutation.tx))
+            let _ = engine;
+            return Err(ApiError::BadRequest(format!(
+                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids/{did}/rotate-key"
+            )));
         }
     };
 
@@ -906,12 +926,10 @@ async fn deactivate_did(
             )
         }
         ResolverBackend::Chain(engine) => {
-            let mutation = engine
-                .deactivate(&did, request)
-                .await
-                .map_err(ApiError::from)?;
-            log_chain_mutation("deactivate", &mutation);
-            (mutation.record, Some(mutation.tx))
+            let _ = engine;
+            return Err(ApiError::BadRequest(format!(
+                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids/{did}/deactivate"
+            )));
         }
     };
 
@@ -944,16 +962,100 @@ async fn recover_did(
             )
         }
         ResolverBackend::Chain(engine) => {
-            let mutation = engine
-                .recover(&did, request)
-                .await
-                .map_err(ApiError::from)?;
-            log_chain_mutation("recover", &mutation);
-            (mutation.record, Some(mutation.tx))
+            let _ = engine;
+            return Err(ApiError::BadRequest(format!(
+                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids/{did}/recover"
+            )));
         }
     };
 
     Ok(Json(mutation_response(record, tx_status)))
+}
+
+async fn create_did_tx_intent(
+    State(state): State<AppState>,
+    Json(payload): Json<TxIntentRequest<CreateDidRequest>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let chain = require_chain_backend(&state.backend)?;
+    let intent = chain
+        .create_did_tx_intent(&payload.signer_account, payload.request)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(json!(intent)))
+}
+
+async fn update_did_tx_intent(
+    State(state): State<AppState>,
+    Path(did): Path<String>,
+    Json(payload): Json<TxIntentRequest<UpdateDidRequest>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let chain = require_chain_backend(&state.backend)?;
+    let intent = chain
+        .update_did_tx_intent(&payload.signer_account, &did, payload.request)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(json!(intent)))
+}
+
+async fn rotate_key_tx_intent(
+    State(state): State<AppState>,
+    Path(did): Path<String>,
+    Json(payload): Json<TxIntentRequest<RotateKeyRequest>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let chain = require_chain_backend(&state.backend)?;
+    let intent = chain
+        .rotate_key_tx_intent(&payload.signer_account, &did, payload.request)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(json!(intent)))
+}
+
+async fn deactivate_did_tx_intent(
+    State(state): State<AppState>,
+    Path(did): Path<String>,
+    Json(payload): Json<TxIntentRequest<DeactivateDidRequest>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let chain = require_chain_backend(&state.backend)?;
+    let intent = chain
+        .deactivate_did_tx_intent(&payload.signer_account, &did, payload.request)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(json!(intent)))
+}
+
+async fn recover_did_tx_intent(
+    State(state): State<AppState>,
+    Path(did): Path<String>,
+    Json(payload): Json<TxIntentRequest<RecoverDidRequest>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let chain = require_chain_backend(&state.backend)?;
+    let intent = chain
+        .recover_did_tx_intent(&payload.signer_account, &did, payload.request)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(json!(intent)))
+}
+
+async fn get_tx_status(
+    State(state): State<AppState>,
+    Path(extrinsic_hash): Path<String>,
+    Query(query): Query<TxStatusQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let chain = require_chain_backend(&state.backend)?;
+    let status = chain
+        .tx_status(&extrinsic_hash, query.block_hash.as_deref())
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(json!(status)))
+}
+
+fn require_chain_backend(backend: &ResolverBackend) -> Result<&ChainResolverEngine, ApiError> {
+    match backend {
+        ResolverBackend::Chain(engine) => Ok(engine),
+        _ => Err(ApiError::BadRequest(
+            "tx intents are supported only when RESOLVER_BACKEND=chain".to_string(),
+        )),
+    }
 }
 
 fn mutation_response(
@@ -967,26 +1069,33 @@ fn mutation_response(
     payload
 }
 
-fn log_chain_mutation(operation: &str, mutation: &MutationResult) {
-    info!(
-        operation,
-        did = %mutation.record.document.id,
-        version = mutation.record.document.version,
-        tx_state = %mutation.tx.state,
-        tx_extrinsic_hash = ?mutation.tx.extrinsic_hash,
-        tx_block_hash = ?mutation.tx.block_hash,
-        tx_block_number = ?mutation.tx.block_number,
-        tx_detail = ?mutation.tx.detail,
-        "chain did mutation applied"
-    );
-}
-
 fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
     match (method.as_str(), path) {
         (_, "/healthz") | (_, "/readyz") => None,
         ("POST", "/v1/dids") => Some("did_create"),
         ("PATCH", value) if value.starts_with("/v1/dids/") && !value.ends_with("/history") => {
             Some("did_update")
+        }
+        ("POST", "/v1/tx-intents/dids") => Some("did_create_intent"),
+        ("POST", value)
+            if value.starts_with("/v1/tx-intents/dids/") && value.ends_with("/update") =>
+        {
+            Some("did_update_intent")
+        }
+        ("POST", value)
+            if value.starts_with("/v1/tx-intents/dids/") && value.ends_with("/rotate-key") =>
+        {
+            Some("did_rotate_key_intent")
+        }
+        ("POST", value)
+            if value.starts_with("/v1/tx-intents/dids/") && value.ends_with("/deactivate") =>
+        {
+            Some("did_deactivate_intent")
+        }
+        ("POST", value)
+            if value.starts_with("/v1/tx-intents/dids/") && value.ends_with("/recover") =>
+        {
+            Some("did_recover_intent")
         }
         ("POST", value) if value.ends_with("/rotate-key") => Some("did_rotate_key"),
         ("POST", value) if value.ends_with("/deactivate") => Some("did_deactivate"),
@@ -1184,6 +1293,14 @@ mod tests {
         ));
         let response = ApiError::from(error).into_response();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn tx_intent_requires_chain_backend() {
+        let backend = ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default()));
+        let error = require_chain_backend(&backend).expect_err("non-chain backend should fail");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

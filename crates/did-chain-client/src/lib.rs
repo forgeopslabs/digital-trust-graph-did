@@ -4,6 +4,7 @@ use chrono::Utc;
 use did_core::{
     DidAction, DidDocument, DidEvent, DidRecord, KeyType, ServiceEndpoint, VerificationMethod,
 };
+use serde::{Deserialize, Serialize};
 use sp_core::crypto::{AccountId32 as SpAccountId32, Ss58Codec};
 use sp_core::{Pair as _, sr25519};
 use sp_runtime::{
@@ -118,6 +119,31 @@ pub struct TxReceipt {
     pub block_hash: String,
     pub block_number: u32,
     pub finalized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TxIntent {
+    pub operation: String,
+    pub did: String,
+    pub signer_account: String,
+    pub signer_payload_hex: String,
+    pub call_data_hex: String,
+    pub nonce: u64,
+    pub genesis_hash: String,
+    pub spec_version: u32,
+    pub transaction_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TxLookupStatus {
+    pub extrinsic_hash: String,
+    pub block_hash: Option<String>,
+    pub block_number: Option<u32>,
+    pub included: bool,
+    pub finalized: bool,
+    pub status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -438,6 +464,127 @@ impl DidChainClient {
         Ok(Some(map_changed_events(&events)))
     }
 
+    pub async fn build_create_did_intent(
+        &self,
+        signer_account: &str,
+        input: DidDocumentInput,
+    ) -> Result<TxIntent, ChainClientError> {
+        let tx = parachain::tx().did().create_did(
+            input.did.clone().into_bytes(),
+            convert_methods(input.verification_methods),
+            convert_strings(input.authentication),
+            convert_strings(input.assertion_method),
+            convert_services(input.services),
+            input.actor.into_bytes(),
+        );
+        self.build_tx_intent("did.create", &input.did, signer_account, &tx)
+            .await
+    }
+
+    pub async fn build_update_did_intent(
+        &self,
+        signer_account: &str,
+        input: DidDocumentInput,
+    ) -> Result<TxIntent, ChainClientError> {
+        let tx = parachain::tx().did().update_did(
+            input.did.clone().into_bytes(),
+            convert_methods(input.verification_methods),
+            convert_strings(input.authentication),
+            convert_strings(input.assertion_method),
+            convert_services(input.services),
+            input.actor.into_bytes(),
+        );
+        self.build_tx_intent("did.update", &input.did, signer_account, &tx)
+            .await
+    }
+
+    pub async fn build_rotate_keys_intent(
+        &self,
+        signer_account: &str,
+        did: String,
+        verification_methods: Vec<VerificationMethodInput>,
+        authentication: Vec<String>,
+        assertion_method: Vec<String>,
+        actor: String,
+    ) -> Result<TxIntent, ChainClientError> {
+        let tx = parachain::tx().did().rotate_keys(
+            did.clone().into_bytes(),
+            convert_methods(verification_methods),
+            convert_strings(authentication),
+            convert_strings(assertion_method),
+            actor.into_bytes(),
+        );
+        self.build_tx_intent("did.rotate_keys", &did, signer_account, &tx)
+            .await
+    }
+
+    pub async fn build_deactivate_did_intent(
+        &self,
+        signer_account: &str,
+        did: String,
+        actor: String,
+    ) -> Result<TxIntent, ChainClientError> {
+        let tx = parachain::tx()
+            .did()
+            .deactivate_did(did.clone().into_bytes(), actor.into_bytes());
+        self.build_tx_intent("did.deactivate", &did, signer_account, &tx)
+            .await
+    }
+
+    pub async fn build_recover_did_intent(
+        &self,
+        signer_account: &str,
+        input: DidDocumentInput,
+    ) -> Result<TxIntent, ChainClientError> {
+        let tx = parachain::tx().did().recover_did(
+            input.did.clone().into_bytes(),
+            convert_methods(input.verification_methods),
+            convert_strings(input.authentication),
+            convert_strings(input.assertion_method),
+            convert_services(input.services),
+            input.actor.into_bytes(),
+        );
+        self.build_tx_intent("did.recover", &input.did, signer_account, &tx)
+            .await
+    }
+
+    pub async fn lookup_tx_status(
+        &self,
+        extrinsic_hash: &str,
+        block_hash: Option<&str>,
+    ) -> Result<TxLookupStatus, ChainClientError> {
+        let normalized_extrinsic_hash = normalize_hex_hash(extrinsic_hash)?;
+        if let Some(block_hash) = block_hash {
+            let hash = parse_h256_hex(block_hash)?;
+            return self
+                .lookup_tx_status_in_block(normalized_extrinsic_hash, hash)
+                .await;
+        }
+
+        let finalized_block = self.finalized_block_number().await?;
+        let start = finalized_block.saturating_sub(127);
+        for block_number in (start..=finalized_block).rev() {
+            let Some(hash) = self.block_hash(block_number).await? else {
+                continue;
+            };
+            let status = self
+                .lookup_tx_status_in_block(normalized_extrinsic_hash.clone(), hash)
+                .await?;
+            if status.included {
+                return Ok(status);
+            }
+        }
+
+        Ok(TxLookupStatus {
+            extrinsic_hash: normalized_extrinsic_hash,
+            block_hash: None,
+            block_number: None,
+            included: false,
+            finalized: false,
+            status: "not_found".to_string(),
+        })
+    }
+
     pub async fn submit_create_did<S>(
         &self,
         signer: &S,
@@ -647,6 +794,92 @@ impl DidChainClient {
         Err(ChainClientError::Rpc(
             "unreachable retry state while submitting transaction".to_string(),
         ))
+    }
+
+    async fn build_tx_intent<Call>(
+        &self,
+        operation: &str,
+        did: &str,
+        signer_account: &str,
+        tx: &Call,
+    ) -> Result<TxIntent, ChainClientError>
+    where
+        Call: Payload,
+    {
+        let account = parse_subxt_account_id(signer_account)?;
+        let nonce = timeout(
+            self.config.request_timeout,
+            self.client.tx().account_nonce(&account),
+        )
+        .await
+        .map_err(|_| ChainClientError::RequestTimeout)?
+        .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+
+        let partial = timeout(
+            self.config.request_timeout,
+            self.client.tx().create_partial(tx, &account, Default::default()),
+        )
+        .await
+        .map_err(|_| ChainClientError::RequestTimeout)?
+        .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+        let signer_payload_hex = to_hex_hash(partial.signer_payload());
+        let call_data_hex = to_hex_hash(partial.call_data());
+
+        let runtime_version = self.client.runtime_version();
+        Ok(TxIntent {
+            operation: operation.to_string(),
+            did: did.to_string(),
+            signer_account: signer_account.to_string(),
+            signer_payload_hex,
+            call_data_hex,
+            nonce,
+            genesis_hash: to_hex_hash(self.client.genesis_hash()),
+            spec_version: runtime_version.spec_version,
+            transaction_version: runtime_version.transaction_version,
+        })
+    }
+
+    async fn lookup_tx_status_in_block(
+        &self,
+        extrinsic_hash: String,
+        block_hash: H256,
+    ) -> Result<TxLookupStatus, ChainClientError> {
+        let block = self
+            .client
+            .blocks()
+            .at(block_hash)
+            .await
+            .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+        let block_number_u64: u64 = block.number().into();
+        let block_number = u32::try_from(block_number_u64)
+            .map_err(|error| ChainClientError::InvalidData(error.to_string()))?;
+
+        let block_extrinsics = block
+            .extrinsics()
+            .await
+            .map_err(|error| ChainClientError::Rpc(error.to_string()))?;
+        let included = block_extrinsics
+            .iter()
+            .any(|candidate| to_hex_hash(candidate.hash()) == extrinsic_hash);
+
+        let finalized_hash = self.block_hash(block_number).await?;
+        let finalized = finalized_hash == Some(block_hash);
+        let status = if included && finalized {
+            "finalized"
+        } else if included {
+            "in_block"
+        } else {
+            "not_found"
+        };
+
+        Ok(TxLookupStatus {
+            extrinsic_hash,
+            block_hash: Some(to_hex_hash(block_hash)),
+            block_number: Some(block_number),
+            included,
+            finalized,
+            status: status.to_string(),
+        })
     }
 
     async fn block_hash(&self, block_number: u32) -> Result<Option<H256>, ChainClientError> {
@@ -1011,6 +1244,33 @@ fn to_hex_hash(hash: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(hash.as_ref()))
 }
 
+fn normalize_hex_hash(value: &str) -> Result<String, ChainClientError> {
+    let parsed = parse_h256_hex(value)?;
+    Ok(to_hex_hash(parsed))
+}
+
+fn parse_h256_hex(value: &str) -> Result<H256, ChainClientError> {
+    let normalized = value.trim().trim_start_matches("0x");
+    let bytes = hex::decode(normalized)
+        .map_err(|error| ChainClientError::InvalidData(format!("invalid hex hash: {error}")))?;
+    if bytes.len() != 32 {
+        return Err(ChainClientError::InvalidData(format!(
+            "invalid hash length: expected 32 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let mut output = [0u8; 32];
+    output.copy_from_slice(&bytes);
+    Ok(H256(output))
+}
+
+fn parse_subxt_account_id(value: &str) -> Result<SubxtAccountId32, ChainClientError> {
+    let account = SpAccountId32::from_ss58check(value).map_err(|error| {
+        ChainClientError::InvalidData(format!("invalid signer account SS58: {error}"))
+    })?;
+    Ok(SubxtAccountId32(account.into()))
+}
+
 fn timestamp_from_unix_millis(value: u64) -> chrono::DateTime<Utc> {
     let millis = i64::try_from(value).unwrap_or(i64::MAX);
     chrono::DateTime::<Utc>::from_timestamp_millis(millis).unwrap_or_else(Utc::now)
@@ -1020,6 +1280,7 @@ fn timestamp_from_unix_millis(value: u64) -> chrono::DateTime<Utc> {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use subxt::ext::codec::Encode;
 
     fn lifecycle_input(did: &str, method_id: &str, public_key_multibase: &str) -> DidDocumentInput {
         DidDocumentInput {
@@ -1089,6 +1350,31 @@ mod tests {
     fn signer_from_invalid_uri_returns_invalid_data_error() {
         let error = Sr25519PairSigner::from_uri("not-a-valid-uri").expect_err("invalid signer URI");
         assert!(matches!(error, ChainClientError::InvalidData(_)));
+    }
+
+    #[test]
+    fn hash_and_account_parsers_validate_input() {
+        assert!(parse_h256_hex("0x1234").is_err());
+        let normalized = normalize_hex_hash(
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .expect("normalize hex hash");
+        assert_eq!(
+            normalized,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+
+        let invalid_account = parse_subxt_account_id("not-an-ss58-account");
+        assert!(matches!(invalid_account, Err(ChainClientError::InvalidData(_))));
+    }
+
+    #[test]
+    fn decode_controller_accounts_maps_to_did_pkh_identifiers() {
+        let encoded = vec![SubxtAccountId32([1u8; 32])].encode();
+        let controllers =
+            decode_controller_accounts(Some(encoded)).expect("decode controller accounts");
+        assert_eq!(controllers.len(), 1);
+        assert!(controllers[0].starts_with("did:pkh:polkadot:"));
     }
 
     #[tokio::test]
