@@ -36,6 +36,8 @@ load_profile() {
   local env_chain_preset="${CHAIN_PRESET-}"
   local env_dev_block_time_ms="${DEV_BLOCK_TIME_MS-}"
   local env_omni_dev_runtime_features="${OMNI_DEV_RUNTIME_FEATURES-}"
+  local env_state_pruning="${STATE_PRUNING-}"
+  local env_blocks_pruning="${BLOCKS_PRUNING-}"
 
   if [ ! -f "${PROFILE_PATH}" ]; then
     echo "profile not found: ${PROFILE_PATH}" >&2
@@ -56,6 +58,10 @@ load_profile() {
   CHAIN_PRESET="${CHAIN_PRESET:-development}"
   DEV_BLOCK_TIME_MS="${DEV_BLOCK_TIME_MS:-1000}"
   OMNI_DEV_RUNTIME_FEATURES="${OMNI_DEV_RUNTIME_FEATURES:-omni-dev-relaxed-consensus}"
+  # Event-sourced resolver reconstruction requires old block state availability.
+  # Default local devnet to archive pruning; override with env vars if needed.
+  STATE_PRUNING="${STATE_PRUNING:-archive}"
+  BLOCKS_PRUNING="${BLOCKS_PRUNING:-archive}"
   RPC_URL="http://127.0.0.1:${RPC_PORT}"
 
   # Zombienet settings.
@@ -80,6 +86,8 @@ load_profile() {
   if [ -n "${env_omni_dev_runtime_features}" ]; then
     OMNI_DEV_RUNTIME_FEATURES="${env_omni_dev_runtime_features}"
   fi
+  if [ -n "${env_state_pruning}" ]; then STATE_PRUNING="${env_state_pruning}"; fi
+  if [ -n "${env_blocks_pruning}" ]; then BLOCKS_PRUNING="${env_blocks_pruning}"; fi
 
   RPC_URL="http://127.0.0.1:${RPC_PORT}"
 }
@@ -224,6 +232,8 @@ start_omni_dev() {
     "--chain" "${CHAIN_SPEC_FILE}"
     "--dev"
     "--dev-block-time" "${DEV_BLOCK_TIME_MS}"
+    "--state-pruning" "${STATE_PRUNING}"
+    "--blocks-pruning" "${BLOCKS_PRUNING}"
     "--rpc-port" "${RPC_PORT}"
   )
 
@@ -240,7 +250,7 @@ start_omni_dev() {
     return 1
   fi
 
-  echo "devnet '${PROFILE}' started (backend=${DEVNET_BACKEND}, pid $(cat "${PID_FILE}"), rpc ${RPC_URL})"
+  echo "devnet '${PROFILE}' started (backend=${DEVNET_BACKEND}, pid $(cat "${PID_FILE}"), rpc ${RPC_URL}, state_pruning=${STATE_PRUNING}, blocks_pruning=${BLOCKS_PRUNING})"
 }
 
 start_cargo_node() {
@@ -271,6 +281,8 @@ start_cargo_node() {
 
   local args=(
     "--dev"
+    "--state-pruning" "${STATE_PRUNING}"
+    "--blocks-pruning" "${BLOCKS_PRUNING}"
     "--rpc-port" "${RPC_PORT}"
   )
   local relay_chain_for_cargo="${CARGO_NODE_RELAY_CHAIN:-${RELAY_CHAIN_ID}}"
@@ -294,7 +306,7 @@ start_cargo_node() {
     return 1
   fi
 
-  echo "devnet '${PROFILE}' started (backend=${DEVNET_BACKEND}, pid $(cat "${PID_FILE}"), rpc ${RPC_URL})"
+  echo "devnet '${PROFILE}' started (backend=${DEVNET_BACKEND}, pid $(cat "${PID_FILE}"), rpc ${RPC_URL}, state_pruning=${STATE_PRUNING}, blocks_pruning=${BLOCKS_PRUNING})"
 }
 
 stop_omni_dev() {

@@ -166,6 +166,19 @@ In `omni-dev`, runtime Wasm is built with `omni-dev-relaxed-consensus` by defaul
 DEVNET_BACKEND=omni-dev OMNI_DEV_RUNTIME_FEATURES= ./scripts/run_local_devnet.sh start dev
 ```
 
+By default, local fallback backends start with archive pruning:
+- `STATE_PRUNING=archive`
+- `BLOCKS_PRUNING=archive`
+
+This is required for resolver event-replay reconstruction from historical finalized blocks. Override explicitly only if you do not need replay/history reads:
+
+```bash
+DEVNET_BACKEND=omni-dev \
+STATE_PRUNING=archive \
+BLOCKS_PRUNING=archive \
+./scripts/run_local_devnet.sh start dev
+```
+
 To run CI-safe fallback mode that compiles and starts `parachain-template-node` directly:
 
 ```bash
@@ -198,6 +211,10 @@ Outputs:
 
 Install the missing dependency reported by the script.
 
+If startup reports `missing required command: polkadot`:
+- `zombienet` backend requires a relay-chain `polkadot` binary on `PATH`.
+- Use `DEVNET_BACKEND=omni-dev` as fallback until `polkadot` is installed.
+
 ### Runtime Wasm artifact not found
 
 - Re-run bootstrap and inspect build output.
@@ -215,3 +232,20 @@ Install the missing dependency reported by the script.
 - Inspect `.local/devnet/<profile>.log`.
 - Confirm the selected backend in `chain/config/<profile>.env`.
 - Verify relay and parachain RPC ports in the profile config are free.
+
+### Resolver chain mode returns `UnknownBlock: State already discarded`
+
+- Cause: chain node pruned historical state, but resolver chain mode replays historical events/state.
+- Fix: restart local chain with archive pruning:
+
+```bash
+DEVNET_BACKEND=omni-dev \
+STATE_PRUNING=archive \
+BLOCKS_PRUNING=archive \
+./scripts/run_local_devnet.sh reset dev
+
+DEVNET_BACKEND=omni-dev \
+STATE_PRUNING=archive \
+BLOCKS_PRUNING=archive \
+./scripts/run_local_devnet.sh start dev
+```

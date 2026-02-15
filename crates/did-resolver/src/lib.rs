@@ -7,8 +7,8 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, RecoverDidRequest, RotateKeyRequest, UpdateDidRequest,
 };
 use did_chain_client::{
-    ChainClientError, DidChainClient, DidDocumentInput, ServiceInput, Sr25519PairSigner, TxReceipt,
-    VerificationMethodInput,
+    ChainClientConfig, ChainClientError, DidChainClient, DidDocumentInput, ServiceInput,
+    Sr25519PairSigner, TxReceipt, VerificationMethodInput,
 };
 use did_core::{CreateDidInput, DidError, DidEvent, DidRecord, KeyType, RecoverDidInput};
 use did_runtime::{DidRuntime, RuntimeDispatchError};
@@ -258,12 +258,170 @@ impl DidChainReader for DidRuntimeReader {
 
 #[derive(Clone)]
 pub struct SubxtDidChainReader {
-    client: DidChainClient,
+    client: Arc<RwLock<DidChainClient>>,
+    client_config: ChainClientConfig,
 }
 
 impl SubxtDidChainReader {
     pub fn new(client: DidChainClient) -> Self {
-        Self { client }
+        Self {
+            client_config: client.config().clone(),
+            client: Arc::new(RwLock::new(client)),
+        }
+    }
+
+    async fn reconnect(&self) -> Result<(), ChainClientError> {
+        let mut client = self.client.write().await;
+        *client = DidChainClient::connect(self.client_config.clone()).await?;
+        Ok(())
+    }
+
+    async fn finalized_block_number_raw(&self) -> Result<u32, ChainClientError> {
+        let client = self.client.read().await;
+        client.finalized_block_number().await
+    }
+
+    async fn replay_record_raw(
+        &self,
+        did: &str,
+        at_block: Option<u32>,
+    ) -> Result<Option<DidRecord>, ChainClientError> {
+        let client = self.client.read().await;
+        client.replay_did_record_from_events(did, at_block).await
+    }
+
+    async fn replay_history_raw(
+        &self,
+        did: &str,
+        at_block: Option<u32>,
+    ) -> Result<Option<Vec<DidEvent>>, ChainClientError> {
+        let client = self.client.read().await;
+        client.replay_did_history_from_events(did, at_block).await
+    }
+
+    async fn submit_create_did(
+        &self,
+        signer: &Sr25519PairSigner,
+        input: DidDocumentInput,
+    ) -> Result<TxReceipt, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client.submit_create_did(signer, input.clone()).await
+        };
+        match first {
+            Ok(receipt) => Ok(receipt),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.submit_create_did(signer, input).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn submit_update_did(
+        &self,
+        signer: &Sr25519PairSigner,
+        input: DidDocumentInput,
+    ) -> Result<TxReceipt, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client.submit_update_did(signer, input.clone()).await
+        };
+        match first {
+            Ok(receipt) => Ok(receipt),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.submit_update_did(signer, input).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn submit_rotate_keys(
+        &self,
+        signer: &Sr25519PairSigner,
+        did: String,
+        verification_methods: Vec<VerificationMethodInput>,
+        authentication: Vec<String>,
+        assertion_method: Vec<String>,
+        actor: String,
+    ) -> Result<TxReceipt, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client
+                .submit_rotate_keys(
+                    signer,
+                    did.clone(),
+                    verification_methods.clone(),
+                    authentication.clone(),
+                    assertion_method.clone(),
+                    actor.clone(),
+                )
+                .await
+        };
+        match first {
+            Ok(receipt) => Ok(receipt),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client
+                    .submit_rotate_keys(
+                        signer,
+                        did,
+                        verification_methods,
+                        authentication,
+                        assertion_method,
+                        actor,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn submit_deactivate_did(
+        &self,
+        signer: &Sr25519PairSigner,
+        did: String,
+        actor: String,
+    ) -> Result<TxReceipt, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client
+                .submit_deactivate_did(signer, did.clone(), actor.clone())
+                .await
+        };
+        match first {
+            Ok(receipt) => Ok(receipt),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.submit_deactivate_did(signer, did, actor).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn submit_recover_did(
+        &self,
+        signer: &Sr25519PairSigner,
+        input: DidDocumentInput,
+    ) -> Result<TxReceipt, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client.submit_recover_did(signer, input.clone()).await
+        };
+        match first {
+            Ok(receipt) => Ok(receipt),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.submit_recover_did(signer, input).await
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -283,11 +441,19 @@ fn map_chain_store_error(error: ChainClientError) -> StoreError {
 #[async_trait]
 impl DidChainReader for SubxtDidChainReader {
     async fn finalized_block_number(&self) -> Result<u64, StoreError> {
-        self.client
-            .finalized_block_number()
-            .await
-            .map(u64::from)
-            .map_err(|error| StoreError::Operation(error.to_string()))
+        let first = self.finalized_block_number_raw().await;
+        let finalized = match first {
+            Ok(value) => value,
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await.map_err(map_chain_store_error)?;
+                self.finalized_block_number_raw()
+                    .await
+                    .map_err(map_chain_store_error)?
+            }
+            Err(error) => return Err(map_chain_store_error(error)),
+        };
+
+        Ok(u64::from(finalized))
     }
 
     async fn record_at(
@@ -299,11 +465,17 @@ impl DidChainReader for SubxtDidChainReader {
             .map(u32::try_from)
             .transpose()
             .map_err(|error| StoreError::InvalidQuery(error.to_string()))?;
-
-        self.client
-            .replay_did_record_from_events(did, at_block)
-            .await
-            .map_err(map_chain_store_error)
+        let first = self.replay_record_raw(did, at_block).await;
+        match first {
+            Ok(record) => Ok(record),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await.map_err(map_chain_store_error)?;
+                self.replay_record_raw(did, at_block)
+                    .await
+                    .map_err(map_chain_store_error)
+            }
+            Err(error) => Err(map_chain_store_error(error)),
+        }
     }
 
     async fn history_at(
@@ -315,11 +487,17 @@ impl DidChainReader for SubxtDidChainReader {
             .map(u32::try_from)
             .transpose()
             .map_err(|error| StoreError::InvalidQuery(error.to_string()))?;
-
-        self.client
-            .replay_did_history_from_events(did, at_block)
-            .await
-            .map_err(map_chain_store_error)
+        let first = self.replay_history_raw(did, at_block).await;
+        match first {
+            Ok(history) => Ok(history),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await.map_err(map_chain_store_error)?;
+                self.replay_history_raw(did, at_block)
+                    .await
+                    .map_err(map_chain_store_error)
+            }
+            Err(error) => Err(map_chain_store_error(error)),
+        }
     }
 }
 
@@ -371,7 +549,6 @@ impl ChainResolverEngine {
 
         match self
             .chain_reader
-            .client
             .submit_create_did(&self.signer, chain_input)
             .await
         {
@@ -395,7 +572,6 @@ impl ChainResolverEngine {
         let chain_input = document_to_chain_input(&current.document, request.actor);
         match self
             .chain_reader
-            .client
             .submit_update_did(&self.signer, chain_input)
             .await
         {
@@ -425,7 +601,6 @@ impl ChainResolverEngine {
         let chain_did = current.document.id.clone();
         match self
             .chain_reader
-            .client
             .submit_rotate_keys(
                 &self.signer,
                 chain_did,
@@ -455,7 +630,6 @@ impl ChainResolverEngine {
 
         match self
             .chain_reader
-            .client
             .submit_deactivate_did(&self.signer, current.document.id.clone(), request.actor)
             .await
         {
@@ -506,7 +680,6 @@ impl ChainResolverEngine {
         let chain_input = document_to_chain_input(&current.document, actor);
         match self
             .chain_reader
-            .client
             .submit_recover_did(&self.signer, chain_input)
             .await
         {
@@ -686,6 +859,16 @@ fn key_type_name(key_type: KeyType) -> &'static str {
     }
 }
 
+fn is_reconnectable_chain_error(error: &ChainClientError) -> bool {
+    match error {
+        ChainClientError::Connection(_) | ChainClientError::RequestTimeout => true,
+        ChainClientError::Rpc(message) => is_retryable_rpc_message(message),
+        ChainClientError::TxTimeout
+        | ChainClientError::NotFound(_)
+        | ChainClientError::InvalidData(_) => false,
+    }
+}
+
 fn is_ambiguous_chain_error(error: &ChainClientError) -> bool {
     match error {
         ChainClientError::TxTimeout | ChainClientError::RequestTimeout => true,
@@ -707,6 +890,7 @@ fn is_retryable_rpc_message(message: &str) -> bool {
         "connection",
         "disconnected",
         "closed",
+        "restart required",
         "reorg",
     ]
     .iter()
@@ -1039,6 +1223,22 @@ mod tests {
         assert!(!is_ambiguous_chain_error(&ChainClientError::Rpc(
             "DidAlreadyExists".to_string()
         )));
+    }
+
+    #[test]
+    fn reconnectable_chain_errors_include_transport_disconnects() {
+        assert!(is_reconnectable_chain_error(&ChainClientError::Connection(
+            "connection refused".to_string()
+        )));
+        assert!(is_reconnectable_chain_error(
+            &ChainClientError::RequestTimeout
+        ));
+        assert!(is_reconnectable_chain_error(&ChainClientError::Rpc(
+            "The background task closed connection closed; restart required".to_string()
+        )));
+        assert!(!is_reconnectable_chain_error(
+            &ChainClientError::InvalidData("atBlock exceeds finalized block".to_string())
+        ));
     }
 
     #[tokio::test]

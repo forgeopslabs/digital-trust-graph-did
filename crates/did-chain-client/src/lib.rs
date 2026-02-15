@@ -166,6 +166,10 @@ impl DidChainClient {
         Ok(Self { client, config })
     }
 
+    pub fn config(&self) -> &ChainClientConfig {
+        &self.config
+    }
+
     pub async fn finalized_block_number(&self) -> Result<u32, ChainClientError> {
         let finalized_ref = timeout(
             self.config.request_timeout,

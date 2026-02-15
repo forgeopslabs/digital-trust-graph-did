@@ -4,14 +4,46 @@ This runbook demonstrates a full relying-party code flow backed by DID proof ver
 
 ## Prerequisites
 
-1. Start resolver service:
+### Local Service Startup (recommended for auth flow verification)
+
+1. Start resolver in runtime mode (stable for local auth testing):
 ```bash
-cargo run -p resolver-service
+RESOLVER_BACKEND=runtime cargo run -p resolver-service
 ```
-2. Start OIDC bridge service (pointing to resolver):
+
+2. Start OIDC bridge with durable auth-state storage:
 ```bash
-RESOLVER_BASE_URL=http://127.0.0.1:8081 cargo run -p oidc-bridge-service
+RESOLVER_BASE_URL=http://127.0.0.1:8081 \
+OIDC_AUTH_STATE_BACKEND=sqlite \
+OIDC_AUTH_STATE_SQLITE_PATH=.local/oidc-auth-state.db \
+cargo run -p oidc-bridge-service
 ```
+
+3. Start VC service:
+```bash
+cargo run -p vc-service
+```
+
+4. Start API gateway with higher upstream timeout:
+```bash
+RESOLVER_BASE_URL=http://127.0.0.1:8081 \
+OIDC_BASE_URL=http://127.0.0.1:8082 \
+VC_BASE_URL=http://127.0.0.1:8083 \
+UPSTREAM_TIMEOUT_MS=15000 \
+UPSTREAM_RETRIES=2 \
+cargo run -p api-gateway
+```
+
+5. Verify readiness:
+```bash
+curl -sS http://127.0.0.1:8081/readyz | jq .
+curl -sS http://127.0.0.1:8082/readyz | jq .
+curl -sS http://127.0.0.1:8080/readyz | jq .
+```
+
+Chain-mode note:
+- If you run resolver in chain mode (`RESOLVER_BACKEND=chain`), ensure a healthy local chain backend and advancing finalized head before running `/challenge`.
+- For local auth validation, runtime mode is preferred because OIDC resolver lookups are latency-sensitive.
 
 ## Multi-Replica Auth-State Configuration (M4-06)
 
@@ -96,7 +128,7 @@ This section shows the same flow manually, including how to generate a DID Ed255
 ```bash
 export BASE_RESOLVER="http://127.0.0.1:8081"
 export BASE_AUTH="http://127.0.0.1:8080/v1/auth"
-export DID="did:dtg:dev:alice"
+export DID="did:dtg:dev:alice$(date +%s%N)"
 export VERIFICATION_METHOD_ID="${DID}#key-1"
 export CLIENT_ID="wallet-ui"
 export REDIRECT_URI="http://localhost:3000/callback"
@@ -104,7 +136,7 @@ export DOMAIN="wallet.local"
 export SCOPE="openid did_auth"
 export STATE="state-123"
 export NONCE="nonce-123"
-export KEY_DIR=".local/keys/alice"
+export KEY_DIR=".local/keys/${DID##*:}"
 mkdir -p "${KEY_DIR}"
 ```
 
@@ -242,6 +274,11 @@ VERIFY_RESPONSE="$(
 printf '%s' "${VERIFY_RESPONSE}" | jq .
 
 AUTHORIZATION_CODE="$(printf '%s' "${VERIFY_RESPONSE}" | jq -r '.authorizationCode')"
+
+if [ -z "${AUTHORIZATION_CODE}" ] || [ "${AUTHORIZATION_CODE}" = "null" ]; then
+  echo "verify did not return authorizationCode"
+  exit 1
+fi
 ```
 
 ### 8. Get redirect semantics from `/authorize` with code
@@ -260,6 +297,7 @@ curl -i -sS -G "${BASE_AUTH}/authorize" \
 ```
 
 Expected: `307 Temporary Redirect` with a `Location` containing `code` and `state`.
+`/authorize?code=...` does not consume the code; `/token` consumes it.
 
 ### 9. Exchange authorization code for tokens
 
@@ -311,4 +349,10 @@ Published JWKS can include overlapping keys while token signing automatically se
 - `missing field client_id`: this happens when `/authorize` parameters are sent in request body. Use `GET` + `-G` + `--data-urlencode` query params.
 - `zsh: parse error near ')'`: usually caused by mixing JSON body syntax into a `GET` curl command. Keep `/authorize` as query params only.
 - `jq: parse error ... control characters`: use `printf '%s' "$JSON"` instead of `echo "$JSON"` when piping stored JSON responses to `jq` in `zsh`.
+- `upstream oidc request timed out after 2s` from gateway: restart API gateway with `UPSTREAM_TIMEOUT_MS=15000` (or higher).
+- `resolver request failed: error sending request ... /v1/dids/{did}` from `/challenge`: OIDC could not complete resolver lookup in time. Check resolver health and lookup latency (`curl -w '%{time_total}' .../v1/dids/{did}`), or use resolver runtime mode locally.
+- `resolver returned non-success status: 500 Internal Server Error` from `/challenge`: call resolver directly (`curl -i http://127.0.0.1:8081/v1/dids/{did}`) to inspect root cause.
+- `RPC error ... UnknownBlock: State already discarded`: chain node is pruning historical state needed for event replay. Restart local chain with archive pruning.
+- `RPC error ... Priority is too low (1014)`: tx-pool priority/nonce contention for signer account. Ensure a single resolver writer, use a fresh DID, and retry.
+- `invalid authorization code` at `/token`: code is missing, expired, already used, or lost after OIDC restart. Check `authorizationCode` from `/verify`, exchange immediately, and prefer `OIDC_AUTH_STATE_BACKEND=sqlite`.
 - Key safety: never commit `did_ed25519_private.pem`; use HSM/KMS or wallet secure enclave for production custody.
