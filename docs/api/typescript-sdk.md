@@ -18,6 +18,18 @@ The TypeScript SDK package is `@digital-trust-graph/did-sdk` (`sdk/typescript`).
   - `rotateKey`
   - `deactivateDid`
   - `recoverDid`
+- Wallet tx-intent + chain write methods:
+  - `createDidTxIntent`
+  - `updateDidTxIntent`
+  - `rotateKeyTxIntent`
+  - `deactivateDidTxIntent`
+  - `recoverDidTxIntent`
+  - `txStatus`
+  - `createDidWithWallet`
+  - `updateDidWithWallet`
+  - `rotateKeyWithWallet`
+  - `deactivateDidWithWallet`
+  - `recoverDidWithWallet`
 - Auth methods:
   - `authorize`
   - `requestChallenge`
@@ -35,12 +47,36 @@ The TypeScript SDK package is `@digital-trust-graph/did-sdk` (`sdk/typescript`).
   - `sdk/typescript/examples/spa-login-flow.ts`
 - Mobile flow example:
   - `sdk/typescript/examples/mobile-login-flow.ts`
+- Wallet-signed chain write example:
+  - `sdk/typescript/examples/wallet-chain-write-flow.ts`
 
 Build examples:
 
 ```bash
 pnpm --dir sdk/typescript run build:examples
 ```
+
+Run SDK tests:
+
+```bash
+pnpm --dir sdk/typescript run test
+```
+
+## Wallet Adapter Contract
+
+- `DidWalletAdapter` is pluggable and wallet-agnostic.
+- The SDK ships `createPolkadotExtensionWalletAdapter(...)` for browser extension wallets.
+- The write flow is:
+  1. SDK requests tx intent from gateway (`/v1/tx-intents/...`)
+  2. Wallet signs `signerPayloadHex`
+  3. SDK builds signed extrinsic and submits directly to chain RPC (`author_submitExtrinsic`)
+  4. SDK polls `/v1/tx-status/{extrinsicHash}` until `submitted`, `inBlock`, or `finalized`
+
+## Key Custody Guidance
+
+- Never send wallet private keys or raw seed phrases to backend APIs.
+- Backend only receives DID document intent metadata; signing stays in wallet.
+- For browser/mobile production, use wallet extension/hardware-backed signing and trusted RPC endpoints.
 
 ## Semver and Stability Policy
 

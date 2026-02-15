@@ -1,3 +1,13 @@
+import {
+  compactAddLength,
+  compactToU8a,
+  hexToU8a,
+  isHex,
+  u8aConcat,
+  u8aToHex
+} from "@polkadot/util";
+import { decodeAddress } from "@polkadot/util-crypto";
+
 export type HttpMethod = "GET" | "POST" | "PATCH";
 
 export interface DidSdkOptions {
@@ -108,6 +118,27 @@ export interface RecoverDidRequest {
   prevVersion: number;
   recoveryProof: string;
   actor: string;
+}
+
+export interface TxIntent {
+  operation: string;
+  did: string;
+  signerAccount: string;
+  signerPayloadHex: string;
+  callDataHex: string;
+  nonce: number;
+  genesisHash: string;
+  specVersion: number;
+  transactionVersion: number;
+}
+
+export interface TxLookupStatus {
+  extrinsicHash: string;
+  blockHash?: string | null;
+  blockNumber?: number | null;
+  included: boolean;
+  finalized: boolean;
+  status: string;
 }
 
 export interface ChallengeRequest {
@@ -249,6 +280,65 @@ export interface ErrorResponse {
   message: string;
 }
 
+export type WalletSignatureType = "ed25519" | "sr25519" | "ecdsa";
+
+export interface DidWalletSignRequest {
+  operation: string;
+  did: string;
+  signerPayloadHex: string;
+  callDataHex: string;
+  nonce: number;
+  genesisHash: string;
+  specVersion: number;
+  transactionVersion: number;
+}
+
+export interface DidWalletSignResult {
+  signatureHex: string;
+  signatureType?: WalletSignatureType;
+}
+
+export interface DidWalletAdapter {
+  getSignerAccount(): Promise<string>;
+  signTxPayload(request: DidWalletSignRequest): Promise<DidWalletSignResult>;
+}
+
+export interface DidChainRpcClient {
+  submitExtrinsic(extrinsicHex: string): Promise<string>;
+}
+
+export interface JsonRpcDidChainClientOptions {
+  rpcUrl: string;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface DidWalletWriteOptions {
+  submitRetries?: number;
+  retryDelayMs?: number;
+  statusPollIntervalMs?: number;
+  maxStatusChecks?: number;
+}
+
+export type DidTxLifecycleState = "submitted" | "inBlock" | "finalized";
+
+export interface DidTxLifecycleResult {
+  state: DidTxLifecycleState;
+  status: string;
+  extrinsicHash: string;
+  blockHash?: string;
+  blockNumber?: number;
+  submitAttempts: number;
+}
+
+export interface SignedDidExtrinsicInput {
+  signerAccount: string;
+  signatureHex: string;
+  signatureType?: WalletSignatureType;
+  nonce: number;
+  callDataHex: string;
+}
+
 export class DidSdkError extends Error {
   readonly status?: number;
   readonly code?: string;
@@ -265,6 +355,133 @@ export class DidSdkError extends Error {
 
 export interface DidChallengeSigner {
   sign(payload: Uint8Array): Promise<Uint8Array>;
+}
+
+export class JsonRpcDidChainClient implements DidChainRpcClient {
+  private readonly rpcUrl: string;
+  private readonly fetchFn: typeof fetch;
+  private readonly timeoutMs: number;
+
+  constructor(options: JsonRpcDidChainClientOptions) {
+    this.rpcUrl = options.rpcUrl;
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? 3000;
+  }
+
+  async submitExtrinsic(extrinsicHex: string): Promise<string> {
+    const result = await this.rpcRequest<string>("author_submitExtrinsic", [
+      normalizeHex(extrinsicHex, "extrinsicHex")
+    ]);
+    return normalizeHex(result, "extrinsicHash");
+  }
+
+  private async rpcRequest<T>(method: string, params: unknown[]): Promise<T> {
+    const controller = new AbortController();
+    const timeout = globalThis.setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const response = await this.fetchFn(this.rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params
+        }),
+        signal: controller.signal
+      });
+
+      const payload = await parseResponsePayload(response);
+      if (!response.ok) {
+        throw new DidSdkError(`rpc request failed (${response.status})`, {
+          status: response.status,
+          code: "rpc_http_error",
+          details: payload
+        });
+      }
+
+      if (typeof payload !== "object" || payload === null) {
+        throw new DidSdkError("rpc response payload is not an object", {
+          code: "rpc_invalid_response",
+          details: payload
+        });
+      }
+
+      const envelope = payload as {
+        result?: unknown;
+        error?: { code: number; message: string; data?: unknown };
+      };
+      if (envelope.error !== undefined) {
+        throw new DidSdkError(`rpc ${method} failed: ${envelope.error.message}`, {
+          code: "rpc_error",
+          details: envelope.error
+        });
+      }
+      return envelope.result as T;
+    } catch (error) {
+      if (error instanceof DidSdkError) {
+        throw error;
+      }
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw new DidSdkError(`rpc request timed out after ${this.timeoutMs}ms`, {
+          code: "rpc_timeout"
+        });
+      }
+      throw new DidSdkError("rpc request failed", {
+        code: "rpc_request_failed",
+        details: error
+      });
+    } finally {
+      globalThis.clearTimeout(timeout);
+    }
+  }
+}
+
+export interface PolkadotExtensionWalletAdapterOptions {
+  appName: string;
+  accountAddress: string;
+}
+
+export async function createPolkadotExtensionWalletAdapter(
+  options: PolkadotExtensionWalletAdapterOptions
+): Promise<DidWalletAdapter> {
+  const extension = await import("@polkadot/extension-dapp");
+  const injected = await extension.web3Enable(options.appName);
+  if (injected.length === 0) {
+    throw new DidSdkError("no polkadot extension detected", {
+      code: "wallet_unavailable"
+    });
+  }
+
+  const accounts = await extension.web3Accounts();
+  const hasAccount = accounts.some((entry: { address: string }) => entry.address === options.accountAddress);
+  if (!hasAccount) {
+    throw new DidSdkError(`wallet account not available: ${options.accountAddress}`, {
+      code: "wallet_account_missing"
+    });
+  }
+
+  return {
+    async getSignerAccount(): Promise<string> {
+      return options.accountAddress;
+    },
+    async signTxPayload(request: DidWalletSignRequest): Promise<DidWalletSignResult> {
+      const injector = await extension.web3FromAddress(options.accountAddress);
+      if (injector.signer.signRaw === undefined) {
+        throw new DidSdkError("wallet signer does not support raw payload signing", {
+          code: "wallet_signing_not_supported"
+        });
+      }
+      const signed = await injector.signer.signRaw({
+        address: options.accountAddress,
+        data: request.signerPayloadHex,
+        type: "bytes"
+      });
+      return {
+        signatureHex: normalizeHex(signed.signature, "signature")
+      };
+    }
+  };
 }
 
 export class DidSdk {
@@ -325,6 +542,238 @@ export class DidSdk {
     return this.request<DidRecordResponse>(`v1/dids/${encodeURIComponent(did)}/recover`, "POST", {
       body: payload
     });
+  }
+
+  createDidTxIntent(payload: CreateDidRequest, signerAccount: string): Promise<TxIntent> {
+    return this.request<TxIntent>("v1/tx-intents/dids", "POST", {
+      body: withSignerAccount(payload, signerAccount)
+    });
+  }
+
+  updateDidTxIntent(did: string, payload: UpdateDidRequest, signerAccount: string): Promise<TxIntent> {
+    return this.request<TxIntent>(`v1/tx-intents/dids/${encodeURIComponent(did)}/update`, "POST", {
+      body: withSignerAccount(payload, signerAccount)
+    });
+  }
+
+  rotateKeyTxIntent(did: string, payload: RotateKeyRequest, signerAccount: string): Promise<TxIntent> {
+    return this.request<TxIntent>(`v1/tx-intents/dids/${encodeURIComponent(did)}/rotate-key`, "POST", {
+      body: withSignerAccount(payload, signerAccount)
+    });
+  }
+
+  deactivateDidTxIntent(
+    did: string,
+    payload: DeactivateDidRequest,
+    signerAccount: string
+  ): Promise<TxIntent> {
+    return this.request<TxIntent>(`v1/tx-intents/dids/${encodeURIComponent(did)}/deactivate`, "POST", {
+      body: withSignerAccount(payload, signerAccount)
+    });
+  }
+
+  recoverDidTxIntent(did: string, payload: RecoverDidRequest, signerAccount: string): Promise<TxIntent> {
+    return this.request<TxIntent>(`v1/tx-intents/dids/${encodeURIComponent(did)}/recover`, "POST", {
+      body: withSignerAccount(payload, signerAccount)
+    });
+  }
+
+  txStatus(extrinsicHash: string, blockHash?: string): Promise<TxLookupStatus> {
+    const query = blockHash === undefined ? undefined : { blockHash };
+    return this.request<TxLookupStatus>(`v1/tx-status/${encodeURIComponent(extrinsicHash)}`, "GET", {
+      query
+    });
+  }
+
+  async createDidWithWallet(
+    payload: CreateDidRequest,
+    wallet: DidWalletAdapter,
+    chainRpc: DidChainRpcClient,
+    options?: DidWalletWriteOptions
+  ): Promise<DidTxLifecycleResult> {
+    const signerAccount = await wallet.getSignerAccount();
+    const intent = await this.createDidTxIntent(payload, signerAccount);
+    return this.submitDidTxIntent(intent, wallet, chainRpc, options);
+  }
+
+  async updateDidWithWallet(
+    did: string,
+    payload: UpdateDidRequest,
+    wallet: DidWalletAdapter,
+    chainRpc: DidChainRpcClient,
+    options?: DidWalletWriteOptions
+  ): Promise<DidTxLifecycleResult> {
+    const signerAccount = await wallet.getSignerAccount();
+    const intent = await this.updateDidTxIntent(did, payload, signerAccount);
+    return this.submitDidTxIntent(intent, wallet, chainRpc, options);
+  }
+
+  async rotateKeyWithWallet(
+    did: string,
+    payload: RotateKeyRequest,
+    wallet: DidWalletAdapter,
+    chainRpc: DidChainRpcClient,
+    options?: DidWalletWriteOptions
+  ): Promise<DidTxLifecycleResult> {
+    const signerAccount = await wallet.getSignerAccount();
+    const intent = await this.rotateKeyTxIntent(did, payload, signerAccount);
+    return this.submitDidTxIntent(intent, wallet, chainRpc, options);
+  }
+
+  async deactivateDidWithWallet(
+    did: string,
+    payload: DeactivateDidRequest,
+    wallet: DidWalletAdapter,
+    chainRpc: DidChainRpcClient,
+    options?: DidWalletWriteOptions
+  ): Promise<DidTxLifecycleResult> {
+    const signerAccount = await wallet.getSignerAccount();
+    const intent = await this.deactivateDidTxIntent(did, payload, signerAccount);
+    return this.submitDidTxIntent(intent, wallet, chainRpc, options);
+  }
+
+  async recoverDidWithWallet(
+    did: string,
+    payload: RecoverDidRequest,
+    wallet: DidWalletAdapter,
+    chainRpc: DidChainRpcClient,
+    options?: DidWalletWriteOptions
+  ): Promise<DidTxLifecycleResult> {
+    const signerAccount = await wallet.getSignerAccount();
+    const intent = await this.recoverDidTxIntent(did, payload, signerAccount);
+    return this.submitDidTxIntent(intent, wallet, chainRpc, options);
+  }
+
+  async submitDidTxIntent(
+    intent: TxIntent,
+    wallet: DidWalletAdapter,
+    chainRpc: DidChainRpcClient,
+    options?: DidWalletWriteOptions
+  ): Promise<DidTxLifecycleResult> {
+    const signerAccount = await wallet.getSignerAccount();
+    if (signerAccount !== intent.signerAccount) {
+      throw new DidSdkError(
+        `wallet account ${signerAccount} does not match tx intent signer ${intent.signerAccount}`,
+        {
+          code: "signer_account_mismatch",
+          details: { signerAccount, intentSignerAccount: intent.signerAccount }
+        }
+      );
+    }
+
+    const signRequest: DidWalletSignRequest = {
+      operation: intent.operation,
+      did: intent.did,
+      signerPayloadHex: intent.signerPayloadHex,
+      callDataHex: intent.callDataHex,
+      nonce: intent.nonce,
+      genesisHash: intent.genesisHash,
+      specVersion: intent.specVersion,
+      transactionVersion: intent.transactionVersion
+    };
+
+    let signedPayload: DidWalletSignResult;
+    try {
+      signedPayload = await wallet.signTxPayload(signRequest);
+    } catch (error) {
+      if (isWalletRejectedError(error)) {
+        throw new DidSdkError("wallet rejected signing request", {
+          code: "wallet_rejected",
+          details: error
+        });
+      }
+      throw new DidSdkError("wallet signing failed", {
+        code: "wallet_sign_failed",
+        details: error
+      });
+    }
+
+    const signedExtrinsicHex = buildSignedDidExtrinsicHex({
+      signerAccount: intent.signerAccount,
+      signatureHex: signedPayload.signatureHex,
+      signatureType: signedPayload.signatureType,
+      nonce: intent.nonce,
+      callDataHex: intent.callDataHex
+    });
+
+    const submitRetries = Math.max(1, options?.submitRetries ?? 3);
+    const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 300);
+
+    let extrinsicHash = "";
+    let submitAttempts = 0;
+    for (let attempt = 1; attempt <= submitRetries; attempt += 1) {
+      submitAttempts = attempt;
+      try {
+        const submitHash = await chainRpc.submitExtrinsic(signedExtrinsicHex);
+        extrinsicHash = normalizeHex(submitHash, "extrinsicHash");
+        break;
+      } catch (error) {
+        if (attempt < submitRetries && isRetryableRpcError(error)) {
+          await sleepMs(retryDelayMs);
+          continue;
+        }
+        const code = isRetryableRpcError(error) ? "rpc_disconnected" : "rpc_submit_failed";
+        throw new DidSdkError("failed to submit signed extrinsic", {
+          code,
+          details: error
+        });
+      }
+    }
+
+    const maxStatusChecks = Math.max(1, options?.maxStatusChecks ?? 20);
+    const pollIntervalMs = Math.max(0, options?.statusPollIntervalMs ?? 1000);
+
+    let lastStatus: TxLookupStatus | undefined;
+    for (let check = 1; check <= maxStatusChecks; check += 1) {
+      try {
+        const status = await this.txStatus(extrinsicHash);
+        lastStatus = status;
+      } catch (error) {
+        if (check < maxStatusChecks && isRetryableRpcError(error)) {
+          await sleepMs(pollIntervalMs);
+          continue;
+        }
+        throw new DidSdkError("failed while polling transaction status", {
+          code: "tx_status_failed",
+          details: error
+        });
+      }
+
+      if (lastStatus.finalized) {
+        return {
+          state: "finalized",
+          status: lastStatus.status,
+          extrinsicHash,
+          blockHash: lastStatus.blockHash ?? undefined,
+          blockNumber: lastStatus.blockNumber ?? undefined,
+          submitAttempts
+        };
+      }
+
+      if (lastStatus.included && check === maxStatusChecks) {
+        return {
+          state: "inBlock",
+          status: lastStatus.status,
+          extrinsicHash,
+          blockHash: lastStatus.blockHash ?? undefined,
+          blockNumber: lastStatus.blockNumber ?? undefined,
+          submitAttempts
+        };
+      }
+
+      if (check < maxStatusChecks) {
+        await sleepMs(pollIntervalMs);
+      }
+    }
+
+    return {
+      state: "submitted",
+      status: lastStatus?.status ?? "submitted",
+      extrinsicHash,
+      blockHash: lastStatus?.blockHash ?? undefined,
+      blockNumber: lastStatus?.blockNumber ?? undefined,
+      submitAttempts
+    };
   }
 
   requestChallenge(payload: ChallengeRequest): Promise<ChallengeResponse> {
@@ -437,6 +886,25 @@ export class DidSdk {
   }
 }
 
+export function buildSignedDidExtrinsicHex(input: SignedDidExtrinsicInput): string {
+  const signatureType = input.signatureType ?? "sr25519";
+  const callData = hexToU8a(normalizeHex(input.callDataHex, "callDataHex"));
+  const account = decodeSs58Address(input.signerAccount);
+  const signature = encodeMultiSignature(input.signatureHex, signatureType);
+
+  const signedPayload = u8aConcat(
+    new Uint8Array([0x84]),
+    new Uint8Array([0x00]),
+    account,
+    signature,
+    new Uint8Array([0x00]),
+    compactToU8a(BigInt(input.nonce)),
+    compactToU8a(0),
+    callData
+  );
+  return u8aToHex(compactAddLength(signedPayload));
+}
+
 export function utf8Bytes(value: string): Uint8Array {
   return new TextEncoder().encode(value);
 }
@@ -499,4 +967,98 @@ function asErrorPayload(value: unknown): ErrorResponse | undefined {
     return { code, message };
   }
   return undefined;
+}
+
+function withSignerAccount<T extends object>(
+  payload: T,
+  signerAccount: string
+): T & { signerAccount: string } {
+  return Object.assign({}, payload, { signerAccount });
+}
+
+function normalizeHex(value: string, field: string): string {
+  const normalized = value.startsWith("0x") ? value : `0x${value}`;
+  if (!isHex(normalized)) {
+    throw new DidSdkError(`${field} must be a valid hex string`, {
+      code: "invalid_hex",
+      details: { field, value }
+    });
+  }
+  return normalized.toLowerCase();
+}
+
+function decodeSs58Address(address: string): Uint8Array {
+  try {
+    const decoded = decodeAddress(address);
+    if (decoded.length !== 32) {
+      throw new DidSdkError("wallet account must decode to 32-byte AccountId", {
+        code: "invalid_account",
+        details: { length: decoded.length }
+      });
+    }
+    return decoded;
+  } catch (error) {
+    if (error instanceof DidSdkError) {
+      throw error;
+    }
+    throw new DidSdkError("invalid signer account address", {
+      code: "invalid_account",
+      details: error
+    });
+  }
+}
+
+function encodeMultiSignature(signatureHex: string, signatureType: WalletSignatureType): Uint8Array {
+  const signature = hexToU8a(normalizeHex(signatureHex, "signatureHex"));
+  const expectedLength = signatureType === "ecdsa" ? 65 : 64;
+  if (signature.length !== expectedLength) {
+    throw new DidSdkError("invalid signature length for signature type", {
+      code: "invalid_signature",
+      details: {
+        signatureType,
+        expectedLength,
+        actualLength: signature.length
+      }
+    });
+  }
+
+  const prefix = signatureType === "ed25519" ? 0 : signatureType === "sr25519" ? 1 : 2;
+  return u8aConcat(new Uint8Array([prefix]), signature);
+}
+
+function isWalletRejectedError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const code = (error as Record<string, unknown>).code;
+  if (code === 4001 || code === "4001") {
+    return true;
+  }
+
+  const message = String((error as Record<string, unknown>).message ?? "").toLowerCase();
+  return message.includes("reject") || message.includes("denied") || message.includes("cancel");
+}
+
+function isRetryableRpcError(error: unknown): boolean {
+  const message = String(
+    typeof error === "object" && error !== null
+      ? (error as { message?: unknown }).message ?? ""
+      : error ?? ""
+  ).toLowerCase();
+
+  return (
+    message.includes("timeout") ||
+    message.includes("temporarily unavailable") ||
+    message.includes("connection") ||
+    message.includes("disconnected") ||
+    message.includes("closed") ||
+    message.includes("restart required") ||
+    message.includes("503")
+  );
+}
+
+function sleepMs(durationMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    globalThis.setTimeout(resolve, durationMs);
+  });
 }
