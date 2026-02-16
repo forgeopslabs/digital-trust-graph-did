@@ -60,6 +60,11 @@ Recommended dashboard URLs (replace host/workspace as needed):
 - `https://grafana.example.com/d/dtg-slo-overview/digital-trust-graph-slo-dashboard`
 - `https://grafana.example.com/d/dtg-auth-security/did-auth-security-signals`
 
+Managed observability pipeline config:
+
+- `ops/observability/otel-collector-config.yaml`
+- `ops/alerting/alertmanager-routing.yaml`
+
 ## Alerts
 
 Alert rule source:
@@ -73,6 +78,14 @@ Alert thresholds:
 - `GatewayAvailabilityLow`: availability < `99.9%` for 10m (`severity=page`).
 - `ReplayDenialsSpike`: replay denials > `2 req/s` over 5m (`severity=warn`).
 - `AbuseRejectionsSpike`: abuse-control rejects > `5 req/s` over 5m (`severity=warn`).
+- `OidcSignatureFailuresSpike`: OIDC signature failures > `2 req/s` over 5m (`severity=warn`).
+- `GatewayRateLimitSaturation`: gateway `429` ratio > `15%` over 5m (`severity=warn`).
+
+Routing/escalation policy:
+
+- `severity=page` -> PagerDuty (`pagerduty-critical`) + `#dtg-oncall-critical`
+- `severity=warn` -> `#dtg-oncall-warn`
+- Warn alerts are inhibited when matching page alerts are active.
 
 BYOI migration-specific thresholds:
 
@@ -92,6 +105,15 @@ BYOI migration-specific thresholds:
 - acknowledge within 15 minutes.
 - verify if spike is deployment-related.
 - tune rate limits or escalate to incident if sustained beyond 30 minutes.
+
+## Alert Acknowledgement Drill
+
+Run monthly acknowledgement drill through routing test alerts and record:
+
+- alert fired timestamp
+- on-call acknowledgement timestamp
+- acknowledgement latency
+- escalation outcome
 
 ## Load-Test Inputs
 

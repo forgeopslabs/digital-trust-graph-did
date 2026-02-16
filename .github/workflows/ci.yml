@@ -165,6 +165,19 @@ jobs:
       - name: Scan repository for plaintext secrets
         run: ./scripts/security/scan_plaintext_secrets.sh .
 
+  observability-alerting:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate alerting and routing policy
+        run: |
+          chmod +x scripts/ops/validate_alerting_stack.sh
+          chmod +x scripts/ops/tests/validate_alerting_stack_test.sh
+          ./scripts/ops/tests/validate_alerting_stack_test.sh
+
   security-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 30

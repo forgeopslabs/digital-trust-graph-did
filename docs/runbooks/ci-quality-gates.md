@@ -21,6 +21,7 @@ Additional checks:
 - Kubernetes backend policy check (`k8s-prod-backend-policy`): production overlay must use Redis backends and must not include sqlite backend paths.
 - Kubernetes hardening policy check (`k8s-security-hardening`): validates rendered manifests against runtime hardening and admission-control requirements, and verifies insecure fixture rejection.
 - secret hygiene check (`secret-hygiene`): validates key-rotation automation scripts, audit-log coverage checks, and plaintext secret scanning.
+- observability alerting check (`observability-alerting`): validates alert rules and on-call routing policy with rejection tests.
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
 - Polkadot chain E2E smoke (`polkadot-chain-e2e`): pinned runtime Wasm build + chain-mode DID lifecycle/auth smoke with artifacts.
 - BYOI signer decommission guard (`scripts/interop/assert_no_server_signer.sh`) ensures no runtime config path references `CHAIN_SIGNER_URI`.
@@ -43,6 +44,7 @@ Configure these checks as required status checks on `main`/`master`:
 - `k8s-prod-backend-policy`
 - `k8s-security-hardening`
 - `secret-hygiene`
+- `observability-alerting`
 - `typescript-sdk-check`
 - `polkadot-chain-e2e`
 

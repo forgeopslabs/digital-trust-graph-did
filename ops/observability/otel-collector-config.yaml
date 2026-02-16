@@ -1,0 +1,57 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+      http:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: digital-trust-graph-services
+          scrape_interval: 15s
+          static_configs:
+            - targets:
+                - api-gateway.digital-trust-graph.svc.cluster.local:8080
+                - resolver-service.digital-trust-graph.svc.cluster.local:8081
+                - oidc-bridge-service.digital-trust-graph.svc.cluster.local:8082
+                - vc-service.digital-trust-graph.svc.cluster.local:8083
+
+processors:
+  batch:
+    timeout: 10s
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+  resource:
+    attributes:
+      - key: service.namespace
+        value: digital-trust-graph
+        action: upsert
+
+exporters:
+  prometheusremotewrite:
+    endpoint: ${OBS_METRICS_REMOTE_WRITE_URL}
+    headers:
+      Authorization: Bearer ${OBS_METRICS_REMOTE_WRITE_TOKEN}
+  loki:
+    endpoint: ${OBS_LOGS_LOKI_URL}
+    headers:
+      Authorization: Bearer ${OBS_LOGS_LOKI_TOKEN}
+  otlphttp/traces:
+    endpoint: ${OBS_TRACES_OTLP_HTTP_URL}
+    headers:
+      Authorization: Bearer ${OBS_TRACES_OTLP_TOKEN}
+
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus, otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [prometheusremotewrite]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [loki]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlphttp/traces]

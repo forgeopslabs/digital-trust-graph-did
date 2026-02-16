@@ -1,0 +1,46 @@
+route:
+  receiver: slack-warn
+  group_by:
+    - alertname
+    - service
+    - severity
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 2h
+  routes:
+    - receiver: pagerduty-critical
+      matchers:
+        - severity="page"
+      continue: true
+    - receiver: slack-critical
+      matchers:
+        - severity="page"
+    - receiver: slack-warn
+      matchers:
+        - severity="warn"
+
+receivers:
+  - name: pagerduty-critical
+    pagerduty_configs:
+      - routing_key: ${PAGERDUTY_ROUTING_KEY}
+        severity: critical
+        send_resolved: true
+  - name: slack-critical
+    slack_configs:
+      - api_url: ${SLACK_WEBHOOK_CRITICAL}
+        channel: "#dtg-oncall-critical"
+        send_resolved: true
+  - name: slack-warn
+    slack_configs:
+      - api_url: ${SLACK_WEBHOOK_WARN}
+        channel: "#dtg-oncall-warn"
+        send_resolved: true
+
+inhibit_rules:
+  - source_matchers:
+      - severity="page"
+    target_matchers:
+      - severity="warn"
+    equal:
+      - alertname
+      - service

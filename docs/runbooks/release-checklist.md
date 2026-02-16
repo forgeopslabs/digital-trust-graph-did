@@ -30,6 +30,8 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] `w3c-interop-compatibility` workflow passes and report published.
 - [ ] Latest load baseline captured (`docs/runbooks/load-test-baseline.latest.json`).
 - [ ] SLO/alerting review completed (`docs/runbooks/slo-and-alerting.md`).
+- [ ] Latest alert tuning report reviewed (`docs/runbooks/alert-tuning-report-2026Q1.md`).
+- [ ] Latest incident tabletop evidence reviewed (`docs/runbooks/incident-tabletop-2026Q1.md`).
 - [ ] Latest DR restore drill succeeded (`.github/workflows/dr-restore-drill.yml`).
 - [ ] DR evidence linked (`docs/runbooks/backup-and-disaster-recovery.md`).
 - [ ] Pen-test tracker reviewed (`docs/security/pentest-remediation-tracker.md`).

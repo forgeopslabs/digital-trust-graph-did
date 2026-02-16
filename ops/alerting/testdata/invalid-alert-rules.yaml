@@ -1,0 +1,11 @@
+groups:
+  - name: invalid-group
+    interval: 1m
+    rules:
+      - alert: MissingSeverityAndRunbook
+        expr: vector(1)
+        for: 1m
+        labels:
+          service: gateway
+        annotations:
+          summary: "missing required fields"
