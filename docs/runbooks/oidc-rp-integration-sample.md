@@ -43,6 +43,7 @@ curl -sS http://127.0.0.1:8080/readyz | jq .
 
 Chain-mode note:
 - If you run resolver in chain mode (`RESOLVER_BACKEND=chain`), ensure a healthy local chain backend and advancing finalized head before running `/challenge`.
+- OIDC4VP/OIDC4VCI anchoring uses resolver `/v1/anchors`; in chain mode set `CHAIN_ANCHOR_SIGNER_URI` so anchor writes can finalize on-chain.
 - For local auth validation, runtime mode is preferred because OIDC resolver lookups are latency-sensitive.
 
 ## Multi-Replica Auth-State Configuration (M4-06)
@@ -237,28 +238,31 @@ ACCESS_TOKEN="$(printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq -r '.accessToken')"
 LATEST_C_NONCE="$(printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq -r '.cNonce')"
 PROOF_JWT="REPLACE_WITH_WALLET_SIGNED_PROOF_JWT"
 
-curl -sS "${BASE_AUTH}/oidc4vci/credentials" \
-  -H 'content-type: application/json' \
-  -H "authorization: Bearer ${ACCESS_TOKEN}" \
-  --data "$(
-    jq -n \
-      --arg format "vc+sd-jwt" \
-      --arg credentialConfigurationId "IdentityCredential" \
-      --arg proofJwt "${PROOF_JWT}" \
-      --arg did "${DID}" \
-      '{
-        format: $format,
-        credentialConfigurationId: $credentialConfigurationId,
-        proof: {
-          proofType: "jwt",
-          jwt: $proofJwt
-        },
-        credentialSubject: {
-          id: $did,
-          givenName: "Alice"
-        }
-      }'
-  )" | jq .
+CREDENTIAL_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/oidc4vci/credentials" \
+    -H 'content-type: application/json' \
+    -H "authorization: Bearer ${ACCESS_TOKEN}" \
+    --data "$(
+      jq -n \
+        --arg format "vc+sd-jwt" \
+        --arg credentialConfigurationId "IdentityCredential" \
+        --arg proofJwt "${PROOF_JWT}" \
+        --arg did "${DID}" \
+        '{
+          format: $format,
+          credentialConfigurationId: $credentialConfigurationId,
+          proof: {
+            proofType: "jwt",
+            jwt: $proofJwt
+          },
+          credentialSubject: {
+            id: $did,
+            givenName: "Alice"
+          }
+        }'
+    )"
+)"
+printf '%s' "${CREDENTIAL_RESPONSE}" | jq .
 ```
 
 Deterministic error behavior:
@@ -269,6 +273,24 @@ Deterministic error behavior:
 - form-urlencoded token failures return OAuth-style payload (`error`, `error_description`)
 - credential proof nonce mismatch or signature mismatch returns HTTP `400`
 - deferred issuance (`deferred=true`) and multi-credential batch in one request are rejected in phase 1 (HTTP `400`)
+
+### 7. Verify VC anchor persisted
+
+Extract the credential `jti` (used as `anchorId`) from returned credential JWT and query resolver anchor API:
+
+```bash
+CREDENTIAL_JWT="$(printf '%s' "${CREDENTIAL_RESPONSE}" | jq -r '.credential')"
+JTI_SEGMENT="$(printf '%s' "${CREDENTIAL_JWT}" | cut -d'.' -f2)"
+CREDENTIAL_CLAIMS="$(printf '%s' "${JTI_SEGMENT}" | tr '_-' '/+' | base64 -d 2>/dev/null || true)"
+CREDENTIAL_ID="$(printf '%s' "${CREDENTIAL_CLAIMS}" | jq -r '.jti')"
+
+curl -sS "${BASE_RESOLVER}/v1/anchors/${CREDENTIAL_ID}" | jq .
+```
+
+Expected:
+- `anchor.anchorId == <credential jti>`
+- `anchor.owner == <subject did>`
+- `anchor.contentHashHex` matches SHA-256 of credential compact JWT bytes
 
 ## Manual API Flow (curl + OpenSSL)
 
@@ -518,6 +540,9 @@ Known edge cases:
 ### Troubleshooting
 
 - `missing field client_id`: this happens when `/authorize` parameters are sent in request body. Use `GET` + `-G` + `--data-urlencode` query params.
+- `vp anchor mismatch: reference/hash conflict detected`: resolver already has a VP anchor for the same `transaction_id` with different hash/reference. Regenerate request-object + transaction and resubmit.
+- `credential anchor mismatch: reference/hash conflict detected`: credential `jti` collided with an existing anchor using different hash/reference. Retry issuance with a fresh flow.
+- `resolver anchor upsert returned status ...`: resolver anchor API is unavailable or rejected write; confirm resolver readiness and (chain mode) `CHAIN_ANCHOR_SIGNER_URI` configuration.
 - `zsh: parse error near ')'`: usually caused by mixing JSON body syntax into a `GET` curl command. Keep `/authorize` as query params only.
 - `jq: parse error ... control characters`: use `printf '%s' "$JSON"` instead of `echo "$JSON"` when piping stored JSON responses to `jq` in `zsh`.
 - `upstream oidc request timed out after 2s` from gateway: restart API gateway with `UPSTREAM_TIMEOUT_MS=15000` (or higher).

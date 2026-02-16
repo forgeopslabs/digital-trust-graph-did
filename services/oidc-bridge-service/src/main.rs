@@ -31,6 +31,7 @@ use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tower_http::{
     cors::CorsLayer,
@@ -1769,7 +1770,37 @@ struct ResolverVerificationMethod {
     public_key_multibase: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolverAnchorUpsertRequest {
+    anchor_id: String,
+    owner: String,
+    artifact_type: u8,
+    encrypted_reference: String,
+    content_hash_hex: String,
+    status: u8,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ResolverAnchorRecord {
+    anchor_id: String,
+    encrypted_reference: String,
+    content_hash_hex: String,
+    version: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolverAnchorEnvelope {
+    anchor: ResolverAnchorRecord,
+}
+
 const REQUEST_ID_HEADER: &str = "x-request-id";
+const RESOLVER_ANCHOR_ARTIFACT_VC: u8 = 0;
+const RESOLVER_ANCHOR_ARTIFACT_VP: u8 = 1;
+const RESOLVER_ANCHOR_STATUS_ACTIVE: u8 = 0;
+const RESOLVER_ANCHOR_STATUS_VERIFIED: u8 = 2;
 const PRE_AUTHORIZED_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
 const DEFAULT_AUTH_CODE_TTL_SECONDS: i64 = 120;
@@ -2528,6 +2559,7 @@ async fn issue_oidc4vci_credential(
     };
 
     let now = Utc::now();
+    let credential_id = format!("vc:{}", Uuid::new_v4());
     let credential_jwt = sign_jwt(
         &Oidc4VciCredentialJwtClaims {
             iss: state.issuer.clone(),
@@ -2535,7 +2567,7 @@ async fn issue_oidc4vci_credential(
             aud: access_token_claims.client_id.clone(),
             iat: now.timestamp(),
             exp: (now + Duration::seconds(state.access_token_ttl_seconds)).timestamp(),
-            jti: format!("vc:{}", Uuid::new_v4()),
+            jti: credential_id.clone(),
             vct: credential_configuration_id.clone(),
             cnf: json!({
                 "kid": proof_verification_method_id
@@ -2546,6 +2578,30 @@ async fn issue_oidc4vci_credential(
         "vc+sd-jwt",
         state.active_signing_key()?,
     )?;
+    let anchor_reference = format!(
+        "enc://oidc4vci/{}/{}",
+        credential_configuration_id, credential_id
+    );
+    let content_hash_hex = sha256_hex_chunks(&[credential_jwt.as_bytes()]);
+    if let Some(existing_anchor) = fetch_resolver_anchor(&state, credential_id.as_str()).await?
+        && anchor_mismatch(&existing_anchor, &anchor_reference, &content_hash_hex)
+    {
+        return Err(ApiError::BadRequest(
+            "credential anchor mismatch: reference/hash conflict detected".to_string(),
+        ));
+    }
+    let anchored = upsert_resolver_anchor(
+        &state,
+        ResolverAnchorUpsertRequest {
+            anchor_id: credential_id.clone(),
+            owner: access_token_claims.sub.clone(),
+            artifact_type: RESOLVER_ANCHOR_ARTIFACT_VC,
+            encrypted_reference: anchor_reference,
+            content_hash_hex,
+            status: RESOLVER_ANCHOR_STATUS_ACTIVE,
+        },
+    )
+    .await?;
 
     info!(
         event = "oidc4vci_credential_issue",
@@ -2560,6 +2616,8 @@ async fn issue_oidc4vci_credential(
         access_token_jti = %access_token_claims.jti,
         access_token_iat = access_token_claims.iat,
         c_nonce_expires_in = next_c_nonce_expires_in,
+        anchor_id = %anchored.anchor_id,
+        anchor_version = anchored.version,
         "issued oidc4vci credential"
     );
 
@@ -3062,9 +3120,9 @@ async fn process_oidc4vp_submission(
     validate_presentation_submission_semantics(binding.presentation_submission)?;
 
     let now = Utc::now();
-    let mut records = state.oidc4vp_request_objects.write().await;
+    let records = state.oidc4vp_request_objects.read().await;
     let record = records
-        .get_mut(binding.request_object_id)
+        .get(binding.request_object_id)
         .ok_or_else(|| ApiError::BadRequest("unknown request_object_id".to_string()))?;
     if record.used {
         return Err(ApiError::Conflict(
@@ -3092,6 +3150,7 @@ async fn process_oidc4vp_submission(
             "oidc4vp response binding does not match request_object".to_string(),
         ));
     }
+    drop(records);
 
     let replay_key = format!(
         "{}:{}:{}",
@@ -3099,11 +3158,69 @@ async fn process_oidc4vp_submission(
     );
     {
         let mut seen_submissions = state.oidc4vp_seen_submissions.write().await;
-        if !seen_submissions.insert(replay_key) {
+        if !seen_submissions.insert(replay_key.clone()) {
             return Err(ApiError::Conflict(
                 "oidc4vp response replay detected".to_string(),
             ));
         }
+    }
+
+    let presentation_submission = serde_json::to_vec(binding.presentation_submission)
+        .map_err(|_| ApiError::BadRequest("presentation_submission is invalid JSON".to_string()))?;
+    let anchor_id = format!("vp:{}", binding.transaction_id);
+    let anchor_reference = format!(
+        "enc://oidc4vp/{}/{}",
+        binding.request_object_id, binding.transaction_id
+    );
+    let content_hash_hex = sha256_hex_chunks(&[binding.vp_token.as_bytes(), &presentation_submission]);
+
+    if let Some(existing_anchor) = fetch_resolver_anchor(state, anchor_id.as_str()).await?
+        && anchor_mismatch(&existing_anchor, &anchor_reference, &content_hash_hex)
+    {
+        state
+            .oidc4vp_seen_submissions
+            .write()
+            .await
+            .remove(&replay_key);
+        return Err(ApiError::BadRequest(
+            "vp anchor mismatch: reference/hash conflict detected".to_string(),
+        ));
+    }
+
+    let anchor_result = upsert_resolver_anchor(
+        state,
+        ResolverAnchorUpsertRequest {
+            anchor_id: anchor_id.clone(),
+            owner: binding.session_id.to_string(),
+            artifact_type: RESOLVER_ANCHOR_ARTIFACT_VP,
+            encrypted_reference: anchor_reference.clone(),
+            content_hash_hex,
+            status: RESOLVER_ANCHOR_STATUS_VERIFIED,
+        },
+    )
+    .await;
+    if let Err(error) = anchor_result {
+        state
+            .oidc4vp_seen_submissions
+            .write()
+            .await
+            .remove(&replay_key);
+        return Err(error);
+    }
+
+    let mut records = state.oidc4vp_request_objects.write().await;
+    let record = records
+        .get_mut(binding.request_object_id)
+        .ok_or_else(|| ApiError::BadRequest("unknown request_object_id".to_string()))?;
+    if record.used {
+        state
+            .oidc4vp_seen_submissions
+            .write()
+            .await
+            .remove(&replay_key);
+        return Err(ApiError::Conflict(
+            "oidc4vp response already consumed for request_object_id".to_string(),
+        ));
     }
     record.used = true;
 
@@ -4229,6 +4346,91 @@ async fn fetch_resolved_did(
         },
         document: payload.document,
     })
+}
+
+fn sha256_hex_chunks(chunks: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    format!("0x{}", hex::encode(hasher.finalize()))
+}
+
+fn normalize_hex_hash(value: &str) -> String {
+    format!(
+        "0x{}",
+        value
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .to_ascii_lowercase()
+    )
+}
+
+fn anchor_mismatch(
+    anchor: &ResolverAnchorRecord,
+    expected_reference: &str,
+    expected_hash_hex: &str,
+) -> bool {
+    anchor.encrypted_reference != expected_reference
+        || normalize_hex_hash(&anchor.content_hash_hex) != normalize_hex_hash(expected_hash_hex)
+}
+
+async fn fetch_resolver_anchor(
+    state: &AppState,
+    anchor_id: &str,
+) -> Result<Option<ResolverAnchorRecord>, ApiError> {
+    let endpoint = format!("{}/v1/anchors/{anchor_id}", state.resolver_base_url);
+    let response = state
+        .http
+        .get(&endpoint)
+        .timeout(StdDuration::from_secs(3))
+        .send()
+        .await
+        .map_err(|error| ApiError::Upstream(format!("resolver anchor request failed: {error}")))?;
+
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(ApiError::Upstream(format!(
+            "resolver anchor query failed with status {}",
+            response.status()
+        )));
+    }
+
+    let payload: ResolverAnchorEnvelope = response
+        .json()
+        .await
+        .map_err(|error| ApiError::Upstream(format!("resolver anchor parse failed: {error}")))?;
+    Ok(Some(payload.anchor))
+}
+
+async fn upsert_resolver_anchor(
+    state: &AppState,
+    request: ResolverAnchorUpsertRequest,
+) -> Result<ResolverAnchorRecord, ApiError> {
+    let endpoint = format!("{}/v1/anchors", state.resolver_base_url);
+    let response = state
+        .http
+        .post(&endpoint)
+        .timeout(StdDuration::from_secs(5))
+        .json(&request)
+        .send()
+        .await
+        .map_err(|error| ApiError::Upstream(format!("resolver anchor upsert failed: {error}")))?;
+
+    if !response.status().is_success() {
+        return Err(ApiError::Upstream(format!(
+            "resolver anchor upsert returned status {}",
+            response.status()
+        )));
+    }
+    let payload: ResolverAnchorEnvelope = response
+        .json()
+        .await
+        .map_err(|error| ApiError::Upstream(format!("resolver anchor parse failed: {error}")))?;
+    Ok(payload.anchor)
 }
 
 fn did_state_changed(previous: &DidStateSnapshot, current: &DidStateSnapshot) -> bool {
@@ -6165,8 +6367,22 @@ mod tests {
 
     #[tokio::test]
     async fn oidc4vp_direct_post_response_accepts_valid_and_rejects_replay() {
+        let did = "did:dtg:dev:oidc4vp-anchor";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[3u8; 32]);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
         let state = AppState::new(
-            "http://127.0.0.1:1".to_string(),
+            resolver_base_url,
             DEFAULT_CHALLENGE_TTL_SECONDS,
             DEFAULT_AUTH_CODE_TTL_SECONDS,
             60,
@@ -6234,12 +6450,119 @@ mod tests {
             }
             _ => panic!("expected conflict for replayed direct_post"),
         }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_rejects_anchor_mismatch() {
+        let did = "did:dtg:dev:oidc4vp-anchor-mismatch";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[5u8; 32]);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url.clone(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-dp-mm".to_string(),
+            state: "state-dp-mm".to_string(),
+            session_id: "session-dp-mm".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-direct-post-mm",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+        let anchor_id = format!("vp:{}", created.transaction_id);
+        let anchor_seed = state
+            .http
+            .post(format!("{resolver_base_url}/v1/anchors"))
+            .json(&json!({
+                "anchorId": anchor_id,
+                "owner": create_request.session_id,
+                "artifactType": 1,
+                "encryptedReference": format!("enc://oidc4vp/{}/{}", created.request_object_id, created.transaction_id),
+                "contentHashHex": format!("0x{}", "99".repeat(32)),
+                "status": 2
+            }))
+            .send()
+            .await
+            .expect("seed mismatched anchor");
+        assert_eq!(anchor_seed.status(), StatusCode::OK);
+
+        let direct_post_request = Oidc4VpDirectPostResponseRequest {
+            request_object_id: created.request_object_id,
+            client_id: create_request.client_id,
+            redirect_uri: create_request.redirect_uri,
+            nonce: create_request.nonce,
+            state: create_request.state,
+            session_id: create_request.session_id,
+            transaction_id: created.transaction_id,
+            vp_token: "a.b.c".to_string(),
+            presentation_submission: json!({
+                "id": "submission-mm",
+                "descriptor_map": [{
+                    "id": "input-1",
+                    "path": "$.vp_token",
+                    "format": "jwt_vp_json"
+                }]
+            }),
+        };
+        let mismatch = handle_oidc4vp_direct_post_response(State(state), Json(direct_post_request))
+            .await
+            .expect_err("anchor mismatch should be rejected");
+        match mismatch {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("anchor mismatch"), "{message}");
+            }
+            _ => panic!("expected bad request for anchor mismatch"),
+        }
+
+        resolver_handle.abort();
     }
 
     #[tokio::test]
     async fn oidc4vp_direct_post_jwt_response_accepts_valid_and_rejects_tampered() {
+        let did = "did:dtg:dev:oidc4vp-anchor-jwt";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[4u8; 32]);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
         let state = AppState::new(
-            "http://127.0.0.1:1".to_string(),
+            resolver_base_url,
             DEFAULT_CHALLENGE_TTL_SECONDS,
             DEFAULT_AUTH_CODE_TTL_SECONDS,
             60,
@@ -6315,6 +6638,8 @@ mod tests {
             }
             _ => panic!("expected bad request for tampered direct_post.jwt"),
         }
+
+        resolver_handle.abort();
     }
 
     #[tokio::test]
@@ -6736,6 +7061,23 @@ mod tests {
         assert_eq!(
             issued.c_nonce_expires_in,
             Some(state.oidc4vci_c_nonce_ttl_seconds as u64)
+        );
+        let credential_id = claims["jti"]
+            .as_str()
+            .expect("credential should include jti anchor id");
+        let anchor_response = state
+            .http
+            .get(format!("{}/v1/anchors/{credential_id}", state.resolver_base_url))
+            .send()
+            .await
+            .expect("resolver anchor query");
+        assert_eq!(anchor_response.status(), StatusCode::OK);
+        let anchor_payload: serde_json::Value =
+            anchor_response.json().await.expect("resolver anchor body");
+        assert_eq!(anchor_payload["anchor"]["owner"], json!(did));
+        assert_eq!(
+            anchor_payload["anchor"]["contentHashHex"],
+            json!(sha256_hex_chunks(&[credential_jwt.as_bytes()]))
         );
 
         let nonce_record = state
@@ -7363,16 +7705,115 @@ mod tests {
         response_payload: serde_json::Value,
     ) -> (String, tokio::task::JoinHandle<()>) {
         let payload = Arc::new(response_payload);
-        let app = Router::new().route(
-            "/v1/dids/{did}",
-            get({
-                let payload = Arc::clone(&payload);
-                move |Path(_did): Path<String>| {
+        let anchors = Arc::new(RwLock::new(HashMap::<String, serde_json::Value>::new()));
+        let app = Router::new()
+            .route(
+                "/v1/dids/{did}",
+                get({
                     let payload = Arc::clone(&payload);
-                    async move { (StatusCode::OK, Json((*payload).clone())) }
-                }
-            }),
-        );
+                    move |Path(_did): Path<String>| {
+                        let payload = Arc::clone(&payload);
+                        async move { (StatusCode::OK, Json((*payload).clone())) }
+                    }
+                }),
+            )
+            .route(
+                "/v1/anchors",
+                post({
+                    let anchors = Arc::clone(&anchors);
+                    move |Json(request): Json<serde_json::Value>| {
+                        let anchors = Arc::clone(&anchors);
+                        async move {
+                            let Some(anchor_id) = request.get("anchorId").and_then(serde_json::Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "anchorId is required"})),
+                                );
+                            };
+                            let Some(owner) = request.get("owner").and_then(serde_json::Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "owner is required"})),
+                                );
+                            };
+                            let Some(artifact_type) = request.get("artifactType").and_then(serde_json::Value::as_u64) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "artifactType is required"})),
+                                );
+                            };
+                            let Some(encrypted_reference) = request.get("encryptedReference").and_then(serde_json::Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "encryptedReference is required"})),
+                                );
+                            };
+                            let Some(content_hash_hex) = request.get("contentHashHex").and_then(serde_json::Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "contentHashHex is required"})),
+                                );
+                            };
+                            let Some(status) = request.get("status").and_then(serde_json::Value::as_u64) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "status is required"})),
+                                );
+                            };
+
+                            let mut anchors = anchors.write().await;
+                            let version = anchors
+                                .get(anchor_id)
+                                .and_then(|existing| existing.get("version"))
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            let anchor = json!({
+                                "anchorId": anchor_id,
+                                "owner": owner,
+                                "artifactType": artifact_type,
+                                "encryptedReference": encrypted_reference,
+                                "contentHashHex": content_hash_hex,
+                                "status": status,
+                                "version": version,
+                                "createdBlock": 1,
+                                "updatedBlock": version
+                            });
+                            anchors.insert(anchor_id.to_string(), anchor.clone());
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "anchor": anchor,
+                                    "tx": {
+                                        "state": "simulated",
+                                        "finalized": false
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/anchors/{anchorId}",
+                get({
+                    let anchors = Arc::clone(&anchors);
+                    move |Path(anchor_id): Path<String>| {
+                        let anchors = Arc::clone(&anchors);
+                        async move {
+                            let anchors = anchors.read().await;
+                            if let Some(anchor) = anchors.get(anchor_id.as_str()) {
+                                (StatusCode::OK, Json(json!({ "anchor": anchor })))
+                            } else {
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({"code": "404", "message": "anchor not found"})),
+                                )
+                            }
+                        }
+                    }
+                }),
+            );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -7395,19 +7836,118 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         let payload = Arc::new(RwLock::new(initial_payload));
-        let app = Router::new().route(
-            "/v1/dids/{did}",
-            get({
-                let payload = Arc::clone(&payload);
-                move |Path(_did): Path<String>| {
+        let anchors = Arc::new(RwLock::new(HashMap::<String, serde_json::Value>::new()));
+        let app = Router::new()
+            .route(
+                "/v1/dids/{did}",
+                get({
                     let payload = Arc::clone(&payload);
-                    async move {
-                        let current = payload.read().await.clone();
-                        (StatusCode::OK, Json(current))
+                    move |Path(_did): Path<String>| {
+                        let payload = Arc::clone(&payload);
+                        async move {
+                            let current = payload.read().await.clone();
+                            (StatusCode::OK, Json(current))
+                        }
                     }
-                }
-            }),
-        );
+                }),
+            )
+            .route(
+                "/v1/anchors",
+                post({
+                    let anchors = Arc::clone(&anchors);
+                    move |Json(request): Json<serde_json::Value>| {
+                        let anchors = Arc::clone(&anchors);
+                        async move {
+                            let Some(anchor_id) = request.get("anchorId").and_then(serde_json::Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "anchorId is required"})),
+                                );
+                            };
+                            let Some(owner) = request.get("owner").and_then(serde_json::Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "owner is required"})),
+                                );
+                            };
+                            let Some(artifact_type) = request.get("artifactType").and_then(serde_json::Value::as_u64) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "artifactType is required"})),
+                                );
+                            };
+                            let Some(encrypted_reference) = request.get("encryptedReference").and_then(serde_json::Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "encryptedReference is required"})),
+                                );
+                            };
+                            let Some(content_hash_hex) = request.get("contentHashHex").and_then(serde_json::Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "contentHashHex is required"})),
+                                );
+                            };
+                            let Some(status) = request.get("status").and_then(serde_json::Value::as_u64) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code": "400", "message": "status is required"})),
+                                );
+                            };
+
+                            let mut anchors = anchors.write().await;
+                            let version = anchors
+                                .get(anchor_id)
+                                .and_then(|existing| existing.get("version"))
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            let anchor = json!({
+                                "anchorId": anchor_id,
+                                "owner": owner,
+                                "artifactType": artifact_type,
+                                "encryptedReference": encrypted_reference,
+                                "contentHashHex": content_hash_hex,
+                                "status": status,
+                                "version": version,
+                                "createdBlock": 1,
+                                "updatedBlock": version
+                            });
+                            anchors.insert(anchor_id.to_string(), anchor.clone());
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "anchor": anchor,
+                                    "tx": {
+                                        "state": "simulated",
+                                        "finalized": false
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/anchors/{anchorId}",
+                get({
+                    let anchors = Arc::clone(&anchors);
+                    move |Path(anchor_id): Path<String>| {
+                        let anchors = Arc::clone(&anchors);
+                        async move {
+                            let anchors = anchors.read().await;
+                            if let Some(anchor) = anchors.get(anchor_id.as_str()) {
+                                (StatusCode::OK, Json(json!({ "anchor": anchor })))
+                            } else {
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({"code": "404", "message": "anchor not found"})),
+                                )
+                            }
+                        }
+                    }
+                }),
+            );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

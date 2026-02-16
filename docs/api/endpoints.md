@@ -10,6 +10,9 @@
 - `GET /v1/dids/{did}?atBlock={n}` (runtime or chain backend)
 - `GET /v1/identifiers/{did}` (DID resolution envelope)
 - `GET /v1/dereference?didUrl={did-url}` (DID URL dereferencing envelope)
+- `POST /v1/anchors`
+- `GET /v1/anchors/{anchorId}`
+- `GET /v1/anchors?owner={owner}`
 - `PATCH /v1/dids/{did}`
 - `GET /v1/dids/{did}/history`
 - `GET /v1/dids/{did}/history?atBlock={n}` (runtime or chain backend)
@@ -28,6 +31,7 @@ Resolver backend mode:
 - `RESOLVER_BACKEND=runtime` (uses `did-runtime` dispatch and block snapshots)
 - `RESOLVER_BACKEND=chain` (uses `did-chain-client` event replay + typed storage reads)
   - required env: `CHAIN_WS_URL` (default `ws://127.0.0.1:9944`)
+  - optional env: `CHAIN_ANCHOR_SIGNER_URI` (enables direct on-chain anchor writes via `POST /v1/anchors`)
 
 Migration and capability negotiation env vars:
 - `MIGRATION_STAGE` (default `full_cutover`)
@@ -54,6 +58,7 @@ Chain mode write behavior:
 - `POST /v1/dids`, `PATCH /v1/dids/{did}`, `POST /rotate-key`, `POST /deactivate`, and `POST /recover` are blocked in `RESOLVER_BACKEND=chain`.
 - Those routes return `400` and instruct callers to use tx-intent endpoints.
 - Wallet clients must request a tx intent, sign/submit the extrinsic, then poll tx status.
+- `POST /v1/anchors` in chain mode requires resolver to run with `CHAIN_ANCHOR_SIGNER_URI`; otherwise it returns a signer-required failure.
 
 Capability negotiation contract (`GET /v1/capabilities`):
 
@@ -80,6 +85,13 @@ Capability negotiation contract (`GET /v1/capabilities`):
       "/v1/dids/{did}/recover"
     ],
     "directMutationEndpointsEnabled": false
+  },
+  "anchorFlow": {
+    "endpoints": [
+      "/v1/anchors",
+      "/v1/anchors/{anchorId}"
+    ],
+    "onChainPersistence": true
   },
   "migration": {
     "stage": "full_cutover",
@@ -112,6 +124,18 @@ Tx-intent response contract (`POST /v1/tx-intents/...`):
   }
 }
 ```
+
+Anchor upsert contract (`POST /v1/anchors`):
+- `anchorId` (string; unique anchor key, for example `vc:<uuid>` or `vp:<transaction_id>`)
+- `owner` (string; DID/session owner identifier)
+- `artifactType` (`0` = VC, `1` = VP)
+- `encryptedReference` (string; encrypted/off-chain reference pointer)
+- `contentHashHex` (`0x`-prefixed SHA-256 digest; 32 bytes)
+- `status` (`0` active, `1` revoked, `2` verified)
+
+Anchor query contracts:
+- `GET /v1/anchors/{anchorId}` -> `{ "anchor": { ... } }`
+- `GET /v1/anchors?owner=<owner>` -> `{ "owner": "<owner>", "anchors": [ ... ] }`
 
 Wallet-signed mutation quickstart (create):
 
@@ -304,13 +328,13 @@ Wire-format notes:
   - `/.well-known/openid-configuration/oidc4vp` publishes verifier metadata (`response_modes_supported`, `request_object_endpoint`, `request_object_signing_alg_values_supported`).
   - `/oidc4vp/request-object` generates signed request objects (`oauth-authz-req+jwt`) with nonce/state/session binding.
   - `/oidc4vp/request-object/validate` verifies signature, expiry, and nonce/state/session binding with replay protection.
-  - `/oidc4vp/response/direct-post` validates `vp_token` + `presentation_submission` semantics and enforces request-object transaction binding.
-  - `/oidc4vp/response/direct-post.jwt` validates signed JWT response payload, checks transaction binding, and rejects replay/tampered submissions.
+  - `/oidc4vp/response/direct-post` validates `vp_token` + `presentation_submission` semantics, enforces request-object transaction binding, and anchors VP reference/hash via resolver anchor API.
+  - `/oidc4vp/response/direct-post.jwt` validates signed JWT response payload, checks transaction binding, rejects replay/tampered submissions, and enforces anchored reference/hash parity when anchor already exists.
 - OIDC4VCI issuer and offer flow:
   - `/.well-known/openid-credential-issuer` and `/.well-known/openid-configuration/oidc4vci` publish issuer metadata (`credential_endpoint`, `credential_offer_endpoint`, `credential_configurations_supported`).
   - `/oidc4vci/credential-offers` creates pre-authorized credential offers bound to issuer-supported credential configuration IDs.
   - `/oidc4vci/credential-offers/{offer_id}` serves the offer document for URI-based wallet retrieval.
-  - `/oidc4vci/credentials` validates proof JWT (`aud`, `iss`, `nonce`, signature), enforces `access_token` scope + session binding, rotates `c_nonce`, and issues `vc+sd-jwt` credential payload.
+  - `/oidc4vci/credentials` validates proof JWT (`aud`, `iss`, `nonce`, signature), enforces `access_token` scope + session binding, rotates `c_nonce`, issues `vc+sd-jwt` credential payload, and anchors VC reference/hash via resolver anchor API.
   - Phase-1 policy is explicit and deterministic:
     - deferred issuance (`deferred=true`) is rejected (`400`)
     - multi-credential batch (`credential_configuration_ids` length > 1) is rejected (`400`)
@@ -445,6 +469,9 @@ Finality-gated OIDC behavior:
 - `POST /v1/tx-intents/dids/{did}/deactivate`
 - `POST /v1/tx-intents/dids/{did}/recover`
 - `GET /v1/tx-status/{extrinsic_hash}`
+- `POST /v1/anchors`
+- `GET /v1/anchors/{anchor_id}`
+- `GET /v1/anchors?owner={owner}`
 - `GET /v1/auth/authorize`
 - `POST /v1/auth/challenge`
 - `POST /v1/auth/verify`

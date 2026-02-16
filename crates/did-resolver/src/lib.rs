@@ -7,8 +7,9 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, RecoverDidRequest, RotateKeyRequest, UpdateDidRequest,
 };
 use did_chain_client::{
-    ChainClientConfig, ChainClientError, DidChainClient, DidDocumentInput, ServiceInput,
-    Sr25519PairSigner, TxIntent, TxLookupStatus, TxReceipt, VerificationMethodInput,
+    AnchorInput, AnchorRecord, ChainClientConfig, ChainClientError, DidChainClient,
+    DidDocumentInput, ServiceInput, Sr25519PairSigner, TxIntent, TxLookupStatus, TxReceipt,
+    VerificationMethodInput,
 };
 use did_core::{CreateDidInput, DidError, DidEvent, DidRecord, KeyType, RecoverDidInput};
 use did_runtime::{DidRuntime, RuntimeDispatchError};
@@ -297,6 +298,66 @@ impl SubxtDidChainReader {
     ) -> Result<Option<Vec<DidEvent>>, ChainClientError> {
         let client = self.client.read().await;
         client.replay_did_history_from_events(did, at_block).await
+    }
+
+    async fn submit_upsert_anchor(
+        &self,
+        signer: &Sr25519PairSigner,
+        input: AnchorInput,
+    ) -> Result<TxReceipt, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client.submit_upsert_anchor(signer, input.clone()).await
+        };
+        match first {
+            Ok(receipt) => Ok(receipt),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.submit_upsert_anchor(signer, input).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_anchor_raw(
+        &self,
+        anchor_id: &str,
+        at_block: Option<u32>,
+    ) -> Result<Option<AnchorRecord>, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client.fetch_anchor(anchor_id, at_block).await
+        };
+        match first {
+            Ok(anchor) => Ok(anchor),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.fetch_anchor(anchor_id, at_block).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn list_anchors_by_owner_raw(
+        &self,
+        owner: &str,
+        at_block: Option<u32>,
+    ) -> Result<Vec<AnchorRecord>, ChainClientError> {
+        let first = {
+            let client = self.client.read().await;
+            client.list_anchors_by_owner(owner, at_block).await
+        };
+        match first {
+            Ok(anchors) => Ok(anchors),
+            Err(error) if is_reconnectable_chain_error(&error) => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.list_anchors_by_owner(owner, at_block).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn build_create_did_intent(
@@ -827,6 +888,60 @@ impl ChainResolverEngine {
     ) -> Result<TxLookupStatus, ResolverError> {
         self.chain_reader
             .lookup_tx_status(extrinsic_hash, block_hash)
+            .await
+            .map_err(ResolverError::from)
+    }
+
+    pub async fn upsert_anchor(
+        &self,
+        input: AnchorInput,
+    ) -> Result<(AnchorRecord, MutationTxStatus), ResolverError> {
+        let signer = self.signer_required()?;
+        let anchor_id = input.anchor_id.clone();
+        let receipt = self
+            .chain_reader
+            .submit_upsert_anchor(signer, input)
+            .await
+            .map_err(ResolverError::from)?;
+        let anchor = self
+            .chain_reader
+            .fetch_anchor_raw(anchor_id.as_str(), None)
+            .await
+            .map_err(ResolverError::from)?
+            .ok_or_else(|| {
+                ResolverError::Store(StoreError::Operation(format!(
+                    "anchor not found after mutation: {anchor_id}"
+                )))
+            })?;
+        Ok((anchor, MutationTxStatus::from_receipt(receipt)))
+    }
+
+    pub async fn anchor(
+        &self,
+        anchor_id: &str,
+        at_block: Option<u64>,
+    ) -> Result<Option<AnchorRecord>, ResolverError> {
+        let at_block = at_block
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|error| StoreError::InvalidQuery(error.to_string()))?;
+        self.chain_reader
+            .fetch_anchor_raw(anchor_id, at_block)
+            .await
+            .map_err(ResolverError::from)
+    }
+
+    pub async fn anchors_by_owner(
+        &self,
+        owner: &str,
+        at_block: Option<u64>,
+    ) -> Result<Vec<AnchorRecord>, ResolverError> {
+        let at_block = at_block
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|error| StoreError::InvalidQuery(error.to_string()))?;
+        self.chain_reader
+            .list_anchors_by_owner_raw(owner, at_block)
             .await
             .map_err(ResolverError::from)
     }

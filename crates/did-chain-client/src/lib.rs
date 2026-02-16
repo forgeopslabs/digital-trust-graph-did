@@ -14,7 +14,7 @@ use sp_runtime::{
 use subxt::{
     Config, OnlineClient, PolkadotConfig,
     config::substrate::{AccountId32, MultiSignature},
-    ext::codec::{Compact, Encode},
+    ext::codec::{Compact, Decode, Encode},
     tx::{Payload, Signer, SubmittableTransaction},
     utils::{AccountId32 as SubxtAccountId32, H256},
 };
@@ -205,6 +205,31 @@ pub struct TxLookupStatus {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorInput {
+    pub anchor_id: String,
+    pub owner: String,
+    pub artifact_type: u8,
+    pub encrypted_reference: String,
+    pub content_hash_hex: String,
+    pub status: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorRecord {
+    pub anchor_id: String,
+    pub owner: String,
+    pub artifact_type: u8,
+    pub encrypted_reference: String,
+    pub content_hash_hex: String,
+    pub status: u8,
+    pub version: u32,
+    pub created_block: u32,
+    pub updated_block: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct DidChangedEvent {
     pub block_number: u32,
@@ -245,6 +270,19 @@ pub enum ChainClientError {
 pub struct DidChainClient {
     client: OnlineClient<PolkadotConfig>,
     config: ChainClientConfig,
+}
+
+#[derive(Debug, Decode, Encode)]
+struct RawAnchorRecord {
+    anchor_id: Vec<u8>,
+    owner: Vec<u8>,
+    artifact_type: u8,
+    reference: Vec<u8>,
+    content_hash: Vec<u8>,
+    status: u8,
+    version: u32,
+    created_block: u32,
+    updated_block: u32,
 }
 
 impl DidChainClient {
@@ -751,6 +789,110 @@ impl DidChainClient {
         self.submit_payload(&tx, signer).await
     }
 
+    pub async fn submit_upsert_anchor<S>(
+        &self,
+        signer: &S,
+        input: AnchorInput,
+    ) -> Result<TxReceipt, ChainClientError>
+    where
+        S: DidTransactionSigner,
+    {
+        let content_hash = decode_anchor_hash_hex(&input.content_hash_hex)?;
+        let tx = subxt::dynamic::tx(
+            "Did",
+            "upsert_anchor",
+            vec![
+                subxt::dynamic::Value::from_bytes(input.anchor_id.as_bytes()),
+                subxt::dynamic::Value::from_bytes(input.owner.as_bytes()),
+                subxt::dynamic::Value::u128(u128::from(input.artifact_type)),
+                subxt::dynamic::Value::from_bytes(input.encrypted_reference.as_bytes()),
+                subxt::dynamic::Value::from_bytes(&content_hash),
+                subxt::dynamic::Value::u128(u128::from(input.status)),
+            ],
+        );
+        self.submit_payload(&tx, signer).await
+    }
+
+    pub async fn fetch_anchor(
+        &self,
+        anchor_id: &str,
+        at_block: Option<u32>,
+    ) -> Result<Option<AnchorRecord>, ChainClientError> {
+        let key = self.anchor_storage_key(anchor_id)?;
+        let value = match at_block {
+            Some(target) => {
+                let hash = self
+                    .block_hash(target)
+                    .await?
+                    .ok_or_else(|| ChainClientError::NotFound(format!("block {target}")))?;
+                self.client
+                    .storage()
+                    .at(hash)
+                    .fetch_raw(key)
+                    .await
+                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+            }
+            None => {
+                self.client
+                    .storage()
+                    .at_latest()
+                    .await
+                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+                    .fetch_raw(key)
+                    .await
+                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+            }
+        };
+
+        let Some(value) = value else {
+            return Ok(None);
+        };
+
+        let raw = decode_raw_anchor_record(&value)?;
+        Ok(Some(map_anchor_record(raw)))
+    }
+
+    pub async fn list_anchors_by_owner(
+        &self,
+        owner: &str,
+        at_block: Option<u32>,
+    ) -> Result<Vec<AnchorRecord>, ChainClientError> {
+        let key = self.anchor_owner_index_storage_key(owner)?;
+        let value = match at_block {
+            Some(target) => {
+                let hash = self
+                    .block_hash(target)
+                    .await?
+                    .ok_or_else(|| ChainClientError::NotFound(format!("block {target}")))?;
+                self.client
+                    .storage()
+                    .at(hash)
+                    .fetch_raw(key)
+                    .await
+                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+            }
+            None => {
+                self.client
+                    .storage()
+                    .at_latest()
+                    .await
+                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+                    .fetch_raw(key)
+                    .await
+                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+            }
+        };
+
+        let anchor_ids = decode_anchor_owner_index(value)?;
+        let mut anchors = Vec::with_capacity(anchor_ids.len());
+        for anchor_id in anchor_ids {
+            if let Some(anchor) = self.fetch_anchor(anchor_id.as_str(), at_block).await? {
+                anchors.push(anchor);
+            }
+        }
+        Ok(anchors)
+    }
+
     pub async fn submit_signed_extrinsic_hex(
         &self,
         signed_extrinsic_hex: &str,
@@ -771,10 +913,8 @@ impl DidChainClient {
 
         let retries = self.config.max_submit_retries.max(1);
         for attempt in 1..=retries {
-            let transaction = SubmittableTransaction::from_bytes(
-                self.client.clone(),
-                signed_extrinsic.clone(),
-            );
+            let transaction =
+                SubmittableTransaction::from_bytes(self.client.clone(), signed_extrinsic.clone());
             let extrinsic_hash = to_hex_hash(transaction.hash());
 
             let submit = timeout(self.config.request_timeout, transaction.submit_and_watch())
@@ -966,7 +1106,9 @@ impl DidChainClient {
 
         let partial = timeout(
             self.config.request_timeout,
-            self.client.tx().create_partial(tx, &account, Default::default()),
+            self.client
+                .tx()
+                .create_partial(tx, &account, Default::default()),
         )
         .await
         .map_err(|_| ChainClientError::RequestTimeout)?
@@ -1123,6 +1265,30 @@ impl DidChainClient {
             "Did",
             "DidControllerAccounts",
             vec![subxt::dynamic::Value::from_bytes(did.as_bytes())],
+        );
+        self.client
+            .storage()
+            .address_bytes(&query)
+            .map_err(|error| ChainClientError::Rpc(error.to_string()))
+    }
+
+    fn anchor_storage_key(&self, anchor_id: &str) -> Result<Vec<u8>, ChainClientError> {
+        let query = subxt::dynamic::storage(
+            "Did",
+            "Anchors",
+            vec![subxt::dynamic::Value::from_bytes(anchor_id.as_bytes())],
+        );
+        self.client
+            .storage()
+            .address_bytes(&query)
+            .map_err(|error| ChainClientError::Rpc(error.to_string()))
+    }
+
+    fn anchor_owner_index_storage_key(&self, owner: &str) -> Result<Vec<u8>, ChainClientError> {
+        let query = subxt::dynamic::storage(
+            "Did",
+            "AnchorIndexByOwner",
+            vec![subxt::dynamic::Value::from_bytes(owner.as_bytes())],
         );
         self.client
             .storage()
@@ -1451,6 +1617,47 @@ fn decode_controller_accounts(value: Option<Vec<u8>>) -> Result<Vec<String>, Cha
     Ok(controllers)
 }
 
+fn decode_raw_anchor_record(bytes: &[u8]) -> Result<RawAnchorRecord, ChainClientError> {
+    let mut cursor = bytes;
+    let record = RawAnchorRecord::decode(&mut cursor)
+        .map_err(|error| ChainClientError::InvalidData(format!("anchor record: {error}")))?;
+    if !cursor.is_empty() {
+        return Err(ChainClientError::InvalidData(
+            "anchor record contains trailing bytes".to_string(),
+        ));
+    }
+    Ok(record)
+}
+
+fn decode_anchor_owner_index(value: Option<Vec<u8>>) -> Result<Vec<String>, ChainClientError> {
+    let Some(raw) = value else {
+        return Ok(vec![]);
+    };
+    let mut bytes = raw.as_slice();
+    let decoded = <Vec<Vec<u8>> as Decode>::decode(&mut bytes)
+        .map_err(|error| ChainClientError::InvalidData(format!("anchor owner index: {error}")))?;
+    if !bytes.is_empty() {
+        return Err(ChainClientError::InvalidData(
+            "anchor owner index contains trailing bytes".to_string(),
+        ));
+    }
+    Ok(decoded.into_iter().map(|value| bytes_to_string(&value)).collect())
+}
+
+fn map_anchor_record(record: RawAnchorRecord) -> AnchorRecord {
+    AnchorRecord {
+        anchor_id: bytes_to_string(&record.anchor_id),
+        owner: bytes_to_string(&record.owner),
+        artifact_type: record.artifact_type,
+        encrypted_reference: bytes_to_string(&record.reference),
+        content_hash_hex: to_hex_hash(record.content_hash),
+        status: record.status,
+        version: record.version,
+        created_block: record.created_block,
+        updated_block: record.updated_block,
+    }
+}
+
 fn bytes_to_string(value: &[u8]) -> String {
     String::from_utf8_lossy(value).to_string()
 }
@@ -1461,13 +1668,34 @@ fn to_hex_hash(hash: impl AsRef<[u8]>) -> String {
 
 fn decode_prefixed_hex(value: &str, field_name: &str) -> Result<Vec<u8>, ChainClientError> {
     let normalized = value.trim();
-    let normalized = normalized.strip_prefix("0x").unwrap_or(normalized);
+    let normalized = normalized
+        .strip_prefix("0x")
+        .or_else(|| normalized.strip_prefix("0X"))
+        .unwrap_or(normalized);
     let bytes = hex::decode(normalized).map_err(|error| {
         ChainClientError::InvalidData(format!("invalid {field_name} hex: {error}"))
     })?;
     if bytes.is_empty() {
         return Err(ChainClientError::InvalidData(format!(
             "{field_name} cannot be empty",
+        )));
+    }
+    Ok(bytes)
+}
+
+fn decode_anchor_hash_hex(value: &str) -> Result<Vec<u8>, ChainClientError> {
+    let trimmed = value.trim();
+    let normalized =
+        if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+            trimmed.to_string()
+        } else {
+            format!("0x{trimmed}")
+        };
+    let bytes = decode_prefixed_hex(&normalized, "anchor content hash")?;
+    if bytes.len() != 32 {
+        return Err(ChainClientError::InvalidData(format!(
+            "anchor content hash must be 32 bytes, got {}",
+            bytes.len()
         )));
     }
     Ok(bytes)
@@ -1594,7 +1822,10 @@ mod tests {
         );
 
         let invalid_account = parse_subxt_account_id("not-an-ss58-account");
-        assert!(matches!(invalid_account, Err(ChainClientError::InvalidData(_))));
+        assert!(matches!(
+            invalid_account,
+            Err(ChainClientError::InvalidData(_))
+        ));
     }
 
     #[test]
@@ -1622,7 +1853,9 @@ mod tests {
         };
 
         assert_eq!(
-            intent.signer_payload_bytes().expect("decode signer payload"),
+            intent
+                .signer_payload_bytes()
+                .expect("decode signer payload"),
             vec![1, 2, 3]
         );
         assert_eq!(
@@ -1726,6 +1959,50 @@ mod tests {
             decode_prefixed_hex("0xzz", "signed extrinsic"),
             Err(ChainClientError::InvalidData(_))
         ));
+    }
+
+    #[test]
+    fn decode_anchor_hash_hex_enforces_32_byte_length() {
+        let valid = decode_anchor_hash_hex(&format!("0x{}", "11".repeat(32)))
+            .expect("valid 32-byte hash should decode");
+        assert_eq!(valid.len(), 32);
+
+        let invalid = decode_anchor_hash_hex("0x11").expect_err("short hash should fail");
+        assert!(matches!(invalid, ChainClientError::InvalidData(_)));
+    }
+
+    #[test]
+    fn map_anchor_record_and_owner_index_decode_scale_payloads() {
+        let raw = RawAnchorRecord {
+            anchor_id: b"anchor:test:1".to_vec(),
+            owner: b"did:dtg:dev:alice".to_vec(),
+            artifact_type: 0,
+            reference: b"enc://wallet.local/credential/1".to_vec(),
+            content_hash: vec![0xAB; 32],
+            status: 2,
+            version: 4,
+            created_block: 12,
+            updated_block: 14,
+        };
+        let encoded = raw.encode();
+        let decoded = decode_raw_anchor_record(&encoded).expect("decode anchor record");
+        let mapped = map_anchor_record(decoded);
+        assert_eq!(mapped.anchor_id, "anchor:test:1");
+        assert_eq!(mapped.owner, "did:dtg:dev:alice");
+        assert_eq!(mapped.artifact_type, 0);
+        assert_eq!(mapped.status, 2);
+        assert_eq!(mapped.version, 4);
+        assert_eq!(
+            mapped.content_hash_hex,
+            format!("0x{}", "ab".repeat(32))
+        );
+
+        let index_bytes = vec![b"anchor:test:1".to_vec(), b"anchor:test:2".to_vec()].encode();
+        let owner_index = decode_anchor_owner_index(Some(index_bytes)).expect("decode owner index");
+        assert_eq!(
+            owner_index,
+            vec!["anchor:test:1".to_string(), "anchor:test:2".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -1887,6 +2164,48 @@ mod tests {
         assert!(actions.contains(&DidAction::KeyRotated));
         assert!(actions.contains(&DidAction::Deactivated));
         assert!(actions.contains(&DidAction::Recovered));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local devnet with did-enabled runtime"]
+    async fn integration_submits_and_queries_anchors_on_devnet() {
+        let client = DidChainClient::connect(ChainClientConfig::default())
+            .await
+            .expect("connect chain client");
+        let signer = Sr25519PairSigner::from_uri("//Alice").expect("load Alice signer");
+
+        let owner = unique_test_did();
+        let anchor_id = format!("anchor:{owner}:vc:1");
+        let receipt = client
+            .submit_upsert_anchor(
+                &signer,
+                AnchorInput {
+                    anchor_id: anchor_id.clone(),
+                    owner: owner.clone(),
+                    artifact_type: 0,
+                    encrypted_reference: format!("enc://wallet.local/credentials/{owner}/1"),
+                    content_hash_hex: format!("0x{}", "aa".repeat(32)),
+                    status: 0,
+                },
+            )
+            .await
+            .expect("submit anchor");
+        assert!(receipt.finalized);
+
+        let anchor = client
+            .fetch_anchor(anchor_id.as_str(), None)
+            .await
+            .expect("fetch anchor")
+            .expect("anchor should exist");
+        assert_eq!(anchor.anchor_id, anchor_id);
+        assert_eq!(anchor.owner, owner);
+        assert_eq!(anchor.content_hash_hex, format!("0x{}", "aa".repeat(32)));
+
+        let anchors = client
+            .list_anchors_by_owner(anchor.owner.as_str(), None)
+            .await
+            .expect("list anchors");
+        assert!(anchors.iter().any(|entry| entry.anchor_id == anchor.anchor_id));
     }
 
     #[tokio::test]

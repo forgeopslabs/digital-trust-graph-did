@@ -13,7 +13,10 @@ use did_api_types::{
     CreateDidRequest, DeactivateDidRequest, ErrorResponse, RecoverDidRequest, RotateKeyRequest,
     UpdateDidRequest,
 };
-use did_chain_client::{ChainClientConfig, ChainClientError, DidChainClient};
+use did_chain_client::{
+    AnchorInput, AnchorRecord, ChainClientConfig, ChainClientError, DidChainClient,
+    Sr25519PairSigner,
+};
 use did_core::validate_did;
 use did_resolver::{
     ChainResolverEngine, InMemoryDidStore, ResolverEngine, ResolverError, RuntimeResolverEngine,
@@ -55,6 +58,7 @@ struct AppState {
     rate_limiter: RateLimiter,
     tx_intent_ttl_seconds: i64,
     tx_intent_signer_limiter: RateLimiter,
+    anchors: Arc<RwLock<HashMap<String, AnchorRecord>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +111,24 @@ impl RateLimiter {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct BlockQuery {
+    at_block: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnchorUpsertRequest {
+    anchor_id: String,
+    owner: String,
+    artifact_type: u8,
+    encrypted_reference: String,
+    content_hash_hex: String,
+    status: u8,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AnchorListQuery {
+    owner: String,
     at_block: Option<u64>,
 }
 
@@ -216,7 +238,19 @@ async fn main() {
             })
             .await
             .expect("connect did chain client");
-            ResolverBackend::Chain(Box::new(ChainResolverEngine::new(chain_client)))
+            let anchor_signer = std::env::var("CHAIN_ANCHOR_SIGNER_URI")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(|uri| {
+                    Sr25519PairSigner::from_uri(uri.as_str())
+                        .expect("valid CHAIN_ANCHOR_SIGNER_URI")
+                });
+            let engine = match anchor_signer {
+                Some(signer) => ChainResolverEngine::with_signer(chain_client, signer),
+                None => ChainResolverEngine::new(chain_client),
+            };
+            ResolverBackend::Chain(Box::new(engine))
         }
         _ => ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
     };
@@ -240,11 +274,12 @@ async fn main() {
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(DEFAULT_TX_INTENT_TTL_SECONDS)
         .max(1);
-    let tx_intent_signer_window_seconds = std::env::var("TX_INTENT_SIGNER_RATE_LIMIT_WINDOW_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS)
-        .max(1);
+    let tx_intent_signer_window_seconds =
+        std::env::var("TX_INTENT_SIGNER_RATE_LIMIT_WINDOW_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS)
+            .max(1);
     let tx_intent_signer_max_requests = std::env::var("TX_INTENT_SIGNER_RATE_LIMIT_MAX_REQUESTS")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
@@ -260,6 +295,7 @@ async fn main() {
             tx_intent_signer_window_seconds,
             tx_intent_signer_max_requests,
         ),
+        anchors: Arc::new(RwLock::new(HashMap::new())),
     };
     let app = build_app(state.clone());
 
@@ -299,12 +335,17 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/dids/{did}", get(resolve_did).patch(update_did))
         .route("/v1/identifiers/{did}", get(resolve_did_envelope))
         .route("/v1/dereference", get(dereference_did_url))
+        .route("/v1/anchors", post(upsert_anchor).get(list_anchors))
+        .route("/v1/anchors/{anchorId}", get(get_anchor))
         .route("/v1/dids/{did}/history", get(get_history))
         .route("/v1/dids/{did}/rotate-key", post(rotate_key))
         .route("/v1/dids/{did}/deactivate", post(deactivate_did))
         .route("/v1/dids/{did}/recover", post(recover_did))
         .route("/v1/tx-intents/dids", post(create_did_tx_intent))
-        .route("/v1/tx-intents/dids/{did}/update", post(update_did_tx_intent))
+        .route(
+            "/v1/tx-intents/dids/{did}/update",
+            post(update_did_tx_intent),
+        )
         .route(
             "/v1/tx-intents/dids/{did}/rotate-key",
             post(rotate_key_tx_intent),
@@ -313,7 +354,10 @@ fn build_app(state: AppState) -> Router {
             "/v1/tx-intents/dids/{did}/deactivate",
             post(deactivate_did_tx_intent),
         )
-        .route("/v1/tx-intents/dids/{did}/recover", post(recover_did_tx_intent))
+        .route(
+            "/v1/tx-intents/dids/{did}/recover",
+            post(recover_did_tx_intent),
+        )
         .route("/v1/tx-status/{extrinsicHash}", get(get_tx_status))
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
@@ -462,6 +506,10 @@ fn resolver_capabilities_payload(
         "/v1/dids/{did}/deactivate",
         "/v1/dids/{did}/recover"
     ]);
+    let anchor_endpoints = json!([
+        "/v1/anchors",
+        "/v1/anchors/{anchorId}"
+    ]);
 
     let direct_mutation_endpoints_enabled =
         direct_mutations_supported && migration.legacy_write_compatibility_enabled;
@@ -482,6 +530,10 @@ fn resolver_capabilities_payload(
             "txStatusEndpoint": "/v1/tx-status/{extrinsicHash}",
             "directMutationEndpoints": direct_mutation_endpoints,
             "directMutationEndpointsEnabled": direct_mutation_endpoints_enabled
+        },
+        "anchorFlow": {
+            "endpoints": anchor_endpoints,
+            "onChainPersistence": matches!(backend, "chain")
         },
         "migration": {
             "stage": migration.stage,
@@ -556,6 +608,170 @@ async fn create_did(
     };
 
     Ok(Json(mutation_response(record, tx_status)))
+}
+
+fn normalize_anchor_hash_hex(value: &str) -> Result<String, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest(
+            "contentHashHex must not be empty".to_string(),
+        ));
+    }
+    let normalized = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let decoded = hex::decode(normalized)
+        .map_err(|error| ApiError::BadRequest(format!("contentHashHex is invalid: {error}")))?;
+    if decoded.len() != 32 {
+        return Err(ApiError::BadRequest(
+            "contentHashHex must decode to 32 bytes".to_string(),
+        ));
+    }
+    Ok(format!("0x{}", hex::encode(decoded)))
+}
+
+fn to_anchor_input(request: AnchorUpsertRequest) -> Result<AnchorInput, ApiError> {
+    if request.anchor_id.trim().is_empty() {
+        return Err(ApiError::BadRequest("anchorId must not be empty".to_string()));
+    }
+    if request.owner.trim().is_empty() {
+        return Err(ApiError::BadRequest("owner must not be empty".to_string()));
+    }
+    if request.encrypted_reference.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "encryptedReference must not be empty".to_string(),
+        ));
+    }
+
+    Ok(AnchorInput {
+        anchor_id: request.anchor_id,
+        owner: request.owner,
+        artifact_type: request.artifact_type,
+        encrypted_reference: request.encrypted_reference,
+        content_hash_hex: normalize_anchor_hash_hex(&request.content_hash_hex)?,
+        status: request.status,
+    })
+}
+
+async fn upsert_anchor_in_memory(
+    state: &AppState,
+    input: AnchorInput,
+) -> Result<AnchorRecord, ApiError> {
+    let mut anchors = state.anchors.write().await;
+    if let Some(existing) = anchors.get_mut(&input.anchor_id) {
+        if existing.owner != input.owner {
+            return Err(ApiError::Conflict(format!(
+                "anchor owner mismatch for {}",
+                input.anchor_id
+            )));
+        }
+        existing.artifact_type = input.artifact_type;
+        existing.encrypted_reference = input.encrypted_reference;
+        existing.content_hash_hex = input.content_hash_hex;
+        existing.status = input.status;
+        existing.version = existing.version.saturating_add(1);
+        existing.updated_block = existing.updated_block.saturating_add(1);
+        return Ok(existing.clone());
+    }
+
+    let next_block = u32::try_from(anchors.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
+    let record = AnchorRecord {
+        anchor_id: input.anchor_id.clone(),
+        owner: input.owner,
+        artifact_type: input.artifact_type,
+        encrypted_reference: input.encrypted_reference,
+        content_hash_hex: input.content_hash_hex,
+        status: input.status,
+        version: 1,
+        created_block: next_block,
+        updated_block: next_block,
+    };
+    anchors.insert(input.anchor_id, record.clone());
+    Ok(record)
+}
+
+async fn upsert_anchor(
+    State(state): State<AppState>,
+    Json(request): Json<AnchorUpsertRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let input = to_anchor_input(request)?;
+    let response = match &state.backend {
+        ResolverBackend::Chain(engine) => {
+            let (anchor, tx) = engine.upsert_anchor(input).await.map_err(ApiError::from)?;
+            json!({ "anchor": anchor, "tx": tx })
+        }
+        ResolverBackend::InMemory(_) | ResolverBackend::Runtime(_) => {
+            let anchor = upsert_anchor_in_memory(&state, input).await?;
+            json!({
+                "anchor": anchor,
+                "tx": {
+                    "state": "simulated",
+                    "extrinsicHash": serde_json::Value::Null,
+                    "blockHash": serde_json::Value::Null,
+                    "blockNumber": serde_json::Value::Null,
+                    "finalized": false,
+                    "detail": "inmemory/runtime backend does not persist anchor mutations on-chain"
+                }
+            })
+        }
+    };
+
+    Ok(Json(response))
+}
+
+async fn get_anchor(
+    State(state): State<AppState>,
+    Path(anchor_id): Path<String>,
+    Query(query): Query<BlockQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if anchor_id.trim().is_empty() {
+        return Err(ApiError::BadRequest("anchorId must not be empty".to_string()));
+    }
+    let anchor = match &state.backend {
+        ResolverBackend::Chain(engine) => engine
+            .anchor(anchor_id.as_str(), query.at_block)
+            .await
+            .map_err(ApiError::from)?,
+        ResolverBackend::InMemory(_) | ResolverBackend::Runtime(_) => {
+            state.anchors.read().await.get(&anchor_id).cloned()
+        }
+    }
+    .ok_or_else(|| ApiError::NotFound(format!("anchor not found: {anchor_id}")))?;
+
+    Ok(Json(json!({ "anchor": anchor })))
+}
+
+async fn list_anchors(
+    State(state): State<AppState>,
+    Query(query): Query<AnchorListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let owner = query.owner.trim().to_string();
+    if owner.is_empty() {
+        return Err(ApiError::BadRequest("owner is required".to_string()));
+    }
+
+    let mut anchors = match &state.backend {
+        ResolverBackend::Chain(engine) => engine
+            .anchors_by_owner(owner.as_str(), query.at_block)
+            .await
+            .map_err(ApiError::from)?,
+        ResolverBackend::InMemory(_) | ResolverBackend::Runtime(_) => state
+            .anchors
+            .read()
+            .await
+            .values()
+            .filter(|record| record.owner == owner)
+            .cloned()
+            .collect(),
+    };
+    anchors.sort_by(|left, right| left.anchor_id.cmp(&right.anchor_id));
+    Ok(Json(json!({
+        "owner": owner,
+        "anchors": anchors
+    })))
 }
 
 async fn resolve_did(
@@ -1342,7 +1558,11 @@ async fn enforce_tx_intent_signer_limit(
         ));
     }
 
-    let key = format!("tx_intent_signer:{}:{}", operation, signer_account.to_ascii_lowercase());
+    let key = format!(
+        "tx_intent_signer:{}:{}",
+        operation,
+        signer_account.to_ascii_lowercase()
+    );
     if !state.tx_intent_signer_limiter.allow(&key).await {
         tracing::warn!(
             event = "abuse_control_decision",
@@ -1451,6 +1671,9 @@ fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static 
     match (method.as_str(), path) {
         (_, "/healthz") | (_, "/readyz") => None,
         ("POST", "/v1/dids") => Some("did_create"),
+        ("POST", "/v1/anchors") => Some("anchor_upsert"),
+        ("GET", "/v1/anchors") => Some("anchor_list"),
+        ("GET", value) if value.starts_with("/v1/anchors/") => Some("anchor_get"),
         ("PATCH", value) if value.starts_with("/v1/dids/") && !value.ends_with("/history") => {
             Some("did_update")
         }
@@ -1710,10 +1933,7 @@ mod tests {
         };
 
         let payload = resolver_capabilities_payload("chain", false, &migration);
-        assert_eq!(
-            payload["writeFlow"]["mode"],
-            json!("wallet_tx_intent_only")
-        );
+        assert_eq!(payload["writeFlow"]["mode"], json!("wallet_tx_intent_only"));
         assert_eq!(payload["writeFlow"]["txIntentRequired"], json!(true));
         assert_eq!(
             payload["writeFlow"]["directMutationEndpointsEnabled"],
@@ -1732,6 +1952,7 @@ mod tests {
                 DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
                 DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
             ),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -1793,6 +2014,7 @@ mod tests {
             rate_limiter: RateLimiter::new(60, 120),
             tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
             tx_intent_signer_limiter: RateLimiter::new(60, 1),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
         };
 
         enforce_tx_intent_signer_limit(
@@ -1824,10 +2046,8 @@ mod tests {
             runtime_min_balance: 1_000,
             rate_limiter: RateLimiter::new(60, 1),
             tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
-            tx_intent_signer_limiter: RateLimiter::new(
-                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
-                1,
-            ),
+            tx_intent_signer_limiter: RateLimiter::new(DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS, 1),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -1851,6 +2071,116 @@ mod tests {
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         let body: ErrorResponse = second.json().await.expect("rate limit response");
         assert_eq!(body.code, "429");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn anchor_endpoints_upsert_and_query_records() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
+            ),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+        let owner = "did:dtg:dev:alice";
+        let anchor_id = "anchor:did:dtg:dev:alice:vc:1";
+
+        let upsert_response = client
+            .post(format!("{base_url}/v1/anchors"))
+            .json(&json!({
+                "anchorId": anchor_id,
+                "owner": owner,
+                "artifactType": 0,
+                "encryptedReference": "enc://wallet.local/credentials/alice/1",
+                "contentHashHex": format!("0x{}", "11".repeat(32)),
+                "status": 0
+            }))
+            .send()
+            .await
+            .expect("anchor upsert request");
+        assert_eq!(upsert_response.status(), StatusCode::OK);
+        let upsert_body: serde_json::Value = upsert_response.json().await.expect("upsert body");
+        assert_eq!(upsert_body["anchor"]["anchorId"], json!(anchor_id));
+        assert_eq!(upsert_body["anchor"]["version"], json!(1));
+
+        let get_response = client
+            .get(format!("{base_url}/v1/anchors/{anchor_id}"))
+            .send()
+            .await
+            .expect("get anchor request");
+        assert_eq!(get_response.status(), StatusCode::OK);
+        let get_body: serde_json::Value = get_response.json().await.expect("get anchor body");
+        assert_eq!(get_body["anchor"]["owner"], json!(owner));
+
+        let list_response = client
+            .get(format!("{base_url}/v1/anchors"))
+            .query(&[("owner", owner)])
+            .send()
+            .await
+            .expect("list anchor request");
+        assert_eq!(list_response.status(), StatusCode::OK);
+        let list_body: serde_json::Value = list_response.json().await.expect("list anchor body");
+        assert_eq!(list_body["anchors"].as_array().map(Vec::len), Some(1));
+
+        let update_response = client
+            .post(format!("{base_url}/v1/anchors"))
+            .json(&json!({
+                "anchorId": anchor_id,
+                "owner": owner,
+                "artifactType": 0,
+                "encryptedReference": "enc://wallet.local/credentials/alice/1?v=2",
+                "contentHashHex": format!("0x{}", "22".repeat(32)),
+                "status": 1
+            }))
+            .send()
+            .await
+            .expect("update anchor request");
+        assert_eq!(update_response.status(), StatusCode::OK);
+        let update_body: serde_json::Value = update_response.json().await.expect("update body");
+        assert_eq!(update_body["anchor"]["version"], json!(2));
+        assert_eq!(update_body["anchor"]["status"], json!(1));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn anchor_upsert_rejects_invalid_hash_length() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
+            ),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+
+        let response = client
+            .post(format!("{base_url}/v1/anchors"))
+            .json(&json!({
+                "anchorId": "anchor:bad:1",
+                "owner": "did:dtg:dev:alice",
+                "artifactType": 0,
+                "encryptedReference": "enc://wallet.local/credentials/alice/1",
+                "contentHashHex": "0x1234",
+                "status": 0
+            }))
+            .send()
+            .await
+            .expect("bad hash request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
         handle.abort();
     }
@@ -1904,6 +2234,7 @@ mod tests {
                 DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
                 DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
             ),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -2072,6 +2403,7 @@ mod tests {
                 DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
                 DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
             ),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -2121,6 +2453,7 @@ mod tests {
                 DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
                 DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
             ),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -2198,6 +2531,7 @@ mod tests {
                 DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
                 DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
             ),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -2305,6 +2639,7 @@ mod tests {
                 DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
                 DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
             ),
+            anchors: Arc::new(RwLock::new(HashMap::new())),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();

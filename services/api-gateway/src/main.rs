@@ -973,6 +973,8 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/dids/{did}", get(proxy_resolve_did))
         .route("/v1/identifiers/{did}", get(proxy_resolve_identifier))
         .route("/v1/dereference", get(proxy_dereference))
+        .route("/v1/anchors", post(proxy_upsert_anchor).get(proxy_list_anchors))
+        .route("/v1/anchors/{anchor_id}", get(proxy_get_anchor))
         .route("/v1/tx-intents/dids", post(proxy_create_did_tx_intent))
         .route(
             "/v1/tx-intents/dids/{did}/update",
@@ -1191,6 +1193,54 @@ async fn proxy_dereference(
         format!("{}/v1/dereference", state.resolver_base_url)
     };
 
+    proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_upsert_anchor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let owner = payload.get("owner").and_then(Value::as_str);
+    state
+        .abuse_limiter
+        .enforce("gateway_anchor_upsert", &headers, None, owner)
+        .await?;
+
+    let endpoint = format!("{}/v1/anchors", state.resolver_base_url);
+    proxy_upstream(&state, "resolver", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_list_anchors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_anchor_list", &headers, None, None)
+        .await?;
+    let endpoint = if let Some(query) = uri.query() {
+        format!("{}/v1/anchors?{query}", state.resolver_base_url)
+    } else {
+        format!("{}/v1/anchors", state.resolver_base_url)
+    };
+    proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_get_anchor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(anchor_id): Path<String>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_anchor_get", &headers, None, Some(&anchor_id))
+        .await?;
+    let endpoint = format!("{}/v1/anchors/{anchor_id}", state.resolver_base_url);
     proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
 }
 
@@ -2081,6 +2131,83 @@ mod tests {
         resolver_handle.abort();
     }
 
+    #[tokio::test]
+    async fn gateway_proxies_anchor_upsert_and_queries() {
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:alice",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 3,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
+        let client = Client::new();
+        let owner = "did:dtg:dev:alice";
+        let anchor_id = "anchor:did:dtg:dev:alice:vc:1";
+
+        let upsert_response: Value = client
+            .post(format!("{gateway_url}/v1/anchors"))
+            .json(&json!({
+                "anchorId": anchor_id,
+                "owner": owner,
+                "artifactType": 0,
+                "encryptedReference": "enc://wallet.local/credentials/alice/1",
+                "contentHashHex": format!("0x{}", "11".repeat(32)),
+                "status": 0
+            }))
+            .send()
+            .await
+            .expect("upsert request")
+            .error_for_status()
+            .expect("upsert success")
+            .json()
+            .await
+            .expect("upsert json");
+        assert_eq!(upsert_response["anchor"]["anchorId"], json!(anchor_id));
+
+        let get_response: Value = client
+            .get(format!("{gateway_url}/v1/anchors/{anchor_id}"))
+            .send()
+            .await
+            .expect("get request")
+            .error_for_status()
+            .expect("get success")
+            .json()
+            .await
+            .expect("get json");
+        assert_eq!(get_response["anchor"]["owner"], json!(owner));
+
+        let list_response: Value = client
+            .get(format!("{gateway_url}/v1/anchors"))
+            .query(&[("owner", owner)])
+            .send()
+            .await
+            .expect("list request")
+            .error_for_status()
+            .expect("list success")
+            .json()
+            .await
+            .expect("list json");
+        assert_eq!(list_response["owner"], json!(owner));
+        assert_eq!(
+            list_response["anchors"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
     #[test]
     fn gateway_capabilities_payload_wraps_resolver_contract() {
         let resolver_payload = json!({
@@ -2748,6 +2875,7 @@ mod tests {
         fail_first_attempt: bool,
     ) -> (String, tokio::task::JoinHandle<()>) {
         let payload = Arc::new(response_payload);
+        let anchors = Arc::new(RwLock::new(HashMap::<String, Value>::new()));
         let resolver_app = Router::new()
             .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
             .route(
@@ -2767,6 +2895,102 @@ mod tests {
                                 );
                             }
                             (StatusCode::OK, Json((*payload).clone()))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/anchors",
+                post({
+                    let anchors = Arc::clone(&anchors);
+                    move |Json(request): Json<Value>| {
+                        let anchors = Arc::clone(&anchors);
+                        async move {
+                            let Some(anchor_id) = request.get("anchorId").and_then(Value::as_str) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"code":"400","message":"anchorId is required"})),
+                                );
+                            };
+                            let mut anchors = anchors.write().await;
+                            let version = anchors
+                                .get(anchor_id)
+                                .and_then(|value| value.get("version"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            let anchor = json!({
+                                "anchorId": anchor_id,
+                                "owner": request.get("owner").and_then(Value::as_str).unwrap_or("unknown"),
+                                "artifactType": request.get("artifactType").and_then(Value::as_u64).unwrap_or(0),
+                                "encryptedReference": request.get("encryptedReference").and_then(Value::as_str).unwrap_or(""),
+                                "contentHashHex": request.get("contentHashHex").and_then(Value::as_str).unwrap_or(""),
+                                "status": request.get("status").and_then(Value::as_u64).unwrap_or(0),
+                                "version": version,
+                                "createdBlock": 1,
+                                "updatedBlock": version
+                            });
+                            anchors.insert(anchor_id.to_string(), anchor.clone());
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "anchor": anchor,
+                                    "tx": {
+                                        "state": "simulated",
+                                        "finalized": false
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                })
+                .get({
+                    let anchors = Arc::clone(&anchors);
+                    move |uri: Uri| {
+                        let anchors = Arc::clone(&anchors);
+                        async move {
+                            let owner = uri
+                                .query()
+                                .and_then(|query| {
+                                    serde_urlencoded::from_str::<HashMap<String, String>>(query).ok()
+                                })
+                                .and_then(|params| params.get("owner").cloned())
+                                .unwrap_or_default();
+                            let anchors = anchors.read().await;
+                            let mut filtered: Vec<Value> = anchors
+                                .values()
+                                .filter(|value| {
+                                    owner.is_empty()
+                                        || value.get("owner").and_then(Value::as_str) == Some(owner.as_str())
+                                })
+                                .cloned()
+                                .collect();
+                            filtered.sort_by(|left, right| {
+                                left.get("anchorId")
+                                    .and_then(Value::as_str)
+                                    .cmp(&right.get("anchorId").and_then(Value::as_str))
+                            });
+                            (StatusCode::OK, Json(json!({"owner": owner, "anchors": filtered})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/anchors/{anchor_id}",
+                get({
+                    let anchors = Arc::clone(&anchors);
+                    move |Path(anchor_id): Path<String>| {
+                        let anchors = Arc::clone(&anchors);
+                        async move {
+                            let anchors = anchors.read().await;
+                            if let Some(anchor) = anchors.get(anchor_id.as_str()) {
+                                (StatusCode::OK, Json(json!({"anchor": anchor})))
+                            } else {
+                                (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({"code":"404","message":"anchor not found"})),
+                                )
+                            }
                         }
                     }
                 }),
