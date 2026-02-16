@@ -70,11 +70,18 @@ require_jq '
   (.rehearsal.executed == true) and
   (.rehearsal.executedAtUtc | type == "string" and length > 0) and
   (.rehearsal.workflowRunUrl | type == "string" and length > 0) and
+  (.rehearsal.m8RollbackEvidence | type == "string" and length > 0) and
   all(
-    [.rehearsal.stagingDeployment, .rehearsal.preprodDeployment, .rehearsal.rollbackSimulation][];
+    [
+      .rehearsal.stagingDeployment,
+      .rehearsal.preprodDeployment,
+      .rehearsal.rollbackSimulation,
+      .rehearsal.m8RollbackDualStackDisable,
+      .rehearsal.m8RollbackLegacyFallback
+    ][];
     . == "green"
   )
-' "rehearsal execution or deployment/rollback statuses are not fully green"
+' "rehearsal execution or deployment/rollback statuses are not fully green (including M8 rollback criteria)"
 require_jq '
   (.smokeChecks | type == "object" and length > 0 and all(.[]; . == "green"))
 ' "all smoke checks must be green"

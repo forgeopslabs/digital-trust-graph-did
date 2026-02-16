@@ -27,6 +27,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] `secret-hygiene` workflow check passes (plaintext secret guardrail + rotation automation tests).
 - [ ] `reliability-gates` workflow passes (soak, chaos, regression, canary policy).
 - [ ] `reliability-governance-policy` CI check passes.
+- [ ] `m8-oidc4-interop-gate` workflow passes and artifact bundle (`summary.json`, `report.md`, `interop-gate.log`) is attached to release evidence.
 - [ ] Latest weekly reliability report exists (`docs/runbooks/reliability-weekly/`) and covers at least 4 consecutive cycles.
 - [ ] `k8s-security-hardening` workflow check passes.
 - [ ] `w3c-interop-compatibility` workflow passes and report published.
@@ -61,6 +62,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Sign-off file stored under `docs/releases/evidence/<release-id>/go-live-signoff.json`.
 - [ ] Checklist validator passes: `./scripts/release/validate_go_live_signoff.sh docs/releases/evidence/<release-id>/go-live-signoff.json`.
 - [ ] Rehearsal runbook followed: `docs/runbooks/go-live-cutover-rehearsal.md`.
+- [ ] M8 rollback criteria are validated during rehearsal (dual-stack disable + legacy-only fallback) with evidence links in sign-off.
 
 ## Release Execution
 
@@ -81,6 +83,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] `GET /healthz` and `GET /readyz` pass for all services.
 - [ ] `GET /v1/capabilities` reports expected `migration.stage` and write-flow mode.
 - [ ] DID resolution, auth, and VC smoke tests pass.
+- [ ] OIDC4VP request-object/direct-post and OIDC4VCI token/credential issuance smoke tests pass.
 - [ ] Dashboard/alerts show expected baseline.
 - [ ] Kubernetes rollout checks pass (`kubectl rollout status`, HPA/PDB healthy).
 - [ ] Chain finalized head is progressing at the configured RPC endpoint.

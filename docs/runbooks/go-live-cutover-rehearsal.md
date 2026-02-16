@@ -26,13 +26,17 @@ This runbook operationalizes `M5-01` production cutover rehearsal and go/no-go s
    - build artifacts
    - run mandatory CI gates
    - deploy to staging and preprod
-   - execute rollback simulation
+   - execute rollback simulation, including dual-stack disable and legacy-only fallback checks for M8
 4. Run smoke verification:
    - resolver `healthz`/`readyz`
    - oidc `healthz`/`readyz`
    - vc `healthz`/`readyz`
    - gateway `healthz`/`readyz`
    - DID resolve, DID auth, token exchange, VC issue/verify/revoke
+   - OIDC4VP metadata + request-object generation/validation
+   - OIDC4VP direct-post/direct-post.jwt response validation
+   - OIDC4VCI metadata + token grant + c_nonce rotation
+   - OIDC4VCI credential issuance with proof checks
 5. Attach evidence references (workflow URLs, logs, screenshots, smoke outputs) in checklist `evidence.artifacts`.
 6. Collect owner approvals:
    - release manager
@@ -70,6 +74,7 @@ The workflow blocks deployment by default if checklist validation fails.
 
 - Any checklist gate not green.
 - Rollback simulation not marked green.
+- M8 rollback criteria (dual-stack disable + legacy-only fallback) not marked green.
 - Missing required owner approvals.
 - Missing escalation contact fields.
 - Missing evidence folder or artifact references.

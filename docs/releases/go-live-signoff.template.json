@@ -36,6 +36,9 @@
     "stagingDeployment": "red",
     "preprodDeployment": "red",
     "rollbackSimulation": "red",
+    "m8RollbackDualStackDisable": "red",
+    "m8RollbackLegacyFallback": "red",
+    "m8RollbackEvidence": "",
     "notes": ""
   },
   "smokeChecks": {
@@ -46,7 +49,11 @@
     "didResolve": "red",
     "didAuth": "red",
     "tokenExchange": "red",
-    "vcIssueVerifyRevoke": "red"
+    "vcIssueVerifyRevoke": "red",
+    "oidc4vpRequestObject": "red",
+    "oidc4vpDirectPost": "red",
+    "oidc4vciTokenGrant": "red",
+    "oidc4vciCredentialIssuance": "red"
   },
   "ciGates": {
     "rustQuality": "red",
@@ -54,7 +61,8 @@
     "didMethodContract": "red",
     "typescriptSdkCheck": "red",
     "polkadotChainE2E": "red",
-    "byoiSignerDecommissionGuard": "red"
+    "byoiSignerDecommissionGuard": "red",
+    "m8Oidc4InteropGate": "red"
   },
   "blockingCriteria": [
     "Any non-green CI gate",
