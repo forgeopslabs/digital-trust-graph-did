@@ -1,0 +1,341 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { DidSdk, DidSdkError } from "../dist/index.js";
+
+test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods", async () => {
+  const requests = [];
+  const sdk = new DidSdk({
+    baseUrl: "http://127.0.0.1:8080",
+    fetchFn: async (input, init = {}) => {
+      const url = new URL(String(input));
+      const path = url.pathname;
+      const method = init.method ?? "GET";
+      const headers = new Headers(init.headers ?? {});
+      const bodyText = init.body === undefined ? undefined : String(init.body);
+      requests.push({
+        path,
+        method,
+        authorization: headers.get("authorization"),
+        bodyText
+      });
+
+      if (path === "/v1/auth/challenge" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            challengeId: "challenge-1",
+            nonce: "nonce-1",
+            message: "did-auth",
+            expiresAt: "2026-02-16T00:00:00Z"
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vp/metadata" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            issuer: "https://issuer.wallet.example",
+            response_modes_supported: ["direct_post", "direct_post.jwt"]
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vci/metadata" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            credential_issuer: "https://issuer.wallet.example",
+            credential_endpoint: "https://issuer.wallet.example/oidc4vci/credentials"
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vp/request-object" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            requestObject: "header.payload.signature",
+            requestUri: "urn:request:oidc4vp:req-1",
+            requestObjectId: "req-1",
+            transactionId: "tx-1",
+            expiresAt: "2026-02-16T00:05:00Z",
+            nonce: "nonce-1",
+            state: "state-1",
+            sessionId: "session-1"
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vp/request-object/validate" && method === "POST") {
+        return new Response(JSON.stringify({ valid: true, reason: null, claims: { nonce: "nonce-1" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      }
+
+      if (path === "/v1/auth/oidc4vp/response/direct-post" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            accepted: true,
+            mode: "direct_post",
+            requestObjectId: "req-1",
+            transactionId: "tx-1",
+            verificationResult: "verified",
+            reason: null
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vp/response/direct-post.jwt" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            accepted: true,
+            mode: "direct_post.jwt",
+            requestObjectId: "req-1",
+            transactionId: "tx-1",
+            verificationResult: "verified",
+            reason: null
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vci/credential-offers" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            offerId: "offer-1",
+            credentialOfferUri:
+              "openid-credential-offer://?credential_offer_uri=https%3A%2F%2Fissuer.wallet.example%2Foidc4vci%2Fcredential-offers%2Foffer-1",
+            credentialOfferEndpoint: "https://issuer.wallet.example/oidc4vci/credential-offers/offer-1",
+            credentialOffer: {
+              credential_issuer: "https://issuer.wallet.example",
+              credential_configuration_ids: ["IdentityCredential"]
+            },
+            preAuthorizedCode: "pre-auth-1",
+            expiresAt: "2026-02-16T00:05:00Z"
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vci/credential-offers/offer-1" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            credential_issuer: "https://issuer.wallet.example",
+            credential_configuration_ids: ["IdentityCredential"]
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vci/credentials" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            format: "vc+sd-jwt",
+            credential: "header.payload.signature",
+            deferred: false,
+            transactionId: null,
+            acceptanceToken: null,
+            cNonce: "nonce-2",
+            cNonceExpiresIn: 300
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      return new Response(JSON.stringify({ code: "404", message: `unexpected path: ${path}` }), {
+        status: 404,
+        headers: { "content-type": "application/json" }
+      });
+    }
+  });
+
+  const legacyChallenge = await sdk.requestChallenge({
+    did: "did:dtg:dev:alice",
+    clientId: "wallet-ui",
+    domain: "wallet.local",
+    audience: "wallet-ui",
+    redirectUri: "http://localhost:3000/callback",
+    scope: "openid did_auth",
+    state: "state-1",
+    nonce: "nonce-1"
+  });
+  assert.equal(legacyChallenge.challengeId, "challenge-1");
+
+  const oidc4vpMetadata = await sdk.oidc4vpMetadata();
+  assert.equal(oidc4vpMetadata.issuer, "https://issuer.wallet.example");
+
+  const oidc4vciMetadata = await sdk.oidc4vciMetadata();
+  assert.equal(oidc4vciMetadata.credential_issuer, "https://issuer.wallet.example");
+
+  const requestObject = await sdk.oidc4vpCreateRequestObject({
+    clientId: "wallet-ui",
+    redirectUri: "http://localhost:3000/callback",
+    responseMode: "direct_post",
+    nonce: "nonce-1",
+    state: "state-1",
+    sessionId: "session-1"
+  });
+  assert.equal(requestObject.requestObjectId, "req-1");
+
+  const validation = await sdk.oidc4vpValidateRequestObject({
+    requestObject: requestObject.requestObject,
+    requestObjectId: requestObject.requestObjectId,
+    clientId: "wallet-ui",
+    redirectUri: "http://localhost:3000/callback",
+    nonce: "nonce-1",
+    state: "state-1",
+    sessionId: "session-1"
+  });
+  assert.equal(validation.valid, true);
+
+  const directPost = await sdk.oidc4vpSubmitDirectPost({
+    requestObjectId: requestObject.requestObjectId,
+    clientId: "wallet-ui",
+    redirectUri: "http://localhost:3000/callback",
+    nonce: "nonce-1",
+    state: "state-1",
+    sessionId: "session-1",
+    transactionId: requestObject.transactionId,
+    vpToken: "a.b.c",
+    presentationSubmission: {
+      id: "submission-1",
+      descriptor_map: []
+    }
+  });
+  assert.equal(directPost.mode, "direct_post");
+
+  const directPostJwt = await sdk.oidc4vpSubmitDirectPostJwt({
+    responseJwt: "header.payload.signature"
+  });
+  assert.equal(directPostJwt.mode, "direct_post.jwt");
+
+  const offer = await sdk.oidc4vciCreateCredentialOffer({
+    credentialConfigurationId: "IdentityCredential",
+    credentialSubjectDid: "did:dtg:dev:alice"
+  });
+  assert.equal(offer.offerId, "offer-1");
+
+  const offerDocument = await sdk.oidc4vciGetCredentialOffer(offer.offerId);
+  assert.equal(offerDocument.credential_issuer, "https://issuer.wallet.example");
+
+  const credential = await sdk.oidc4vciIssueCredential(
+    {
+      format: "vc+sd-jwt",
+      credentialConfigurationId: "IdentityCredential",
+      proof: {
+        proofType: "jwt",
+        jwt: "proof.jwt.value"
+      },
+      credentialSubject: {
+        id: "did:dtg:dev:alice"
+      },
+      deferred: false
+    },
+    "access-token-1"
+  );
+  assert.equal(credential.cNonce, "nonce-2");
+
+  const credentialRequest = requests.find((entry) => entry.path === "/v1/auth/oidc4vci/credentials");
+  assert.equal(credentialRequest.authorization, "Bearer access-token-1");
+});
+
+test("oidc4vciIssueCredential rejects blank access token before request", async () => {
+  const sdk = new DidSdk({
+    baseUrl: "http://127.0.0.1:8080",
+    fetchFn: async () => {
+      throw new Error("fetch should not be called");
+    }
+  });
+
+  assert.throws(
+    () =>
+      sdk.oidc4vciIssueCredential(
+        {
+          format: "vc+sd-jwt",
+          credentialConfigurationId: "IdentityCredential",
+          proof: {
+            proofType: "jwt",
+            jwt: "proof.jwt.value"
+          }
+        },
+        "   "
+      ),
+    (error) => {
+      assert.ok(error instanceof DidSdkError);
+      assert.equal(error.code, "invalid_access_token");
+      return true;
+    }
+  );
+});
+
+test("oidc4vciIssueCredential propagates upstream errors", async () => {
+  const sdk = new DidSdk({
+    baseUrl: "http://127.0.0.1:8080",
+    fetchFn: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname !== "/v1/auth/oidc4vci/credentials") {
+        return new Response(JSON.stringify({ code: "404", message: "not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" }
+        });
+      }
+
+      return new Response(JSON.stringify({ code: "401", message: "invalid access token" }), {
+        status: 401,
+        headers: { "content-type": "application/json" }
+      });
+    }
+  });
+
+  await assert.rejects(
+    () =>
+      sdk.oidc4vciIssueCredential(
+        {
+          format: "vc+sd-jwt",
+          credentialConfigurationId: "IdentityCredential",
+          proof: {
+            proofType: "jwt",
+            jwt: "proof.jwt.value"
+          }
+        },
+        "bad-token"
+      ),
+    (error) => {
+      assert.ok(error instanceof DidSdkError);
+      assert.equal(error.status, 401);
+      assert.equal(error.code, "401");
+      return true;
+    }
+  );
+});

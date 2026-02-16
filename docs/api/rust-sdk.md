@@ -12,6 +12,14 @@ The Rust SDK crate is `did-sdk-rust` (`sdk/rust`).
   - DID challenge request
   - DID signature verification
   - OIDC token exchange
+- Typed OIDC4VP APIs:
+  - verifier metadata fetch
+  - request-object create/validate
+  - response submit (`direct_post` and `direct_post.jwt`)
+- Typed OIDC4VCI APIs:
+  - issuer metadata fetch
+  - credential-offer create/get
+  - credential issuance with bearer access token
 - Typed VC APIs:
   - JWT VC issue
   - JWT VC verification
@@ -52,3 +60,19 @@ cargo run -p did-sdk-rust --example backend_integration
 ```bash
 cargo run -p did-sdk-rust --example cli_resolve -- did:dtg:dev:alice
 ```
+
+- OIDC4VP/OIDC4VCI flow example:
+```bash
+PROOF_JWT='<wallet-proof-jwt>' cargo run -p did-sdk-rust --example oidc4vp_oidc4vci_flow
+```
+
+## Dual-Stack Migration Notes
+
+- Legacy DID-auth methods remain available and unchanged:
+  - `request_challenge`
+  - `verify_challenge`
+  - `exchange_token`
+- During migration, keep RP integrations on DID-auth if needed, while onboarding wallets/RPs to OIDC4VP + OIDC4VCI with:
+  - `oidc4vp_*` methods for verifier interactions.
+  - `oidc4vci_*` methods for issuer/credential interactions.
+- If you use OIDC4VCI credential issuance, pass the wallet access token from `/v1/auth/token` into `oidc4vci_issue_credential`.

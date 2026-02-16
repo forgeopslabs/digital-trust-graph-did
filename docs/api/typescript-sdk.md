@@ -35,6 +35,17 @@ The TypeScript SDK package is `@digital-trust-graph/did-sdk` (`sdk/typescript`).
   - `requestChallenge`
   - `verifyChallenge`
   - `exchangeToken`
+- OIDC4VP methods:
+  - `oidc4vpMetadata`
+  - `oidc4vpCreateRequestObject`
+  - `oidc4vpValidateRequestObject`
+  - `oidc4vpSubmitDirectPost`
+  - `oidc4vpSubmitDirectPostJwt`
+- OIDC4VCI methods:
+  - `oidc4vciMetadata`
+  - `oidc4vciCreateCredentialOffer`
+  - `oidc4vciGetCredentialOffer`
+  - `oidc4vciIssueCredential`
 - VC methods:
   - `issueVc`
   - `verifyVc`
@@ -49,6 +60,10 @@ The TypeScript SDK package is `@digital-trust-graph/did-sdk` (`sdk/typescript`).
   - `sdk/typescript/examples/mobile-login-flow.ts`
 - Wallet-signed chain write example:
   - `sdk/typescript/examples/wallet-chain-write-flow.ts`
+- OIDC4VP verifier example:
+  - `sdk/typescript/examples/oidc4vp-verifier-flow.ts`
+- OIDC4VCI wallet example:
+  - `sdk/typescript/examples/oidc4vci-wallet-flow.ts`
 
 Build examples:
 
@@ -98,3 +113,13 @@ Compatibility rules:
 - Existing exported SDK methods should remain source-compatible within a major line.
 - Additive response fields are considered non-breaking.
 - Breaking protocol changes require major version bump and migration notes.
+
+## Dual-Stack Migration Guidance
+
+- Keep existing DID-auth integrations running with:
+  - `requestChallenge`
+  - `verifyChallenge`
+  - `exchangeToken`
+- Add OIDC4VP for RP verifier paths and OIDC4VCI for issuer/wallet issuance paths incrementally; both stacks can coexist.
+- For OIDC4VCI issuance, call `exchangeToken` first (pre-authorized grant), then pass `token.accessToken` to `oidc4vciIssueCredential`.
+- `oidc4vciIssueCredential` throws `DidSdkError` with code `invalid_access_token` before network calls when token input is blank, so clients can fail fast.

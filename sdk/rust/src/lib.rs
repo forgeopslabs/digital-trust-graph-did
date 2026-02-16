@@ -2,13 +2,19 @@ use std::time::Duration;
 
 use did_api_types::{
     ChallengeRequest, ChallengeResponse, CreateDidRequest, DeactivateDidRequest, ErrorResponse,
-    RecoverDidRequest, RotateKeyRequest, TokenRequest, TokenResponse, UpdateDidRequest,
-    VcIssueRequest, VcIssueResponse, VcRevokeRequest, VcRevokeResponse, VcStatusResponse,
-    VcVerifyRequest, VcVerifyResponse, VerifyRequest, VerifyResponse,
+    Oidc4VciCreateCredentialOfferRequest, Oidc4VciCredentialOfferResponse,
+    Oidc4VciCredentialRequest, Oidc4VciCredentialResponse, Oidc4VpDirectPostJwtResponseRequest,
+    Oidc4VpDirectPostResponseRequest, Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest,
+    Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
+    Oidc4VpValidateRequestObjectResponse, RecoverDidRequest, RotateKeyRequest, TokenRequest,
+    TokenResponse, UpdateDidRequest, VcIssueRequest, VcIssueResponse, VcRevokeRequest,
+    VcRevokeResponse, VcStatusResponse, VcVerifyRequest, VcVerifyResponse, VerifyRequest,
+    VerifyResponse,
 };
 use did_core::{DidDocument, DidEvent};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use thiserror::Error;
 
 #[derive(Debug, Clone)]
@@ -254,6 +260,142 @@ impl DidClient {
         .await
     }
 
+    pub async fn oidc4vp_metadata(&self) -> Result<Value, DidClientError> {
+        self.send_json("oidc4vp_metadata", true, || {
+            self.http.get(self.endpoint("/v1/auth/oidc4vp/metadata"))
+        })
+        .await
+    }
+
+    pub async fn oidc4vci_metadata(&self) -> Result<Value, DidClientError> {
+        self.send_json("oidc4vci_metadata", true, || {
+            self.http.get(self.endpoint("/v1/auth/oidc4vci/metadata"))
+        })
+        .await
+    }
+
+    pub async fn oidc4vp_create_request_object(
+        &self,
+        request: &Oidc4VpRequestObjectRequest,
+    ) -> Result<Oidc4VpRequestObjectResponse, DidClientError> {
+        self.send_json_with_options(
+            "oidc4vp_create_request_object",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || self.http.post(self.endpoint("/v1/auth/oidc4vp/request-object")),
+        )
+        .await
+    }
+
+    pub async fn oidc4vp_validate_request_object(
+        &self,
+        request: &Oidc4VpValidateRequestObjectRequest,
+    ) -> Result<Oidc4VpValidateRequestObjectResponse, DidClientError> {
+        self.send_json_with_options(
+            "oidc4vp_validate_request_object",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || {
+                self.http
+                    .post(self.endpoint("/v1/auth/oidc4vp/request-object/validate"))
+            },
+        )
+        .await
+    }
+
+    pub async fn oidc4vp_submit_direct_post(
+        &self,
+        request: &Oidc4VpDirectPostResponseRequest,
+    ) -> Result<Oidc4VpPresentationResponse, DidClientError> {
+        self.send_json_with_options(
+            "oidc4vp_submit_direct_post",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || {
+                self.http
+                    .post(self.endpoint("/v1/auth/oidc4vp/response/direct-post"))
+            },
+        )
+        .await
+    }
+
+    pub async fn oidc4vp_submit_direct_post_jwt(
+        &self,
+        request: &Oidc4VpDirectPostJwtResponseRequest,
+    ) -> Result<Oidc4VpPresentationResponse, DidClientError> {
+        self.send_json_with_options(
+            "oidc4vp_submit_direct_post_jwt",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || {
+                self.http
+                    .post(self.endpoint("/v1/auth/oidc4vp/response/direct-post.jwt"))
+            },
+        )
+        .await
+    }
+
+    pub async fn oidc4vci_create_credential_offer(
+        &self,
+        request: &Oidc4VciCreateCredentialOfferRequest,
+    ) -> Result<Oidc4VciCredentialOfferResponse, DidClientError> {
+        self.send_json_with_options(
+            "oidc4vci_create_credential_offer",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || {
+                self.http
+                    .post(self.endpoint("/v1/auth/oidc4vci/credential-offers"))
+            },
+        )
+        .await
+    }
+
+    pub async fn oidc4vci_get_credential_offer(&self, offer_id: &str) -> Result<Value, DidClientError> {
+        self.send_json("oidc4vci_get_credential_offer", true, || {
+            self.http.get(
+                self.endpoint(&format!("/v1/auth/oidc4vci/credential-offers/{offer_id}")),
+            )
+        })
+        .await
+    }
+
+    pub async fn oidc4vci_issue_credential(
+        &self,
+        access_token: &str,
+        request: &Oidc4VciCredentialRequest,
+    ) -> Result<Oidc4VciCredentialResponse, DidClientError> {
+        self.oidc4vci_issue_credential_with_options(access_token, request, &RequestOptions::default())
+            .await
+    }
+
+    pub async fn oidc4vci_issue_credential_with_options(
+        &self,
+        access_token: &str,
+        request: &Oidc4VciCredentialRequest,
+        options: &RequestOptions,
+    ) -> Result<Oidc4VciCredentialResponse, DidClientError> {
+        let request_options = options.clone();
+        self.send_json(
+            "oidc4vci_issue_credential",
+            options.allow_retries,
+            || {
+                let request = self
+                    .http
+                    .post(self.endpoint("/v1/auth/oidc4vci/credentials"))
+                    .bearer_auth(access_token)
+                    .json(request);
+                apply_request_options(request, &request_options)
+            },
+        )
+        .await
+    }
+
     pub async fn issue_vc(
         &self,
         request: &VcIssueRequest,
@@ -486,6 +628,7 @@ mod tests {
 
     use super::*;
     use axum::{
+        http::HeaderMap,
         Json, Router,
         routing::{get, post},
     };
@@ -813,6 +956,331 @@ mod tests {
         let status = client.vc_status("urn:uuid:vc-1").await.expect("vc status");
         assert!(status.revoked);
         assert_eq!(status.revocation_anchor_index, Some(1));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_and_oidc4vci_endpoints_are_typed() {
+        let app = Router::new()
+            .route(
+                "/v1/auth/oidc4vp/metadata",
+                get(|| async {
+                    Json(json!({
+                        "issuer": "https://issuer.wallet.example",
+                        "response_modes_supported": ["direct_post", "direct_post.jwt"],
+                        "request_object_endpoint": "https://issuer.wallet.example/oidc4vp/request-object"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/auth/oidc4vci/metadata",
+                get(|| async {
+                    Json(json!({
+                        "credential_issuer": "https://issuer.wallet.example",
+                        "credential_endpoint": "https://issuer.wallet.example/oidc4vci/credentials",
+                        "credential_offer_endpoint": "https://issuer.wallet.example/oidc4vci/credential-offers"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/auth/oidc4vp/request-object",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "requestObject": "eyJhbGciOiJFZERTQSJ9.payload.signature",
+                            "requestUri": "urn:request:oidc4vp:req-1",
+                            "requestObjectId": "req-1",
+                            "transactionId": "tx-1",
+                            "expiresAt": "2026-02-16T00:10:00Z",
+                            "nonce": "nonce-1",
+                            "state": "state-1",
+                            "sessionId": "session-1"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/auth/oidc4vp/request-object/validate",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "valid": true,
+                            "reason": null,
+                            "claims": { "nonce": "nonce-1" }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/auth/oidc4vp/response/direct-post",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "accepted": true,
+                            "mode": "direct_post",
+                            "requestObjectId": "req-1",
+                            "transactionId": "tx-1",
+                            "verificationResult": "verified",
+                            "reason": null
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/auth/oidc4vp/response/direct-post.jwt",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "accepted": true,
+                            "mode": "direct_post.jwt",
+                            "requestObjectId": "req-1",
+                            "transactionId": "tx-1",
+                            "verificationResult": "verified",
+                            "reason": null
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/auth/oidc4vci/credential-offers",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "offerId": "offer-1",
+                            "credentialOfferUri": "openid-credential-offer://?credential_offer_uri=https%3A%2F%2Fissuer.wallet.example%2Foidc4vci%2Fcredential-offers%2Foffer-1",
+                            "credentialOfferEndpoint": "https://issuer.wallet.example/oidc4vci/credential-offers/offer-1",
+                            "credentialOffer": {
+                                "credential_issuer": "https://issuer.wallet.example",
+                                "credential_configuration_ids": ["IdentityCredential"],
+                                "grants": {
+                                    "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
+                                        "pre-authorized_code": "pre-auth-1"
+                                    }
+                                }
+                            },
+                            "preAuthorizedCode": "pre-auth-1",
+                            "expiresAt": "2026-02-16T00:10:00Z"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/auth/oidc4vci/credential-offers/{offer_id}",
+                get(|| async {
+                    Json(json!({
+                        "credential_issuer": "https://issuer.wallet.example",
+                        "credential_configuration_ids": ["IdentityCredential"],
+                        "grants": {
+                            "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
+                                "pre-authorized_code": "pre-auth-1"
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/auth/oidc4vci/credentials",
+                post(|headers: HeaderMap| async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    if authorization != "Bearer access-token-1" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "code": "401",
+                                "message": "missing authorization"
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "format": "vc+sd-jwt",
+                            "credential": "header.payload.signature",
+                            "deferred": false,
+                            "transactionId": null,
+                            "acceptanceToken": null,
+                            "cNonce": "nonce-2",
+                            "cNonceExpiresIn": 300
+                        })),
+                    )
+                }),
+            );
+        let (base_url, server_handle) = spawn_server(app).await;
+
+        let client = DidClient::new(base_url);
+        let oidc4vp_metadata = client.oidc4vp_metadata().await.expect("oidc4vp metadata");
+        assert_eq!(
+            oidc4vp_metadata["issuer"],
+            json!("https://issuer.wallet.example")
+        );
+
+        let oidc4vci_metadata = client.oidc4vci_metadata().await.expect("oidc4vci metadata");
+        assert_eq!(
+            oidc4vci_metadata["credential_issuer"],
+            json!("https://issuer.wallet.example")
+        );
+
+        let request_object = client
+            .oidc4vp_create_request_object(&Oidc4VpRequestObjectRequest {
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: "http://localhost:3000/callback".to_string(),
+                response_mode: "direct_post".to_string(),
+                nonce: "nonce-1".to_string(),
+                state: "state-1".to_string(),
+                session_id: "session-1".to_string(),
+                scope: Some("openid did_auth".to_string()),
+                audience: Some("wallet-ui".to_string()),
+                presentation_definition: Some(json!({
+                    "id": "pd-1",
+                    "input_descriptors": []
+                })),
+                expires_in_seconds: Some(300),
+            })
+            .await
+            .expect("create request-object");
+        assert_eq!(request_object.request_object_id, "req-1");
+
+        let validated = client
+            .oidc4vp_validate_request_object(&Oidc4VpValidateRequestObjectRequest {
+                request_object: request_object.request_object.clone(),
+                request_object_id: request_object.request_object_id.clone(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: "http://localhost:3000/callback".to_string(),
+                nonce: "nonce-1".to_string(),
+                state: "state-1".to_string(),
+                session_id: "session-1".to_string(),
+            })
+            .await
+            .expect("validate request-object");
+        assert!(validated.valid);
+
+        let direct_post = client
+            .oidc4vp_submit_direct_post(&Oidc4VpDirectPostResponseRequest {
+                request_object_id: "req-1".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: "http://localhost:3000/callback".to_string(),
+                nonce: "nonce-1".to_string(),
+                state: "state-1".to_string(),
+                session_id: "session-1".to_string(),
+                transaction_id: "tx-1".to_string(),
+                vp_token: "a.b.c".to_string(),
+                presentation_submission: json!({
+                    "id": "ps-1",
+                    "descriptor_map": [{
+                        "id": "descriptor-1",
+                        "path": "$.vp_token",
+                        "format": "jwt_vp_json"
+                    }]
+                }),
+            })
+            .await
+            .expect("submit direct-post");
+        assert!(direct_post.accepted);
+
+        let direct_post_jwt = client
+            .oidc4vp_submit_direct_post_jwt(&Oidc4VpDirectPostJwtResponseRequest {
+                response_jwt: "header.payload.signature".to_string(),
+            })
+            .await
+            .expect("submit direct-post jwt");
+        assert_eq!(direct_post_jwt.mode, "direct_post.jwt");
+
+        let offer = client
+            .oidc4vci_create_credential_offer(&Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: "did:dtg:dev:alice".to_string(),
+                pre_authorized_code: None,
+                issuer_state: None,
+                tx_code: None,
+                expires_in_seconds: Some(300),
+            })
+            .await
+            .expect("create credential offer");
+        assert_eq!(offer.offer_id, "offer-1");
+
+        let offer_document = client
+            .oidc4vci_get_credential_offer("offer-1")
+            .await
+            .expect("get offer");
+        assert_eq!(
+            offer_document["credential_issuer"],
+            json!("https://issuer.wallet.example")
+        );
+
+        let credential = client
+            .oidc4vci_issue_credential(
+                "access-token-1",
+                &Oidc4VciCredentialRequest {
+                    format: "vc+sd-jwt".to_string(),
+                    credential_configuration_id: Some("IdentityCredential".to_string()),
+                    credential_configuration_ids: None,
+                    proof: did_api_types::Oidc4VciCredentialProof {
+                        proof_type: "jwt".to_string(),
+                        jwt: "proof.jwt.value".to_string(),
+                    },
+                    credential_subject: Some(json!({"id": "did:dtg:dev:alice"})),
+                    deferred: Some(false),
+                },
+            )
+            .await
+            .expect("issue credential");
+        assert_eq!(credential.c_nonce.as_deref(), Some("nonce-2"));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_issue_credential_propagates_http_error() {
+        let app = Router::new().route(
+            "/v1/auth/oidc4vci/credentials",
+            post(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "code": "401",
+                        "message": "invalid access token"
+                    })),
+                )
+            }),
+        );
+        let (base_url, server_handle) = spawn_server(app).await;
+
+        let client = DidClient::new(base_url);
+        let error = client
+            .oidc4vci_issue_credential(
+                "bad-token",
+                &Oidc4VciCredentialRequest {
+                    format: "vc+sd-jwt".to_string(),
+                    credential_configuration_id: Some("IdentityCredential".to_string()),
+                    credential_configuration_ids: None,
+                    proof: did_api_types::Oidc4VciCredentialProof {
+                        proof_type: "jwt".to_string(),
+                        jwt: "proof.jwt.value".to_string(),
+                    },
+                    credential_subject: None,
+                    deferred: Some(false),
+                },
+            )
+            .await
+            .expect_err("issue credential should fail");
+
+        assert!(matches!(
+            error,
+            DidClientError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
 
         server_handle.abort();
     }

@@ -192,6 +192,124 @@ export interface TokenResponse {
   cNonceExpiresIn?: number;
 }
 
+export type Oidc4VpMetadata = Record<string, unknown>;
+
+export type Oidc4VciMetadata = Record<string, unknown>;
+
+export interface Oidc4VpRequestObjectRequest {
+  clientId: string;
+  redirectUri: string;
+  responseMode: "direct_post" | "direct_post.jwt";
+  nonce: string;
+  state: string;
+  sessionId: string;
+  scope?: string;
+  audience?: string;
+  presentationDefinition?: Record<string, unknown>;
+  expiresInSeconds?: number;
+}
+
+export interface Oidc4VpRequestObjectResponse {
+  requestObject: string;
+  requestUri: string;
+  requestObjectId: string;
+  transactionId: string;
+  expiresAt: string;
+  nonce: string;
+  state: string;
+  sessionId: string;
+}
+
+export interface Oidc4VpValidateRequestObjectRequest {
+  requestObject: string;
+  requestObjectId: string;
+  clientId: string;
+  redirectUri: string;
+  nonce: string;
+  state: string;
+  sessionId: string;
+}
+
+export interface Oidc4VpValidateRequestObjectResponse {
+  valid: boolean;
+  reason?: string | null;
+  claims?: Record<string, unknown> | null;
+}
+
+export interface Oidc4VpDirectPostResponseRequest {
+  requestObjectId: string;
+  clientId: string;
+  redirectUri: string;
+  nonce: string;
+  state: string;
+  sessionId: string;
+  transactionId: string;
+  vpToken: string;
+  presentationSubmission: Record<string, unknown>;
+}
+
+export interface Oidc4VpDirectPostJwtResponseRequest {
+  responseJwt: string;
+}
+
+export interface Oidc4VpPresentationResponse {
+  accepted: boolean;
+  mode: string;
+  requestObjectId: string;
+  transactionId: string;
+  verificationResult: string;
+  reason?: string | null;
+}
+
+export interface Oidc4VciTxCode {
+  inputMode: string;
+  length: number;
+}
+
+export interface Oidc4VciCreateCredentialOfferRequest {
+  credentialConfigurationId: string;
+  credentialSubjectDid: string;
+  preAuthorizedCode?: string;
+  issuerState?: string;
+  txCode?: Oidc4VciTxCode;
+  expiresInSeconds?: number;
+}
+
+export interface Oidc4VciCredentialOfferResponse {
+  offerId: string;
+  credentialOfferUri: string;
+  credentialOfferEndpoint: string;
+  credentialOffer: Record<string, unknown>;
+  preAuthorizedCode: string;
+  expiresAt: string;
+}
+
+export type Oidc4VciCredentialOfferDocument = Record<string, unknown>;
+
+export interface Oidc4VciCredentialProof {
+  proofType: "jwt";
+  jwt: string;
+}
+
+export interface Oidc4VciCredentialRequest {
+  format: string;
+  credentialConfigurationId?: string;
+  credentialConfigurationIds?: string[];
+  proof: Oidc4VciCredentialProof;
+  credentialSubject?: Record<string, unknown>;
+  deferred?: boolean;
+}
+
+export interface Oidc4VciCredentialResponse {
+  format: string;
+  credential?: string | null;
+  deferred: boolean;
+  transactionId?: string | null;
+  acceptanceToken?: string | null;
+  cNonce?: string;
+  cNonceExpiresIn?: number;
+}
+
 export interface VcIssueRequest {
   issuerDid: string;
   verificationMethodId: string;
@@ -795,6 +913,85 @@ export class DidSdk {
     return this.request<TokenResponse>("v1/auth/token", "POST", { body: payload });
   }
 
+  oidc4vpMetadata(): Promise<Oidc4VpMetadata> {
+    return this.request<Oidc4VpMetadata>("v1/auth/oidc4vp/metadata", "GET");
+  }
+
+  oidc4vciMetadata(): Promise<Oidc4VciMetadata> {
+    return this.request<Oidc4VciMetadata>("v1/auth/oidc4vci/metadata", "GET");
+  }
+
+  oidc4vpCreateRequestObject(
+    payload: Oidc4VpRequestObjectRequest
+  ): Promise<Oidc4VpRequestObjectResponse> {
+    return this.request<Oidc4VpRequestObjectResponse>("v1/auth/oidc4vp/request-object", "POST", {
+      body: payload
+    });
+  }
+
+  oidc4vpValidateRequestObject(
+    payload: Oidc4VpValidateRequestObjectRequest
+  ): Promise<Oidc4VpValidateRequestObjectResponse> {
+    return this.request<Oidc4VpValidateRequestObjectResponse>(
+      "v1/auth/oidc4vp/request-object/validate",
+      "POST",
+      { body: payload }
+    );
+  }
+
+  oidc4vpSubmitDirectPost(
+    payload: Oidc4VpDirectPostResponseRequest
+  ): Promise<Oidc4VpPresentationResponse> {
+    return this.request<Oidc4VpPresentationResponse>("v1/auth/oidc4vp/response/direct-post", "POST", {
+      body: payload
+    });
+  }
+
+  oidc4vpSubmitDirectPostJwt(
+    payload: Oidc4VpDirectPostJwtResponseRequest
+  ): Promise<Oidc4VpPresentationResponse> {
+    return this.request<Oidc4VpPresentationResponse>(
+      "v1/auth/oidc4vp/response/direct-post.jwt",
+      "POST",
+      { body: payload }
+    );
+  }
+
+  oidc4vciCreateCredentialOffer(
+    payload: Oidc4VciCreateCredentialOfferRequest
+  ): Promise<Oidc4VciCredentialOfferResponse> {
+    return this.request<Oidc4VciCredentialOfferResponse>(
+      "v1/auth/oidc4vci/credential-offers",
+      "POST",
+      { body: payload }
+    );
+  }
+
+  oidc4vciGetCredentialOffer(offerId: string): Promise<Oidc4VciCredentialOfferDocument> {
+    return this.request<Oidc4VciCredentialOfferDocument>(
+      `v1/auth/oidc4vci/credential-offers/${encodeURIComponent(offerId)}`,
+      "GET"
+    );
+  }
+
+  oidc4vciIssueCredential(
+    payload: Oidc4VciCredentialRequest,
+    accessToken: string
+  ): Promise<Oidc4VciCredentialResponse> {
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new DidSdkError("access token is required for OIDC4VCI credential issuance", {
+        code: "invalid_access_token"
+      });
+    }
+    return this.request<Oidc4VciCredentialResponse>("v1/auth/oidc4vci/credentials", "POST", {
+      body: payload,
+      headers: {
+        Authorization: `Bearer ${trimmedToken}`
+      }
+    });
+  }
+
   issueVc(payload: VcIssueRequest): Promise<VcIssueResponse> {
     return this.request<VcIssueResponse>("v1/vc/issue", "POST", { body: payload });
   }
@@ -842,7 +1039,11 @@ export class DidSdk {
   private async request<T>(
     path: string,
     method: HttpMethod,
-    options?: { body?: unknown; query?: Record<string, string> }
+    options?: {
+      body?: unknown;
+      query?: Record<string, string>;
+      headers?: Record<string, string>;
+    }
   ): Promise<T> {
     const url = new URL(`${this.baseUrl}/${path.replace(/^\/+/, "")}`);
     if (options?.query !== undefined) {
@@ -858,7 +1059,8 @@ export class DidSdk {
       const response = await this.fetchFn(url.toString(), {
         method,
         headers: {
-          "Content-Type": "application/json"
+          "Content-Type": "application/json",
+          ...(options?.headers ?? {})
         },
         body: options?.body === undefined ? undefined : JSON.stringify(options.body),
         signal: controller.signal
