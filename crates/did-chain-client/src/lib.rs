@@ -14,6 +14,7 @@ use sp_runtime::{
 use subxt::{
     Config, OnlineClient, PolkadotConfig,
     config::substrate::{AccountId32, MultiSignature},
+    ext::codec::{Compact, Encode},
     tx::{Payload, Signer, SubmittableTransaction},
     utils::{AccountId32 as SubxtAccountId32, H256},
 };
@@ -74,6 +75,11 @@ impl Sr25519PairSigner {
             account_id: AccountId32(account_id.into()),
             signer,
         })
+    }
+
+    pub fn account_ss58(&self) -> String {
+        let account: SpAccountId32 = self.account_id.0.into();
+        account.to_ss58check()
     }
 }
 
@@ -147,6 +153,45 @@ impl TxIntent {
     pub fn call_data_bytes(&self) -> Result<Vec<u8>, ChainClientError> {
         decode_prefixed_hex(&self.call_data_hex, "call data")
     }
+}
+
+pub fn build_signed_extrinsic_hex_from_tx_intent(
+    intent: &TxIntent,
+    signer: &Sr25519PairSigner,
+) -> Result<String, ChainClientError> {
+    let expected_account = parse_subxt_account_id(&intent.signer_account)?;
+    let signer_account = parse_subxt_account_id(&signer.account_ss58())?;
+    if expected_account != signer_account {
+        return Err(ChainClientError::InvalidData(format!(
+            "intent signer account does not match signer uri account: intent={}, signer={}",
+            intent.signer_account,
+            signer.account_ss58()
+        )));
+    }
+
+    let signer_payload = intent.signer_payload_bytes()?;
+    let call_data = intent.call_data_bytes()?;
+    let signature = signer.signer.sign(&signer_payload);
+
+    let mut signed_payload = Vec::with_capacity(call_data.len() + 112);
+    signed_payload.push(0x84);
+    signed_payload.push(0x00);
+    signed_payload.extend_from_slice(&signer_account.0);
+    signed_payload.push(1);
+    signed_payload.extend_from_slice(&signature.0);
+    signed_payload.push(0x00);
+    signed_payload.extend(Compact(intent.nonce).encode());
+    signed_payload.extend(Compact(0u128).encode());
+    signed_payload.extend_from_slice(&call_data);
+
+    let signed_payload_len = u32::try_from(signed_payload.len()).map_err(|error| {
+        ChainClientError::InvalidData(format!("signed payload length conversion failed: {error}"))
+    })?;
+
+    let mut extrinsic = Compact(signed_payload_len).encode();
+    extrinsic.extend(signed_payload);
+
+    Ok(format!("0x{}", hex::encode(extrinsic)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1464,7 +1509,7 @@ fn timestamp_from_unix_millis(value: u64) -> chrono::DateTime<Utc> {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use subxt::ext::codec::Encode;
+    use subxt::ext::codec::{Compact, Decode, Encode};
 
     fn lifecycle_input(did: &str, method_id: &str, public_key_multibase: &str) -> DidDocumentInput {
         DidDocumentInput {
@@ -1593,6 +1638,62 @@ mod tests {
             invalid.signer_payload_bytes(),
             Err(ChainClientError::InvalidData(_))
         ));
+    }
+
+    #[test]
+    fn build_signed_extrinsic_from_tx_intent_rejects_signer_account_mismatch() {
+        let signer = Sr25519PairSigner::from_uri("//Alice").expect("load signer");
+        let intent = TxIntent {
+            operation: "did.create".to_string(),
+            did: "did:dtg:dev:test".to_string(),
+            signer_account: "5FHneW46xGXgs5mUiveU4sbTyGBzmto4fM6Y4fNfJ4W7Dty7".to_string(),
+            signer_payload_hex: "0x01020304".to_string(),
+            call_data_hex: "0x05060708".to_string(),
+            nonce: 1,
+            genesis_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            spec_version: 1,
+            transaction_version: 1,
+        };
+
+        let error = build_signed_extrinsic_hex_from_tx_intent(&intent, &signer)
+            .expect_err("mismatched signer account must fail");
+        assert!(matches!(error, ChainClientError::InvalidData(_)));
+    }
+
+    #[test]
+    fn build_signed_extrinsic_from_tx_intent_encodes_length_prefix_and_call_data() {
+        let signer = Sr25519PairSigner::from_uri("//Alice").expect("load signer");
+        let signer_account = signer.account_ss58();
+        let call_data = vec![0x99, 0x88, 0x77, 0x66];
+        let intent = TxIntent {
+            operation: "did.update".to_string(),
+            did: "did:dtg:dev:test".to_string(),
+            signer_account,
+            signer_payload_hex: "0x01020304".to_string(),
+            call_data_hex: format!("0x{}", hex::encode(&call_data)),
+            nonce: 42,
+            genesis_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            spec_version: 1,
+            transaction_version: 1,
+        };
+
+        let signed_extrinsic_hex = build_signed_extrinsic_hex_from_tx_intent(&intent, &signer)
+            .expect("build signed extrinsic");
+        let encoded = decode_prefixed_hex(&signed_extrinsic_hex, "signed extrinsic")
+            .expect("decode signed extrinsic");
+
+        let mut cursor = &encoded[..];
+        let compact_len =
+            Compact::<u32>::decode(&mut cursor).expect("decode compact extrinsic length");
+        let expected_len = usize::try_from(compact_len.0).expect("compact len to usize");
+        assert_eq!(expected_len, cursor.len());
+        assert_eq!(cursor[0], 0x84);
+        assert_eq!(
+            &cursor[cursor.len() - call_data.len()..],
+            call_data.as_slice()
+        );
     }
 
     #[test]

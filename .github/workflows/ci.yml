@@ -147,12 +147,23 @@ jobs:
       - name: Bootstrap pinned parachain template + runtime Wasm
         run: ./scripts/bootstrap_parachain_template.sh
 
-      - name: Run Polkadot chain E2E smoke
+      - name: Run Polkadot chain E2E BYOI gate
         run: |
           ARTIFACT_DIR="${GITHUB_WORKSPACE}/artifacts/polkadot-e2e" \
           E2E_DEVNET_BACKEND=omni-dev \
           PROFILE=dev \
           ./scripts/interop/run_polkadot_chain_e2e.sh
+
+      - name: Assert BYOI gate report
+        run: |
+          REPORT="artifacts/polkadot-e2e/report.json"
+          jq -e '
+            .failed == false and
+            .lifecycleComplete == true and
+            .authComplete == true and
+            .failureInjectionComplete == true and
+            (.txReceipts | length) >= 5
+          ' "${REPORT}" >/dev/null
 
       - name: Upload Polkadot E2E artifacts
         if: always()

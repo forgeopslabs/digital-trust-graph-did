@@ -12,6 +12,7 @@ hex.workspace = true
 sp-core = { version = "36.1.0", default-features = false, features = ["std"] }
 sp-runtime = { version = "41.1.0", default-features = false, features = ["std"] }
 serde.workspace = true
+serde_json.workspace = true
 subxt.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -1651,6 +1651,7 @@ dependencies = [
  "did-core",
  "hex",
  "serde",
+ "serde_json",
  "sp-core",
  "sp-runtime",
  "subxt",

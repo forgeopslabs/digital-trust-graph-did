@@ -5,7 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ARTIFACT_DIR="${ARTIFACT_DIR:-${ROOT_DIR}/artifacts/polkadot-e2e}"
 PROFILE="${PROFILE:-dev}"
 E2E_DEVNET_BACKEND="${E2E_DEVNET_BACKEND:-omni-dev}"
-CHAIN_SIGNER_URI="${CHAIN_SIGNER_URI:-//Alice}"
+WALLET_SIGNER_URI="${WALLET_SIGNER_URI:-//Alice}"
+UNAUTHORIZED_SIGNER_URI="${UNAUTHORIZED_SIGNER_URI:-//Bob}"
 KEEP_STACK_RUNNING="${KEEP_STACK_RUNNING:-false}"
 
 RESOLVER_PORT="${RESOLVER_PORT:-18081}"
@@ -35,10 +36,14 @@ VM2="${DID}#key-2"
 CHAIN_RPC_PORT=""
 CHAIN_RPC_URL=""
 CHAIN_WS_URL=""
+WALLET_HELPER_BIN="${ROOT_DIR}/target/debug/examples/wallet_tx_intent_submit"
 FAILED=0
 LIFECYCLE_COMPLETE=0
 AUTH_COMPLETE=0
+FAILURE_INJECTION_COMPLETE=0
 AUTHORIZATION_CODE=""
+SIGNER_ACCOUNT=""
+UNAUTHORIZED_SIGNER_ACCOUNT=""
 
 RESOLVER_LOG="${ARTIFACT_DIR}/resolver.log"
 OIDC_LOG="${ARTIFACT_DIR}/oidc.log"
@@ -50,6 +55,7 @@ KEY_DIR="${ARTIFACT_DIR}/keys"
 TMP_DIR="${ARTIFACT_DIR}/tmp"
 
 mkdir -p "${ARTIFACT_DIR}" "${TRACE_DIR}" "${KEY_DIR}" "${TMP_DIR}"
+: >"${TRACE_DIR}/tx-receipts.jsonl"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -168,6 +174,33 @@ request_form() {
   return 1
 }
 
+request_get() {
+  local url="$1"
+  local expect_regex="$2"
+  local output_file="$3"
+  local attempts="${4:-6}"
+  local delay_seconds="${5:-1}"
+  local timeout_seconds="${6:-30}"
+
+  for attempt in $(seq 1 "${attempts}"); do
+    local response
+    response="$(curl -sS -m "${timeout_seconds}" "${url}" -w $'\n%{http_code}' || true)"
+    local status="${response##*$'\n'}"
+    local body="${response%$'\n'*}"
+    printf '%s' "${body}" >"${output_file}"
+
+    if [[ "${status}" =~ ${expect_regex} ]]; then
+      return 0
+    fi
+    sleep "${delay_seconds}"
+    echo "retrying GET ${url}; attempt=${attempt}/${attempts}, status=${status}" >&2
+  done
+
+  echo "GET ${url} failed; expected=${expect_regex}" >&2
+  cat "${output_file}" >&2 || true
+  return 1
+}
+
 collect_trace() {
   local name="$1"
   local endpoint="$2"
@@ -182,6 +215,88 @@ collect_chain_trace() {
     -H 'content-type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${rpc_method}\",\"params\":${params_json}}" \
     >"${TRACE_DIR}/${name}.json" || true
+}
+
+build_wallet_helper() {
+  echo "Building wallet tx-intent helper binary"
+  (
+    cd "${ROOT_DIR}"
+    cargo build -q -p did-chain-client --example wallet_tx_intent_submit
+  )
+}
+
+resolve_signer_account() {
+  local signer_uri="$1"
+  local output_file="$2"
+  "${WALLET_HELPER_BIN}" account --signer-uri "${signer_uri}" >"${output_file}"
+  jq -e '.ok == true and (.signerAccount | type == "string" and length > 10)' "${output_file}" >/dev/null
+  jq -r '.signerAccount' "${output_file}"
+}
+
+submit_intent_with_wallet() {
+  local intent_file="$1"
+  local signer_uri="$2"
+  local output_file="$3"
+  local ws_url="${4:-${CHAIN_WS_URL}}"
+
+  "${WALLET_HELPER_BIN}" sign-submit \
+    --ws-url "${ws_url}" \
+    --signer-uri "${signer_uri}" \
+    --intent-file "${intent_file}" >"${output_file}"
+}
+
+wait_for_tx_finalized() {
+  local tx_file="$1"
+  local status_file="$2"
+  local extrinsic_hash
+  extrinsic_hash="$(jq -r '.receipt.extrinsicHash // empty' "${tx_file}")"
+  if [ -z "${extrinsic_hash}" ]; then
+    fail "missing extrinsic hash in ${tx_file}"
+  fi
+
+  request_get \
+    "${GATEWAY_BASE_URL}/v1/tx-status/${extrinsic_hash}" \
+    "200" \
+    "${status_file}" \
+    20 \
+    1 \
+    30
+  jq -e '.included == true and .finalized == true and .status == "finalized"' "${status_file}" >/dev/null
+}
+
+capture_did_snapshot() {
+  local stage="$1"
+  request_get "${RESOLVER_BASE_URL}/v1/dids/${DID}" "200" "${TRACE_DIR}/did-snapshot-${stage}.json" 12 1 30
+  request_get "${RESOLVER_BASE_URL}/v1/dids/${DID}/history" "200" "${TRACE_DIR}/did-history-${stage}.json" 12 1 30
+}
+
+capture_tx_block_traces() {
+  local tx_file="$1"
+  local stage="$2"
+  local block_hash
+  block_hash="$(jq -r '.receipt.blockHash // empty' "${tx_file}")"
+  if [ -n "${block_hash}" ]; then
+    collect_chain_trace "tx-${stage}-block" "chain_getBlock" "[\"${block_hash}\"]"
+    collect_chain_trace "tx-${stage}-header" "chain_getHeader" "[\"${block_hash}\"]"
+  fi
+}
+
+record_tx_receipt() {
+  local stage="$1"
+  local tx_file="$2"
+  jq -c --arg stage "${stage}" '
+    {
+      stage: $stage,
+      operation: .operation,
+      did: .did,
+      nonce: .nonce,
+      signerAccount: .signerAccount,
+      extrinsicHash: .receipt.extrinsicHash,
+      blockHash: .receipt.blockHash,
+      blockNumber: .receipt.blockNumber,
+      finalized: .receipt.finalized
+    }
+  ' "${tx_file}" >>"${TRACE_DIR}/tx-receipts.jsonl"
 }
 
 load_profile_ports() {
@@ -243,6 +358,13 @@ cleanup() {
     cp "${ROOT_DIR}/.local/devnet/${PROFILE}.log" "${ARTIFACT_DIR}/devnet.log" || true
   fi
 
+  local tx_receipts
+  if [ -s "${TRACE_DIR}/tx-receipts.jsonl" ]; then
+    tx_receipts="$(jq -s '.' "${TRACE_DIR}/tx-receipts.jsonl" 2>/dev/null || printf '[]')"
+  else
+    tx_receipts='[]'
+  fi
+
   jq -n \
     --arg generatedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg backend "${E2E_DEVNET_BACKEND}" \
@@ -250,10 +372,14 @@ cleanup() {
     --arg did "${DID}" \
     --arg lifecycleComplete "${LIFECYCLE_COMPLETE}" \
     --arg authComplete "${AUTH_COMPLETE}" \
+    --arg failureInjectionComplete "${FAILURE_INJECTION_COMPLETE}" \
     --arg authorizationCode "${AUTHORIZATION_CODE}" \
+    --arg signerAccount "${SIGNER_ACCOUNT}" \
+    --arg unauthorizedSignerAccount "${UNAUTHORIZED_SIGNER_ACCOUNT}" \
     --arg failed "${FAILED}" \
     --arg chainRpcUrl "${CHAIN_RPC_URL}" \
     --arg chainWsUrl "${CHAIN_WS_URL}" \
+    --argjson txReceipts "${tx_receipts}" \
     '{
       generatedAt: $generatedAt,
       backend: $backend,
@@ -261,10 +387,14 @@ cleanup() {
       did: $did,
       lifecycleComplete: ($lifecycleComplete == "1"),
       authComplete: ($authComplete == "1"),
+      failureInjectionComplete: ($failureInjectionComplete == "1"),
       authorizationCode: (if $authorizationCode == "" then null else $authorizationCode end),
+      signerAccount: (if $signerAccount == "" then null else $signerAccount end),
+      unauthorizedSignerAccount: (if $unauthorizedSignerAccount == "" then null else $unauthorizedSignerAccount end),
       failed: ($failed == "1"),
       chainRpcUrl: $chainRpcUrl,
-      chainWsUrl: $chainWsUrl
+      chainWsUrl: $chainWsUrl,
+      txReceipts: $txReceipts
     }' >"${REPORT_FILE}"
 }
 
@@ -290,7 +420,6 @@ echo "Starting resolver-service in chain mode"
   PORT="${RESOLVER_PORT}" \
   RESOLVER_BACKEND=chain \
   CHAIN_WS_URL="${CHAIN_WS_URL}" \
-  CHAIN_SIGNER_URI="${CHAIN_SIGNER_URI}" \
   cargo run -p resolver-service >"${RESOLVER_LOG}" 2>&1
 ) &
 RESOLVER_PID="$!"
@@ -346,7 +475,13 @@ PUBLIC_KEY2_B64="$(
     | tr -d '\n'
 )"
 
-CREATE_PAYLOAD="$(
+build_wallet_helper
+SIGNER_ACCOUNT="$(resolve_signer_account "${WALLET_SIGNER_URI}" "${TRACE_DIR}/wallet-signer-account.json")"
+UNAUTHORIZED_SIGNER_ACCOUNT="$(
+  resolve_signer_account "${UNAUTHORIZED_SIGNER_URI}" "${TRACE_DIR}/wallet-unauthorized-signer-account.json"
+)"
+
+CREATE_REQUEST="$(
   jq -n \
     --arg did "${DID}" \
     --arg vm1 "${VM1}" \
@@ -369,26 +504,118 @@ CREATE_PAYLOAD="$(
       actor: $actor
     }'
 )"
+echo "Validating backend write endpoint is blocked without wallet tx-intent signature path"
 request_json \
   "POST" \
   "${RESOLVER_BASE_URL}/v1/dids" \
-  "${CREATE_PAYLOAD}" \
-  "200|409" \
-  "${TRACE_DIR}/did-create.json" \
+  "${CREATE_REQUEST}" \
+  "400" \
+  "${TRACE_DIR}/failure-backend-write-blocked.json" \
+  1 \
+  1 \
+  30
+jq -e '
+  (.message | type == "string") and
+  ((.message | ascii_downcase) | contains("tx-intents"))
+' "${TRACE_DIR}/failure-backend-write-blocked.json" >/dev/null
+
+CREATE_INTENT_PAYLOAD="$(
+  jq -n \
+    --arg signerAccount "${SIGNER_ACCOUNT}" \
+    --argjson request "${CREATE_REQUEST}" \
+    '{
+      signerAccount: $signerAccount,
+      request: $request
+    }'
+)"
+request_json \
+  "POST" \
+  "${GATEWAY_BASE_URL}/v1/tx-intents/dids" \
+  "${CREATE_INTENT_PAYLOAD}" \
+  "200" \
+  "${TRACE_DIR}/intent-create.json" \
   1 \
   1 \
   120
 
-CREATE_VERSION="$(jq -r '.document.version // 0' "${TRACE_DIR}/did-create.json")"
-if [ "${CREATE_VERSION}" = "0" ]; then
-  CREATE_VERSION="$(curl -sS "${RESOLVER_BASE_URL}/v1/dids/${DID}" | jq -r '.metadata.version')"
+echo "Injecting transient RPC disconnect before successful wallet submit"
+if submit_intent_with_wallet \
+  "${TRACE_DIR}/intent-create.json" \
+  "${WALLET_SIGNER_URI}" \
+  "${TRACE_DIR}/failure-transient-rpc-disconnect.json" \
+  "ws://127.0.0.1:1"; then
+  fail "transient RPC disconnect scenario unexpectedly succeeded"
 fi
+jq -e '.ok == false' "${TRACE_DIR}/failure-transient-rpc-disconnect.json" >/dev/null
+jq -e '
+  (.error | type == "string") and
+  (
+    (.error | ascii_downcase | contains("connection")) or
+    (.error | ascii_downcase | contains("timeout")) or
+    (.error | ascii_downcase | contains("failed"))
+  )
+' "${TRACE_DIR}/failure-transient-rpc-disconnect.json" >/dev/null
 
-UPDATE_PAYLOAD="$(
+submit_intent_with_wallet \
+  "${TRACE_DIR}/intent-create.json" \
+  "${WALLET_SIGNER_URI}" \
+  "${TRACE_DIR}/tx-create.json"
+jq -e '.ok == true and (.receipt.extrinsicHash | type == "string")' "${TRACE_DIR}/tx-create.json" >/dev/null
+wait_for_tx_finalized "${TRACE_DIR}/tx-create.json" "${TRACE_DIR}/tx-status-create.json"
+record_tx_receipt "create" "${TRACE_DIR}/tx-create.json"
+capture_tx_block_traces "${TRACE_DIR}/tx-create.json" "create"
+capture_did_snapshot "create"
+
+echo "Injecting unauthorized signer submission scenario"
+UNAUTHORIZED_UPDATE_REQUEST="$(
   jq -n \
     --arg did "${DID}" \
     --arg actor "${ACTOR}" \
-    --argjson prevVersion "${CREATE_VERSION}" \
+    --argjson prevVersion 1 \
+    '{
+      patch: {
+        addServices: [{
+          id: ($did + "#svc-unauthorized"),
+          serviceType: "LinkedDomains",
+          serviceEndpoint: "https://unauthorized.wallet.local"
+        }]
+      },
+      prevVersion: $prevVersion,
+      actor: $actor
+    }'
+)"
+UNAUTHORIZED_UPDATE_INTENT_PAYLOAD="$(
+  jq -n \
+    --arg signerAccount "${UNAUTHORIZED_SIGNER_ACCOUNT}" \
+    --argjson request "${UNAUTHORIZED_UPDATE_REQUEST}" \
+    '{
+      signerAccount: $signerAccount,
+      request: $request
+    }'
+)"
+request_json \
+  "POST" \
+  "${GATEWAY_BASE_URL}/v1/tx-intents/dids/${DID}/update" \
+  "${UNAUTHORIZED_UPDATE_INTENT_PAYLOAD}" \
+  "200" \
+  "${TRACE_DIR}/intent-update-unauthorized.json" \
+  1 \
+  1 \
+  120
+if submit_intent_with_wallet \
+  "${TRACE_DIR}/intent-update-unauthorized.json" \
+  "${UNAUTHORIZED_SIGNER_URI}" \
+  "${TRACE_DIR}/failure-unauthorized-signer.json"; then
+  fail "unauthorized signer scenario unexpectedly succeeded"
+fi
+jq -e '.ok == false and .stage == "submit_extrinsic"' "${TRACE_DIR}/failure-unauthorized-signer.json" >/dev/null
+
+echo "Injecting nonce conflict scenario"
+UPDATE_REQUEST_A="$(
+  jq -n \
+    --arg did "${DID}" \
+    --arg actor "${ACTOR}" \
+    --argjson prevVersion 1 \
     '{
       patch: {
         addServices: [{
@@ -401,17 +628,89 @@ UPDATE_PAYLOAD="$(
       actor: $actor
     }'
 )"
+UPDATE_REQUEST_B="$(
+  jq -n \
+    --arg did "${DID}" \
+    --arg actor "${ACTOR}" \
+    --argjson prevVersion 1 \
+    '{
+      patch: {
+        addServices: [{
+          id: ($did + "#svc-nonce-conflict"),
+          serviceType: "LinkedDomains",
+          serviceEndpoint: "https://wallet.local/nonce-conflict"
+        }]
+      },
+      prevVersion: $prevVersion,
+      actor: $actor
+    }'
+)"
+UPDATE_INTENT_PAYLOAD_A="$(
+  jq -n \
+    --arg signerAccount "${SIGNER_ACCOUNT}" \
+    --argjson request "${UPDATE_REQUEST_A}" \
+    '{
+      signerAccount: $signerAccount,
+      request: $request
+    }'
+)"
+UPDATE_INTENT_PAYLOAD_B="$(
+  jq -n \
+    --arg signerAccount "${SIGNER_ACCOUNT}" \
+    --argjson request "${UPDATE_REQUEST_B}" \
+    '{
+      signerAccount: $signerAccount,
+      request: $request
+    }'
+)"
 request_json \
-  "PATCH" \
-  "${RESOLVER_BASE_URL}/v1/dids/${DID}" \
-  "${UPDATE_PAYLOAD}" \
+  "POST" \
+  "${GATEWAY_BASE_URL}/v1/tx-intents/dids/${DID}/update" \
+  "${UPDATE_INTENT_PAYLOAD_A}" \
   "200" \
-  "${TRACE_DIR}/did-update.json" \
+  "${TRACE_DIR}/intent-update-a.json" \
+  1 \
+  1 \
+  120
+request_json \
+  "POST" \
+  "${GATEWAY_BASE_URL}/v1/tx-intents/dids/${DID}/update" \
+  "${UPDATE_INTENT_PAYLOAD_B}" \
+  "200" \
+  "${TRACE_DIR}/intent-update-b.json" \
   1 \
   1 \
   120
 
-ROTATE_PAYLOAD="$(
+submit_intent_with_wallet \
+  "${TRACE_DIR}/intent-update-a.json" \
+  "${WALLET_SIGNER_URI}" \
+  "${TRACE_DIR}/tx-update.json"
+jq -e '.ok == true and .operation == "did.update"' "${TRACE_DIR}/tx-update.json" >/dev/null
+wait_for_tx_finalized "${TRACE_DIR}/tx-update.json" "${TRACE_DIR}/tx-status-update.json"
+record_tx_receipt "update" "${TRACE_DIR}/tx-update.json"
+capture_tx_block_traces "${TRACE_DIR}/tx-update.json" "update"
+capture_did_snapshot "update"
+
+if submit_intent_with_wallet \
+  "${TRACE_DIR}/intent-update-b.json" \
+  "${WALLET_SIGNER_URI}" \
+  "${TRACE_DIR}/failure-nonce-conflict.json"; then
+  fail "nonce conflict scenario unexpectedly succeeded"
+fi
+jq -e '.ok == false and .stage == "submit_extrinsic"' "${TRACE_DIR}/failure-nonce-conflict.json" >/dev/null
+jq -e '
+  (.error | type == "string") and
+  (
+    (.error | ascii_downcase | contains("nonce")) or
+    (.error | ascii_downcase | contains("priority")) or
+    (.error | ascii_downcase | contains("stale")) or
+    (.error | ascii_downcase | contains("already imported")) or
+    (.error | ascii_downcase | contains("outdated"))
+  )
+' "${TRACE_DIR}/failure-nonce-conflict.json" >/dev/null
+
+ROTATE_REQUEST="$(
   jq -n \
     --arg did "${DID}" \
     --arg vm1 "${VM1}" \
@@ -431,30 +730,66 @@ ROTATE_PAYLOAD="$(
       actor: $actor
     }'
 )"
-request_json \
-  "POST" \
-  "${RESOLVER_BASE_URL}/v1/dids/${DID}/rotate-key" \
-  "${ROTATE_PAYLOAD}" \
-  "200" \
-  "${TRACE_DIR}/did-rotate.json" \
-  1 \
-  1 \
-  120
-
-DEACTIVATE_PAYLOAD="$(
-  jq -n --arg actor "${ACTOR}" --argjson prevVersion 3 '{prevVersion: $prevVersion, actor: $actor}'
+ROTATE_INTENT_PAYLOAD="$(
+  jq -n \
+    --arg signerAccount "${SIGNER_ACCOUNT}" \
+    --argjson request "${ROTATE_REQUEST}" \
+    '{
+      signerAccount: $signerAccount,
+      request: $request
+    }'
 )"
 request_json \
   "POST" \
-  "${RESOLVER_BASE_URL}/v1/dids/${DID}/deactivate" \
-  "${DEACTIVATE_PAYLOAD}" \
+  "${GATEWAY_BASE_URL}/v1/tx-intents/dids/${DID}/rotate-key" \
+  "${ROTATE_INTENT_PAYLOAD}" \
   "200" \
-  "${TRACE_DIR}/did-deactivate.json" \
+  "${TRACE_DIR}/intent-rotate.json" \
   1 \
   1 \
   120
+submit_intent_with_wallet \
+  "${TRACE_DIR}/intent-rotate.json" \
+  "${WALLET_SIGNER_URI}" \
+  "${TRACE_DIR}/tx-rotate.json"
+jq -e '.ok == true and .operation == "did.rotate_keys"' "${TRACE_DIR}/tx-rotate.json" >/dev/null
+wait_for_tx_finalized "${TRACE_DIR}/tx-rotate.json" "${TRACE_DIR}/tx-status-rotate.json"
+record_tx_receipt "rotate" "${TRACE_DIR}/tx-rotate.json"
+capture_tx_block_traces "${TRACE_DIR}/tx-rotate.json" "rotate"
+capture_did_snapshot "rotate"
 
-RECOVER_PAYLOAD="$(
+DEACTIVATE_REQUEST="$(
+  jq -n --arg actor "${ACTOR}" --argjson prevVersion 3 '{prevVersion: $prevVersion, actor: $actor}'
+)"
+DEACTIVATE_INTENT_PAYLOAD="$(
+  jq -n \
+    --arg signerAccount "${SIGNER_ACCOUNT}" \
+    --argjson request "${DEACTIVATE_REQUEST}" \
+    '{
+      signerAccount: $signerAccount,
+      request: $request
+    }'
+)"
+request_json \
+  "POST" \
+  "${GATEWAY_BASE_URL}/v1/tx-intents/dids/${DID}/deactivate" \
+  "${DEACTIVATE_INTENT_PAYLOAD}" \
+  "200" \
+  "${TRACE_DIR}/intent-deactivate.json" \
+  1 \
+  1 \
+  120
+submit_intent_with_wallet \
+  "${TRACE_DIR}/intent-deactivate.json" \
+  "${WALLET_SIGNER_URI}" \
+  "${TRACE_DIR}/tx-deactivate.json"
+jq -e '.ok == true and .operation == "did.deactivate"' "${TRACE_DIR}/tx-deactivate.json" >/dev/null
+wait_for_tx_finalized "${TRACE_DIR}/tx-deactivate.json" "${TRACE_DIR}/tx-status-deactivate.json"
+record_tx_receipt "deactivate" "${TRACE_DIR}/tx-deactivate.json"
+capture_tx_block_traces "${TRACE_DIR}/tx-deactivate.json" "deactivate"
+capture_did_snapshot "deactivate"
+
+RECOVER_REQUEST="$(
   jq -n \
     --arg did "${DID}" \
     --arg vm2 "${VM2}" \
@@ -478,17 +813,37 @@ RECOVER_PAYLOAD="$(
       actor: $actor
     }'
 )"
+RECOVER_INTENT_PAYLOAD="$(
+  jq -n \
+    --arg signerAccount "${SIGNER_ACCOUNT}" \
+    --argjson request "${RECOVER_REQUEST}" \
+    '{
+      signerAccount: $signerAccount,
+      request: $request
+    }'
+)"
 request_json \
   "POST" \
-  "${RESOLVER_BASE_URL}/v1/dids/${DID}/recover" \
-  "${RECOVER_PAYLOAD}" \
+  "${GATEWAY_BASE_URL}/v1/tx-intents/dids/${DID}/recover" \
+  "${RECOVER_INTENT_PAYLOAD}" \
   "200" \
-  "${TRACE_DIR}/did-recover.json" \
+  "${TRACE_DIR}/intent-recover.json" \
   1 \
   1 \
   120
+submit_intent_with_wallet \
+  "${TRACE_DIR}/intent-recover.json" \
+  "${WALLET_SIGNER_URI}" \
+  "${TRACE_DIR}/tx-recover.json"
+jq -e '.ok == true and .operation == "did.recover"' "${TRACE_DIR}/tx-recover.json" >/dev/null
+wait_for_tx_finalized "${TRACE_DIR}/tx-recover.json" "${TRACE_DIR}/tx-status-recover.json"
+record_tx_receipt "recover" "${TRACE_DIR}/tx-recover.json"
+capture_tx_block_traces "${TRACE_DIR}/tx-recover.json" "recover"
+capture_did_snapshot "recover"
 
-curl -sS "${RESOLVER_BASE_URL}/v1/dids/${DID}/history" >"${TRACE_DIR}/did-history.json"
+FAILURE_INJECTION_COMPLETE=1
+
+request_get "${RESOLVER_BASE_URL}/v1/dids/${DID}/history" "200" "${TRACE_DIR}/did-history.json" 12 1 30
 jq -e '
   (.events | length) >= 5 and
   ((.events | map(.action)) | index("Created") != null) and
@@ -499,7 +854,7 @@ jq -e '
 ' "${TRACE_DIR}/did-history.json" >/dev/null
 
 LIFECYCLE_COMPLETE=1
-echo "DID lifecycle smoke passed for ${DID}"
+echo "Wallet-signed DID lifecycle + failure-injection scenarios passed for ${DID}"
 
 curl -sS -G "${GATEWAY_BASE_URL}/v1/auth/authorize" \
   --data-urlencode "response_type=code" \
