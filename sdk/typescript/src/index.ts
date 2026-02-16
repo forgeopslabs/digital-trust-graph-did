@@ -172,10 +172,15 @@ export interface VerifyResponse {
 }
 
 export interface TokenRequest {
-  grantType: "authorization_code";
-  code: string;
+  grantType:
+    | "authorization_code"
+    | "urn:ietf:params:oauth:grant-type:pre-authorized_code";
+  code?: string;
+  preAuthorizedCode?: string;
+  txCode?: string;
   clientId: string;
   redirectUri?: string;
+  cNonce?: string;
 }
 
 export interface TokenResponse {
@@ -183,6 +188,8 @@ export interface TokenResponse {
   idToken: string;
   tokenType: string;
   expiresIn: number;
+  cNonce?: string;
+  cNonceExpiresIn?: number;
 }
 
 export interface VcIssueRequest {

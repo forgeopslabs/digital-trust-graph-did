@@ -139,9 +139,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let token_request = TokenRequest {
         grant_type: "authorization_code".to_string(),
-        code: authorization_code,
+        code: Some(authorization_code),
+        pre_authorized_code: None,
+        tx_code: None,
         client_id: client_id.to_string(),
         redirect_uri: Some(redirect_uri.to_string()),
+        c_nonce: None,
     };
     let token_response: Value = client
         .post(format!("{oidc_base_url}/token"))

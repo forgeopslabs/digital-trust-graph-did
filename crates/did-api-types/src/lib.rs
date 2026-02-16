@@ -116,11 +116,17 @@ pub struct VerifyResponse {
 pub struct TokenRequest {
     #[serde(alias = "grant_type")]
     pub grant_type: String,
-    pub code: String,
+    pub code: Option<String>,
+    #[serde(alias = "pre_authorized_code")]
+    pub pre_authorized_code: Option<String>,
+    #[serde(alias = "tx_code")]
+    pub tx_code: Option<String>,
     #[serde(alias = "client_id")]
     pub client_id: String,
     #[serde(alias = "redirect_uri")]
     pub redirect_uri: Option<String>,
+    #[serde(alias = "c_nonce")]
+    pub c_nonce: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +136,10 @@ pub struct TokenResponse {
     pub id_token: String,
     pub token_type: String,
     pub expires_in: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c_nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c_nonce_expires_in: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -455,19 +465,43 @@ mod tests {
             "grant_type": "authorization_code",
             "code": "abc123",
             "client_id": "wallet-ui",
-            "redirect_uri": "http://localhost:3000/callback"
+            "redirect_uri": "http://localhost:3000/callback",
+            "c_nonce": "nonce-1"
         });
 
         let request: TokenRequest =
             serde_json::from_value(payload).expect("snake_case token payload should deserialize");
 
         assert_eq!(request.grant_type, "authorization_code");
-        assert_eq!(request.code, "abc123");
+        assert_eq!(request.code.as_deref(), Some("abc123"));
+        assert_eq!(request.pre_authorized_code, None);
+        assert_eq!(request.tx_code, None);
         assert_eq!(request.client_id, "wallet-ui");
         assert_eq!(
             request.redirect_uri.as_deref(),
             Some("http://localhost:3000/callback")
         );
+        assert_eq!(request.c_nonce.as_deref(), Some("nonce-1"));
+    }
+
+    #[test]
+    fn token_request_supports_pre_authorized_grant_fields() {
+        let payload = json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:pre-authorized_code",
+            "pre_authorized_code": "pre-auth-1",
+            "tx_code": "123456",
+            "client_id": "wallet-ui"
+        });
+
+        let request: TokenRequest =
+            serde_json::from_value(payload).expect("pre-authorized token payload");
+        assert_eq!(
+            request.grant_type,
+            "urn:ietf:params:oauth:grant-type:pre-authorized_code"
+        );
+        assert_eq!(request.pre_authorized_code.as_deref(), Some("pre-auth-1"));
+        assert_eq!(request.tx_code.as_deref(), Some("123456"));
+        assert_eq!(request.code, None);
     }
 
     #[test]

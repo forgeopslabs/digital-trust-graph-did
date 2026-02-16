@@ -173,10 +173,62 @@ PRE_AUTHORIZED_CODE="$(printf '%s' "${OFFER_RESPONSE}" | jq -r '.preAuthorizedCo
 curl -sS "${BASE_AUTH}/oidc4vci/credential-offers/${OFFER_ID}" | jq .
 ```
 
+### 4. Exchange pre-authorized code for token + `c_nonce`
+
+```bash
+TOKEN_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/token" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg grantType "urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+        --arg preAuthorizedCode "${PRE_AUTHORIZED_CODE}" \
+        --arg clientId "${CLIENT_ID}" \
+        '{
+          grantType: $grantType,
+          preAuthorizedCode: $preAuthorizedCode,
+          clientId: $clientId
+        }'
+    )"
+)"
+printf '%s' "${TOKEN_RESPONSE}" | jq .
+```
+
+Capture nonce for proof binding:
+
+```bash
+C_NONCE="$(printf '%s' "${TOKEN_RESPONSE}" | jq -r '.cNonce')"
+```
+
+### 5. Rotate `c_nonce` on same pre-authorized issuance session
+
+```bash
+ROTATED_TOKEN_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/token" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg grantType "urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+        --arg preAuthorizedCode "${PRE_AUTHORIZED_CODE}" \
+        --arg clientId "${CLIENT_ID}" \
+        --arg cNonce "${C_NONCE}" \
+        '{
+          grantType: $grantType,
+          preAuthorizedCode: $preAuthorizedCode,
+          clientId: $clientId,
+          cNonce: $cNonce
+        }'
+    )"
+)"
+printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq .
+```
+
 Deterministic error behavior:
 - unsupported `credentialConfigurationId` returns HTTP `400`
 - unknown offer ID returns HTTP `404`
 - expired offer returns HTTP `400`
+- replaying pre-authorized token grant without `c_nonce` rotation returns HTTP `409`
+- form-urlencoded token failures return OAuth-style payload (`error`, `error_description`)
 
 ## Manual API Flow (curl + OpenSSL)
 

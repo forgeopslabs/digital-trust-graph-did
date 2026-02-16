@@ -289,6 +289,10 @@ Wire-format notes:
 - `/token` response shape follows request interoperability mode:
   - form-urlencoded requests return OIDC snake_case token fields (`access_token`, `id_token`, `token_type`, `expires_in`)
   - JSON requests return camelCase token fields (`accessToken`, `idToken`, `tokenType`, `expiresIn`) for backward compatibility
+- `/token` may include OIDC4VCI nonce fields in either mode:
+  - camelCase: `cNonce`, `cNonceExpiresIn`
+  - snake_case: `c_nonce`, `c_nonce_expires_in`
+- Form-urlencoded token errors follow OAuth/OIDC error payload shape (`error`, `error_description`).
 - `/readyz` includes auth-state backend diagnostics:
   - `authStateBackend`
   - `challengeStoreSize`
@@ -330,10 +334,15 @@ Finality-gated OIDC behavior:
 - `verificationMethodId`
 
 `POST /token` request fields:
-- `grantType` or `grant_type` (must be `authorization_code`)
-- `code`
+- `grantType` or `grant_type`:
+  - `authorization_code`
+  - `urn:ietf:params:oauth:grant-type:pre-authorized_code`
+- `code` (required for `authorization_code`)
+- `preAuthorizedCode` or `pre_authorized_code` (required for pre-authorized grant)
+- `txCode` or `tx_code` (required when credential offer declares `tx_code` policy)
 - `clientId` or `client_id`
 - `redirectUri` or `redirect_uri` (required when code was minted with redirect URI binding)
+- `cNonce` or `c_nonce` (required when rotating nonce on pre-authorized token session)
 
 `POST /oidc4vp/request-object` request fields:
 - `clientId` or `client_id`
