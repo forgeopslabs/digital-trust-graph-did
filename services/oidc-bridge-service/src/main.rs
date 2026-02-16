@@ -15,7 +15,9 @@ use axum::{
 use base64::Engine;
 use chrono::{Duration, Utc};
 use did_api_types::{
-    ChallengeRequest, ChallengeResponse, ErrorResponse, TokenRequest, TokenResponse, VerifyRequest,
+    ChallengeRequest, ChallengeResponse, ErrorResponse, Oidc4VpRequestObjectRequest,
+    Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
+    Oidc4VpValidateRequestObjectResponse, TokenRequest, TokenResponse, VerifyRequest,
     VerifyResponse,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -65,6 +67,19 @@ struct AuthCodeRecord {
     did_snapshot: Option<DidStateSnapshot>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Oidc4VpRequestObjectRecord {
+    request_object_id: String,
+    client_id: String,
+    redirect_uri: String,
+    response_mode: String,
+    nonce: String,
+    state: String,
+    session_id: String,
+    expires_at: chrono::DateTime<Utc>,
+    used: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct DidStateSnapshot {
@@ -84,6 +99,7 @@ struct AppRuntimeConfig {
     id_token_ttl_seconds: i64,
     challenge_ttl_seconds: i64,
     auth_code_ttl_seconds: i64,
+    oidc4vp_request_object_ttl_seconds: i64,
     rate_limit_window_seconds: i64,
     rate_limit_max_requests: u32,
     auth_state_cleanup_interval_seconds: i64,
@@ -115,6 +131,12 @@ impl AppRuntimeConfig {
                 DEFAULT_AUTH_CODE_TTL_SECONDS,
                 1,
                 MAX_AUTH_CODE_TTL_SECONDS,
+            ),
+            oidc4vp_request_object_ttl_seconds: parse_env_i64_in_range(
+                "OIDC4VP_REQUEST_OBJECT_TTL_SECONDS",
+                DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                30,
+                MAX_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
             ),
             rate_limit_window_seconds: parse_env_i64_in_range(
                 "RATE_LIMIT_WINDOW_SECONDS",
@@ -198,8 +220,10 @@ struct AppState {
     id_token_ttl_seconds: i64,
     challenge_ttl_seconds: i64,
     auth_code_ttl_seconds: i64,
+    oidc4vp_request_object_ttl_seconds: i64,
     auth_state_cleanup_interval_seconds: i64,
     last_auth_state_cleanup_at: Arc<RwLock<chrono::DateTime<Utc>>>,
+    oidc4vp_request_objects: Arc<RwLock<HashMap<String, Oidc4VpRequestObjectRecord>>>,
 }
 
 impl SqliteAuthStateStore {
@@ -1289,6 +1313,7 @@ impl AppState {
                 id_token_ttl_seconds: DEFAULT_ID_TOKEN_TTL_SECONDS,
                 challenge_ttl_seconds,
                 auth_code_ttl_seconds,
+                oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 rate_limit_window_seconds: rate_limit_window_seconds.max(1),
                 rate_limit_max_requests: rate_limit_max_requests.max(1),
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -1333,8 +1358,10 @@ impl AppState {
             id_token_ttl_seconds: config.id_token_ttl_seconds,
             challenge_ttl_seconds: config.challenge_ttl_seconds,
             auth_code_ttl_seconds: config.auth_code_ttl_seconds,
+            oidc4vp_request_object_ttl_seconds: config.oidc4vp_request_object_ttl_seconds,
             auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
             last_auth_state_cleanup_at: Arc::new(RwLock::new(Utc::now())),
+            oidc4vp_request_objects: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -1362,6 +1389,20 @@ impl AppState {
                 removed_challenges = summary.removed_challenges,
                 removed_auth_codes = summary.removed_auth_codes,
                 "removed expired auth-state records"
+            );
+        }
+
+        let removed_oidc4vp = {
+            let mut request_objects = self.oidc4vp_request_objects.write().await;
+            let before = request_objects.len();
+            request_objects.retain(|_, item| item.expires_at > now);
+            before.saturating_sub(request_objects.len())
+        };
+        if removed_oidc4vp > 0 {
+            info!(
+                event = "oidc4vp_request_object_cleanup",
+                removed_request_objects = removed_oidc4vp,
+                "removed expired oidc4vp request-object records"
             );
         }
         Ok(())
@@ -1557,6 +1598,7 @@ struct ResolverVerificationMethod {
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
 const DEFAULT_AUTH_CODE_TTL_SECONDS: i64 = 120;
+const DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS: i64 = 300;
 const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
 const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 600;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
@@ -1566,6 +1608,7 @@ const DEFAULT_REDIS_OPERATION_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_REDIS_OPERATION_RETRIES: usize = 2;
 const MAX_CHALLENGE_TTL_SECONDS: i64 = 900;
 const MAX_AUTH_CODE_TTL_SECONDS: i64 = 600;
+const MAX_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS: i64 = 900;
 const MAX_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
 const MAX_ID_TOKEN_TTL_SECONDS: i64 = 900;
 const MAX_RATE_LIMIT_WINDOW_SECONDS: i64 = 3600;
@@ -1617,6 +1660,7 @@ async fn main() {
         id_token_ttl_seconds = config.id_token_ttl_seconds,
         challenge_ttl_seconds = config.challenge_ttl_seconds,
         auth_code_ttl_seconds = config.auth_code_ttl_seconds,
+        oidc4vp_request_object_ttl_seconds = config.oidc4vp_request_object_ttl_seconds,
         rate_limit_window_seconds = config.rate_limit_window_seconds,
         rate_limit_max_requests = config.rate_limit_max_requests,
         auth_state_backend = auth_state_backend.name(),
@@ -1641,11 +1685,23 @@ fn build_app(state: AppState) -> Router {
             "/.well-known/openid-configuration",
             get(openid_configuration),
         )
+        .route(
+            "/.well-known/openid-configuration/oidc4vp",
+            get(oidc4vp_configuration),
+        )
         .route("/jwks.json", get(jwks))
         .route("/authorize", get(authorize))
         .route("/token", post(token))
         .route("/did/challenge", post(create_challenge))
         .route("/did/verify", post(verify_challenge))
+        .route(
+            "/oidc4vp/request-object",
+            post(create_oidc4vp_request_object),
+        )
+        .route(
+            "/oidc4vp/request-object/validate",
+            post(validate_oidc4vp_request_object),
+        )
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
         .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
@@ -1680,6 +1736,7 @@ async fn healthz() -> Json<serde_json::Value> {
 async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     state.maybe_cleanup_expired_auth_state().await?;
     let (challenge_count, auth_code_count) = state.auth_state_backend.counts().await?;
+    let oidc4vp_request_object_count = state.oidc4vp_request_objects.read().await.len();
     let active_signing_kid = state
         .active_signing_key()
         .map(|item| item.kid.clone())
@@ -1689,6 +1746,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "status": "ready",
         "challengeStoreSize": challenge_count,
         "authCodeStoreSize": auth_code_count,
+        "oidc4vpRequestObjectStoreSize": oidc4vp_request_object_count,
         "authStateBackend": state.auth_state_backend.name(),
         "issuer": state.issuer,
         "activeSigningKid": active_signing_kid,
@@ -1697,6 +1755,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "idTokenTtlSeconds": state.id_token_ttl_seconds,
         "challengeTtlSeconds": state.challenge_ttl_seconds,
         "authCodeTtlSeconds": state.auth_code_ttl_seconds,
+        "oidc4vpRequestObjectTtlSeconds": state.oidc4vp_request_object_ttl_seconds,
         "authStateCleanupIntervalSeconds": state.auth_state_cleanup_interval_seconds,
         "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
         "rateLimitMaxRequests": state.rate_limiter.max_requests,
@@ -1743,12 +1802,41 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "token_endpoint": format!("{}/token", state.issuer),
         "jwks_uri": format!("{}/jwks.json", state.issuer),
         "response_types_supported": ["code"],
+        "response_modes_supported": ["query", "fragment", "form_post", "direct_post", "direct_post.jwt"],
         "grant_types_supported": ["authorization_code"],
         "subject_types_supported": ["public"],
         "scopes_supported": ["openid", "profile", "did_auth"],
         "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "did", "client_id"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
-        "id_token_signing_alg_values_supported": ["EdDSA"]
+        "id_token_signing_alg_values_supported": ["EdDSA"],
+        "request_object_endpoint": format!("{}/oidc4vp/request-object", state.issuer),
+        "request_object_signing_alg_values_supported": ["EdDSA"],
+        "vp_formats_supported": {
+            "jwt_vp_json": {
+                "alg_values_supported": ["EdDSA"]
+            }
+        }
+    }))
+}
+
+async fn oidc4vp_configuration(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "issuer": state.issuer,
+        "authorization_endpoint": format!("{}/authorize", state.issuer),
+        "request_object_endpoint": format!("{}/oidc4vp/request-object", state.issuer),
+        "request_object_validation_endpoint": format!("{}/oidc4vp/request-object/validate", state.issuer),
+        "jwks_uri": format!("{}/jwks.json", state.issuer),
+        "response_types_supported": ["vp_token"],
+        "response_modes_supported": ["direct_post", "direct_post.jwt"],
+        "request_parameter_supported": true,
+        "request_uri_parameter_supported": true,
+        "request_object_signing_alg_values_supported": ["EdDSA"],
+        "subject_syntax_types_supported": ["did:dtg"],
+        "vp_formats_supported": {
+            "jwt_vp_json": {
+                "alg_values_supported": ["EdDSA"]
+            }
+        }
     }))
 }
 
@@ -1886,6 +1974,276 @@ async fn authorize_with_code(
         "issuing authorization redirect"
     );
     Ok(Redirect::temporary(&redirect_url).into_response())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct Oidc4VpRequestObjectClaims {
+    iss: String,
+    aud: String,
+    client_id: String,
+    redirect_uri: String,
+    response_type: String,
+    response_mode: String,
+    nonce: String,
+    state: String,
+    session_id: String,
+    iat: i64,
+    exp: i64,
+    jti: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation_definition: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JwtDecodedHeader {
+    alg: String,
+    kid: String,
+}
+
+fn validate_oidc4vp_response_mode(response_mode: &str) -> Result<(), ApiError> {
+    if matches!(response_mode, "direct_post" | "direct_post.jwt") {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(
+        "unsupported response_mode for OIDC4VP request object (expected direct_post or direct_post.jwt)"
+            .to_string(),
+    ))
+}
+
+fn ensure_non_empty(name: &str, value: &str) -> Result<(), ApiError> {
+    if value.trim().is_empty() {
+        return Err(ApiError::BadRequest(format!("{name} must not be empty")));
+    }
+    Ok(())
+}
+
+fn decode_and_verify_jwt(state: &AppState, token: &str) -> Result<serde_json::Value, ApiError> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(ApiError::BadRequest(
+            "request_object is not a valid compact JWT".to_string(),
+        ));
+    }
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+
+    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .map_err(|_| {
+            ApiError::BadRequest("request_object header is invalid base64url".to_string())
+        })?;
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| {
+            ApiError::BadRequest("request_object payload is invalid base64url".to_string())
+        })?;
+    let signature_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| {
+            ApiError::BadRequest("request_object signature is invalid base64url".to_string())
+        })?;
+
+    let header: JwtDecodedHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| ApiError::BadRequest("request_object header is not valid JSON".to_string()))?;
+    if header.alg != "EdDSA" {
+        return Err(ApiError::BadRequest(
+            "request_object must use EdDSA signing".to_string(),
+        ));
+    }
+    let signing_key = state
+        .token_signing_keys
+        .iter()
+        .find(|candidate| candidate.kid == header.kid)
+        .ok_or_else(|| ApiError::BadRequest("request_object kid is unknown".to_string()))?;
+
+    let signature = Signature::from_slice(&signature_bytes).map_err(|_| {
+        ApiError::BadRequest("request_object signature has invalid length".to_string())
+    })?;
+    signing_key
+        .signing_key
+        .verifying_key()
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| {
+            ApiError::BadRequest("request_object signature verification failed".to_string())
+        })?;
+
+    serde_json::from_slice(&payload_bytes)
+        .map_err(|_| ApiError::BadRequest("request_object payload is not valid JSON".to_string()))
+}
+
+async fn create_oidc4vp_request_object(
+    State(state): State<AppState>,
+    Json(request): Json<Oidc4VpRequestObjectRequest>,
+) -> Result<Json<Oidc4VpRequestObjectResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+
+    ensure_non_empty("client_id", &request.client_id)?;
+    ensure_non_empty("redirect_uri", &request.redirect_uri)?;
+    ensure_non_empty("nonce", &request.nonce)?;
+    ensure_non_empty("state", &request.state)?;
+    ensure_non_empty("session_id", &request.session_id)?;
+    validate_redirect_uri(&request.redirect_uri)?;
+    validate_oidc4vp_response_mode(&request.response_mode)?;
+
+    let ttl_seconds = request
+        .expires_in_seconds
+        .unwrap_or(state.oidc4vp_request_object_ttl_seconds);
+    if !(30..=MAX_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS).contains(&ttl_seconds) {
+        return Err(ApiError::BadRequest(format!(
+            "expires_in_seconds must be between 30 and {}",
+            MAX_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS
+        )));
+    }
+
+    let now = Utc::now();
+    let expires_at = now + Duration::seconds(ttl_seconds);
+    let request_object_id = Uuid::new_v4().to_string();
+    let signing_key = state.active_signing_key()?;
+    let claims = Oidc4VpRequestObjectClaims {
+        iss: state.issuer.clone(),
+        aud: request
+            .audience
+            .clone()
+            .unwrap_or_else(|| request.client_id.clone()),
+        client_id: request.client_id.clone(),
+        redirect_uri: request.redirect_uri.clone(),
+        response_type: "vp_token".to_string(),
+        response_mode: request.response_mode.clone(),
+        nonce: request.nonce.clone(),
+        state: request.state.clone(),
+        session_id: request.session_id.clone(),
+        iat: now.timestamp(),
+        exp: expires_at.timestamp(),
+        jti: request_object_id.clone(),
+        scope: request.scope.clone(),
+        presentation_definition: request.presentation_definition.clone(),
+    };
+    let request_object = sign_jwt(&claims, "oauth-authz-req+jwt", signing_key)?;
+    let request_uri = format!("urn:ietf:params:oauth:request_uri:{request_object_id}");
+
+    let record = Oidc4VpRequestObjectRecord {
+        request_object_id: request_object_id.clone(),
+        client_id: request.client_id.clone(),
+        redirect_uri: request.redirect_uri.clone(),
+        response_mode: request.response_mode.clone(),
+        nonce: request.nonce.clone(),
+        state: request.state.clone(),
+        session_id: request.session_id.clone(),
+        expires_at,
+        used: false,
+    };
+    state
+        .oidc4vp_request_objects
+        .write()
+        .await
+        .insert(request_object_id.clone(), record);
+
+    Ok(Json(Oidc4VpRequestObjectResponse {
+        request_object,
+        request_uri,
+        request_object_id,
+        expires_at,
+        nonce: request.nonce,
+        state: request.state,
+        session_id: request.session_id,
+    }))
+}
+
+async fn validate_oidc4vp_request_object(
+    State(state): State<AppState>,
+    Json(request): Json<Oidc4VpValidateRequestObjectRequest>,
+) -> Result<Json<Oidc4VpValidateRequestObjectResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+
+    ensure_non_empty("request_object_id", &request.request_object_id)?;
+    ensure_non_empty("request_object", &request.request_object)?;
+    ensure_non_empty("client_id", &request.client_id)?;
+    ensure_non_empty("redirect_uri", &request.redirect_uri)?;
+    ensure_non_empty("nonce", &request.nonce)?;
+    ensure_non_empty("state", &request.state)?;
+    ensure_non_empty("session_id", &request.session_id)?;
+    validate_redirect_uri(&request.redirect_uri)?;
+
+    let claims_value = decode_and_verify_jwt(&state, &request.request_object)?;
+    let claims: Oidc4VpRequestObjectClaims = serde_json::from_value(claims_value.clone())
+        .map_err(|_| ApiError::BadRequest("request_object claims are invalid".to_string()))?;
+
+    if claims.response_type != "vp_token" {
+        return Err(ApiError::BadRequest(
+            "request_object response_type must be vp_token".to_string(),
+        ));
+    }
+    validate_oidc4vp_response_mode(&claims.response_mode)?;
+    if claims.exp < Utc::now().timestamp() {
+        return Err(ApiError::BadRequest(
+            "request_object has expired".to_string(),
+        ));
+    }
+    if claims.jti != request.request_object_id {
+        return Err(ApiError::BadRequest(
+            "request_object_id does not match request_object jti".to_string(),
+        ));
+    }
+    if claims.client_id != request.client_id {
+        return Err(ApiError::BadRequest(
+            "client_id binding does not match request_object".to_string(),
+        ));
+    }
+    if claims.redirect_uri != request.redirect_uri {
+        return Err(ApiError::BadRequest(
+            "redirect_uri binding does not match request_object".to_string(),
+        ));
+    }
+    if claims.nonce != request.nonce {
+        return Err(ApiError::BadRequest(
+            "nonce binding does not match request_object".to_string(),
+        ));
+    }
+    if claims.state != request.state {
+        return Err(ApiError::BadRequest(
+            "state binding does not match request_object".to_string(),
+        ));
+    }
+    if claims.session_id != request.session_id {
+        return Err(ApiError::BadRequest(
+            "session_id binding does not match request_object".to_string(),
+        ));
+    }
+
+    let mut records = state.oidc4vp_request_objects.write().await;
+    let record = records
+        .get_mut(&request.request_object_id)
+        .ok_or_else(|| ApiError::BadRequest("unknown request_object_id".to_string()))?;
+    if record.used {
+        return Err(ApiError::Conflict(
+            "request_object has already been consumed".to_string(),
+        ));
+    }
+    if Utc::now() > record.expires_at {
+        return Err(ApiError::BadRequest(
+            "request_object has expired".to_string(),
+        ));
+    }
+    if record.client_id != request.client_id
+        || record.redirect_uri != request.redirect_uri
+        || record.response_mode != claims.response_mode
+        || record.nonce != request.nonce
+        || record.state != request.state
+        || record.session_id != request.session_id
+    {
+        return Err(ApiError::BadRequest(
+            "request_object record binding mismatch".to_string(),
+        ));
+    }
+    record.used = true;
+
+    Ok(Json(Oidc4VpValidateRequestObjectResponse {
+        valid: true,
+        reason: None,
+        claims: Some(claims_value),
+    }))
 }
 
 async fn create_challenge(
@@ -3011,11 +3369,14 @@ fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static 
         (_, "/healthz")
         | (_, "/readyz")
         | (_, "/.well-known/openid-configuration")
+        | (_, "/.well-known/openid-configuration/oidc4vp")
         | (_, "/jwks.json") => None,
         ("GET", "/authorize") => Some("authorize"),
         ("POST", "/token") => Some("token_exchange"),
         ("POST", "/did/challenge") => Some("did_challenge"),
         ("POST", "/did/verify") => Some("did_verify"),
+        ("POST", "/oidc4vp/request-object") => Some("oidc4vp_request_object_create"),
+        ("POST", "/oidc4vp/request-object/validate") => Some("oidc4vp_request_object_validate"),
         _ => None,
     }
 }
@@ -4171,6 +4532,7 @@ mod tests {
                 id_token_ttl_seconds: 300,
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
+                oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -4290,7 +4652,7 @@ mod tests {
         assert_eq!(keys[0]["x"], json!(primary_x));
         assert_eq!(keys[1]["kid"], json!("kid-secondary"));
 
-        let metadata = openid_configuration(State(state)).await.0;
+        let metadata = openid_configuration(State(state.clone())).await.0;
         assert_eq!(metadata["issuer"], json!("https://issuer.wallet.example"));
         assert_eq!(
             metadata["authorization_endpoint"],
@@ -4304,7 +4666,172 @@ mod tests {
             metadata["jwks_uri"],
             json!("https://issuer.wallet.example/jwks.json")
         );
+
+        let oidc4vp_metadata = oidc4vp_configuration(State(state)).await.0;
+        assert_eq!(
+            oidc4vp_metadata["issuer"],
+            json!("https://issuer.wallet.example")
+        );
+        assert_eq!(
+            oidc4vp_metadata["request_object_endpoint"],
+            json!("https://issuer.wallet.example/oidc4vp/request-object")
+        );
+        assert_eq!(
+            oidc4vp_metadata["response_modes_supported"],
+            json!(["direct_post", "direct_post.jwt"])
+        );
+        assert_eq!(
+            oidc4vp_metadata["response_types_supported"],
+            json!(["vp_token"])
+        );
         resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_request_object_roundtrip_validates_binding_and_prevents_replay() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-oidc4vp".to_string(),
+            state: "state-oidc4vp".to_string(),
+            session_id: "session-123".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-1",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("request_object creation should succeed")
+                .0;
+        assert!(
+            created
+                .request_uri
+                .starts_with("urn:ietf:params:oauth:request_uri:")
+        );
+        assert_eq!(created.nonce, "nonce-oidc4vp");
+        assert_eq!(created.state, "state-oidc4vp");
+        assert_eq!(created.session_id, "session-123");
+
+        let validate_request = Oidc4VpValidateRequestObjectRequest {
+            request_object: created.request_object.clone(),
+            request_object_id: created.request_object_id.clone(),
+            client_id: create_request.client_id.clone(),
+            redirect_uri: create_request.redirect_uri.clone(),
+            nonce: create_request.nonce.clone(),
+            state: create_request.state.clone(),
+            session_id: create_request.session_id.clone(),
+        };
+
+        let validated =
+            validate_oidc4vp_request_object(State(state.clone()), Json(validate_request.clone()))
+                .await
+                .expect("request_object validation should succeed")
+                .0;
+        assert!(validated.valid);
+        assert_eq!(validated.reason, None);
+        let claims = validated.claims.expect("claims should be returned");
+        assert_eq!(claims["response_type"], json!("vp_token"));
+        assert_eq!(claims["session_id"], json!("session-123"));
+        assert_eq!(claims["nonce"], json!("nonce-oidc4vp"));
+
+        let replay_error = validate_oidc4vp_request_object(State(state), Json(validate_request))
+            .await
+            .expect_err("replay validation should be rejected");
+        match replay_error {
+            ApiError::Conflict(message) => {
+                assert!(message.contains("already been consumed"), "{message}");
+            }
+            _ => panic!("expected conflict for consumed request object"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_request_object_rejects_tampered_signature_and_binding_mismatch() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_mode: "direct_post.jwt".to_string(),
+            nonce: "nonce-oidc4vp".to_string(),
+            state: "state-oidc4vp".to_string(),
+            session_id: "session-123".to_string(),
+            scope: None,
+            audience: None,
+            presentation_definition: None,
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("request_object creation should succeed")
+                .0;
+
+        let mut tampered_request_object = created.request_object.clone();
+        tampered_request_object.push('x');
+        let tampered_validation = Oidc4VpValidateRequestObjectRequest {
+            request_object: tampered_request_object,
+            request_object_id: created.request_object_id.clone(),
+            client_id: create_request.client_id.clone(),
+            redirect_uri: create_request.redirect_uri.clone(),
+            nonce: create_request.nonce.clone(),
+            state: create_request.state.clone(),
+            session_id: create_request.session_id.clone(),
+        };
+        let tampered_error =
+            validate_oidc4vp_request_object(State(state.clone()), Json(tampered_validation))
+                .await
+                .expect_err("tampered request_object must fail");
+        match tampered_error {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("request_object signature")
+                        || message.contains("request_object is not a valid compact JWT"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request for tampered request object"),
+        }
+
+        let mismatch_validation = Oidc4VpValidateRequestObjectRequest {
+            request_object: created.request_object,
+            request_object_id: created.request_object_id,
+            client_id: create_request.client_id,
+            redirect_uri: create_request.redirect_uri,
+            nonce: "wrong-nonce".to_string(),
+            state: create_request.state,
+            session_id: create_request.session_id,
+        };
+        let mismatch_error =
+            validate_oidc4vp_request_object(State(state), Json(mismatch_validation))
+                .await
+                .expect_err("binding mismatch must fail");
+        match mismatch_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("nonce binding"), "{message}");
+            }
+            _ => panic!("expected bad request for binding mismatch"),
+        }
     }
 
     #[test]
@@ -4333,6 +4860,7 @@ mod tests {
                 id_token_ttl_seconds: 300,
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
+                oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -4381,6 +4909,7 @@ mod tests {
                 id_token_ttl_seconds: 300,
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
+                oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,

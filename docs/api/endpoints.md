@@ -253,11 +253,14 @@ curl -i -sS \
 - `GET /healthz`
 - `GET /readyz`
 - `GET /.well-known/openid-configuration`
+- `GET /.well-known/openid-configuration/oidc4vp`
 - `GET /jwks.json`
 - `GET /authorize`
 - `POST /token`
 - `POST /did/challenge`
 - `POST /did/verify`
+- `POST /oidc4vp/request-object`
+- `POST /oidc4vp/request-object/validate`
 
 `GET /authorize` query fields:
 - `response_type` (must be `code`)
@@ -286,6 +289,10 @@ Wire-format notes:
   - `authCodeStoreSize`
 - auth-state store failures are fail-closed:
   - `/did/challenge`, `/did/verify`, and `/token` return HTTP `503` if store access fails
+- OIDC4VP dual-stack:
+  - `/.well-known/openid-configuration/oidc4vp` publishes verifier metadata (`response_modes_supported`, `request_object_endpoint`, `request_object_signing_alg_values_supported`).
+  - `/oidc4vp/request-object` generates signed request objects (`oauth-authz-req+jwt`) with nonce/state/session binding.
+  - `/oidc4vp/request-object/validate` verifies signature, expiry, and nonce/state/session binding with replay protection.
 
 `POST /did/challenge` request fields:
 - `did`
@@ -315,6 +322,27 @@ Finality-gated OIDC behavior:
 - `clientId` or `client_id`
 - `redirectUri` or `redirect_uri` (required when code was minted with redirect URI binding)
 
+`POST /oidc4vp/request-object` request fields:
+- `clientId` or `client_id`
+- `redirectUri` or `redirect_uri`
+- `responseMode` or `response_mode` (`direct_post` or `direct_post.jwt`)
+- `nonce`
+- `state`
+- `sessionId` or `session_id`
+- `scope` (optional)
+- `audience` (optional)
+- `presentationDefinition` or `presentation_definition` (optional)
+- `expiresInSeconds` or `expires_in_seconds` (optional; default from `OIDC4VP_REQUEST_OBJECT_TTL_SECONDS`)
+
+`POST /oidc4vp/request-object/validate` request fields:
+- `requestObject` or `request_object`
+- `requestObjectId` or `request_object_id`
+- `clientId` or `client_id`
+- `redirectUri` or `redirect_uri`
+- `nonce`
+- `state`
+- `sessionId` or `session_id`
+
 ## API Gateway (`:8080`)
 
 - `GET /healthz`
@@ -333,6 +361,9 @@ Finality-gated OIDC behavior:
 - `POST /v1/auth/challenge`
 - `POST /v1/auth/verify`
 - `POST /v1/auth/token`
+- `GET /v1/auth/oidc4vp/metadata`
+- `POST /v1/auth/oidc4vp/request-object`
+- `POST /v1/auth/oidc4vp/request-object/validate`
 - `POST /v1/vc/issue`
 - `POST /v1/vc/verify`
 - `POST /v1/vc/revoke`

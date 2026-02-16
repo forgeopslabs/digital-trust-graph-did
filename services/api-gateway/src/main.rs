@@ -21,7 +21,8 @@ use axum::{
     routing::{get, post},
 };
 use did_api_types::{
-    ChallengeRequest, ErrorResponse, TokenRequest, VcIssueRequest, VcRevokeRequest,
+    ChallengeRequest, ErrorResponse, Oidc4VpRequestObjectRequest,
+    Oidc4VpValidateRequestObjectRequest, TokenRequest, VcIssueRequest, VcRevokeRequest,
     VcVerifyRequest, VerifyRequest,
 };
 use reqwest::{Client, redirect::Policy};
@@ -992,6 +993,15 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/auth/challenge", post(proxy_challenge))
         .route("/v1/auth/verify", post(proxy_verify))
         .route("/v1/auth/token", post(proxy_token))
+        .route("/v1/auth/oidc4vp/metadata", get(proxy_oidc4vp_metadata))
+        .route(
+            "/v1/auth/oidc4vp/request-object",
+            post(proxy_oidc4vp_request_object),
+        )
+        .route(
+            "/v1/auth/oidc4vp/request-object/validate",
+            post(proxy_oidc4vp_validate_request_object),
+        )
         .route("/v1/vc/issue", post(proxy_vc_issue))
         .route("/v1/vc/verify", post(proxy_vc_verify))
         .route("/v1/vc/revoke", post(proxy_vc_revoke))
@@ -1387,6 +1397,66 @@ async fn proxy_token(
         .await?;
 
     let endpoint = format!("{}/token", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_oidc4vp_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_oidc4vp_metadata", &headers, None, None)
+        .await?;
+
+    let endpoint = format!(
+        "{}/.well-known/openid-configuration/oidc4vp",
+        state.oidc_base_url
+    );
+    proxy_upstream(&state, "oidc", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_oidc4vp_request_object(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Oidc4VpRequestObjectRequest>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_oidc4vp_request_object_create",
+            &headers,
+            Some(&payload.client_id),
+            None,
+        )
+        .await?;
+
+    let endpoint = format!("{}/oidc4vp/request-object", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_oidc4vp_validate_request_object(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Oidc4VpValidateRequestObjectRequest>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_oidc4vp_request_object_validate",
+            &headers,
+            Some(&payload.client_id),
+            None,
+        )
+        .await?;
+
+    let endpoint = format!("{}/oidc4vp/request-object/validate", state.oidc_base_url);
     proxy_upstream(&state, "oidc", headers, || {
         state.http.post(&endpoint).json(&payload)
     })
@@ -2064,6 +2134,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_proxies_oidc4vp_metadata_and_request_object_endpoints() {
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:alice",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 1,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
+
+        let client = Client::new();
+        let metadata_response = client
+            .get(format!("{gateway_url}/v1/auth/oidc4vp/metadata"))
+            .send()
+            .await
+            .expect("metadata request");
+        assert_eq!(metadata_response.status(), StatusCode::OK);
+        let metadata_payload: Value = metadata_response.json().await.expect("metadata json");
+        assert_eq!(
+            metadata_payload["response_modes_supported"],
+            json!(["direct_post", "direct_post.jwt"])
+        );
+
+        let create_payload = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-1".to_string(),
+            state: "state-1".to_string(),
+            session_id: "session-1".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: None,
+            expires_in_seconds: Some(120),
+        };
+        let create_response = client
+            .post(format!("{gateway_url}/v1/auth/oidc4vp/request-object"))
+            .json(&create_payload)
+            .send()
+            .await
+            .expect("create request-object response");
+        assert_eq!(create_response.status(), StatusCode::OK);
+        let created_payload: Value = create_response.json().await.expect("created payload");
+        assert_eq!(created_payload["requestObjectId"], json!("req-1"));
+
+        let validate_payload = Oidc4VpValidateRequestObjectRequest {
+            request_object: "stub-request-object".to_string(),
+            request_object_id: "req-1".to_string(),
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            nonce: "nonce-1".to_string(),
+            state: "state-1".to_string(),
+            session_id: "session-1".to_string(),
+        };
+        let validate_response = client
+            .post(format!(
+                "{gateway_url}/v1/auth/oidc4vp/request-object/validate"
+            ))
+            .json(&validate_payload)
+            .send()
+            .await
+            .expect("validate request-object response");
+        assert_eq!(validate_response.status(), StatusCode::OK);
+        let validate_body: Value = validate_response.json().await.expect("validate json");
+        assert_eq!(validate_body["valid"], json!(true));
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
     async fn gateway_abuse_controls_reject_when_layered_limit_is_exceeded() {
         let resolver_payload = json!({
             "document": {
@@ -2353,6 +2504,39 @@ mod tests {
             .route(
                 "/authorize",
                 get(|| async { (StatusCode::OK, Json(json!({"status":"challenge_required"}))) }),
+            )
+            .route(
+                "/.well-known/openid-configuration/oidc4vp",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "issuer": "https://issuer.wallet.example",
+                            "response_modes_supported": ["direct_post", "direct_post.jwt"]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vp/request-object",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "requestObject": "stub-request-object",
+                            "requestUri": "urn:ietf:params:oauth:request_uri:req-1",
+                            "requestObjectId": "req-1",
+                            "expiresAt": "2026-02-16T00:00:00Z",
+                            "nonce": "nonce-1",
+                            "state": "state-1",
+                            "sessionId": "session-1"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vp/request-object/validate",
+                post(|| async { (StatusCode::OK, Json(json!({"valid": true}))) }),
             );
         spawn_server(app).await
     }

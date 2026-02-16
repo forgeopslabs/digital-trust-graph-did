@@ -134,6 +134,64 @@ pub struct TokenResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct Oidc4VpRequestObjectRequest {
+    #[serde(alias = "client_id")]
+    pub client_id: String,
+    #[serde(alias = "redirect_uri")]
+    pub redirect_uri: String,
+    #[serde(alias = "response_mode")]
+    pub response_mode: String,
+    pub nonce: String,
+    pub state: String,
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+    pub scope: Option<String>,
+    pub audience: Option<String>,
+    #[serde(alias = "presentation_definition")]
+    pub presentation_definition: Option<Value>,
+    #[serde(alias = "expires_in_seconds")]
+    pub expires_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpRequestObjectResponse {
+    pub request_object: String,
+    pub request_uri: String,
+    pub request_object_id: String,
+    pub expires_at: DateTime<Utc>,
+    pub nonce: String,
+    pub state: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpValidateRequestObjectRequest {
+    #[serde(alias = "request_object")]
+    pub request_object: String,
+    #[serde(alias = "request_object_id")]
+    pub request_object_id: String,
+    #[serde(alias = "client_id")]
+    pub client_id: String,
+    #[serde(alias = "redirect_uri")]
+    pub redirect_uri: String,
+    pub nonce: String,
+    pub state: String,
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpValidateRequestObjectResponse {
+    pub valid: bool,
+    pub reason: Option<String>,
+    pub claims: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct VcIssueRequest {
     pub issuer_did: String,
     pub verification_method_id: String,
@@ -330,5 +388,54 @@ mod tests {
             request.redirect_uri.as_deref(),
             Some("http://localhost:3000/callback")
         );
+    }
+
+    #[test]
+    fn oidc4vp_request_object_request_accepts_oidc_snake_case_aliases() {
+        let payload = json!({
+            "client_id": "wallet-ui",
+            "redirect_uri": "https://wallet.example/callback",
+            "response_mode": "direct_post",
+            "nonce": "nonce-1",
+            "state": "state-1",
+            "session_id": "session-1",
+            "scope": "openid",
+            "audience": "wallet-ui",
+            "presentation_definition": {
+                "id": "pd-1",
+                "input_descriptors": []
+            },
+            "expires_in_seconds": 300
+        });
+
+        let request: Oidc4VpRequestObjectRequest =
+            serde_json::from_value(payload).expect("oidc4vp payload should deserialize");
+        assert_eq!(request.client_id, "wallet-ui");
+        assert_eq!(request.redirect_uri, "https://wallet.example/callback");
+        assert_eq!(request.response_mode, "direct_post");
+        assert_eq!(request.nonce, "nonce-1");
+        assert_eq!(request.state, "state-1");
+        assert_eq!(request.session_id, "session-1");
+        assert_eq!(request.expires_in_seconds, Some(300));
+        assert!(request.presentation_definition.is_some());
+    }
+
+    #[test]
+    fn oidc4vp_validate_request_accepts_oidc_snake_case_aliases() {
+        let payload = json!({
+            "requestObject": "eyJhbGciOiJFZERTQSJ9.payload.signature",
+            "requestObjectId": "4d4197c6-31ae-4898-8f27-bae74e03a8db",
+            "client_id": "wallet-ui",
+            "redirect_uri": "https://wallet.example/callback",
+            "nonce": "nonce-1",
+            "state": "state-1",
+            "sessionId": "session-1"
+        });
+
+        let request: Oidc4VpValidateRequestObjectRequest =
+            serde_json::from_value(payload).expect("oidc4vp validate payload should deserialize");
+        assert_eq!(request.client_id, "wallet-ui");
+        assert_eq!(request.redirect_uri, "https://wallet.example/callback");
+        assert_eq!(request.session_id, "session-1");
     }
 }
