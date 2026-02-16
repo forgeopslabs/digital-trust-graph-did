@@ -1,5 +1,9 @@
 use std::{
-    collections::HashMap, fs, net::SocketAddr, path::PathBuf, sync::Arc,
+    collections::{HashMap, HashSet},
+    fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
     time::Duration as StdDuration,
 };
 
@@ -15,7 +19,8 @@ use axum::{
 use base64::Engine;
 use chrono::{Duration, Utc};
 use did_api_types::{
-    ChallengeRequest, ChallengeResponse, ErrorResponse, Oidc4VpRequestObjectRequest,
+    ChallengeRequest, ChallengeResponse, ErrorResponse, Oidc4VpDirectPostJwtResponseRequest,
+    Oidc4VpDirectPostResponseRequest, Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest,
     Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
     Oidc4VpValidateRequestObjectResponse, TokenRequest, TokenResponse, VerifyRequest,
     VerifyResponse,
@@ -70,6 +75,7 @@ struct AuthCodeRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Oidc4VpRequestObjectRecord {
     request_object_id: String,
+    transaction_id: String,
     client_id: String,
     redirect_uri: String,
     response_mode: String,
@@ -224,6 +230,7 @@ struct AppState {
     auth_state_cleanup_interval_seconds: i64,
     last_auth_state_cleanup_at: Arc<RwLock<chrono::DateTime<Utc>>>,
     oidc4vp_request_objects: Arc<RwLock<HashMap<String, Oidc4VpRequestObjectRecord>>>,
+    oidc4vp_seen_submissions: Arc<RwLock<HashSet<String>>>,
 }
 
 impl SqliteAuthStateStore {
@@ -1362,6 +1369,7 @@ impl AppState {
             auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
             last_auth_state_cleanup_at: Arc::new(RwLock::new(Utc::now())),
             oidc4vp_request_objects: Arc::new(RwLock::new(HashMap::new())),
+            oidc4vp_seen_submissions: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -1399,6 +1407,7 @@ impl AppState {
             before.saturating_sub(request_objects.len())
         };
         if removed_oidc4vp > 0 {
+            self.oidc4vp_seen_submissions.write().await.clear();
             info!(
                 event = "oidc4vp_request_object_cleanup",
                 removed_request_objects = removed_oidc4vp,
@@ -1702,6 +1711,14 @@ fn build_app(state: AppState) -> Router {
             "/oidc4vp/request-object/validate",
             post(validate_oidc4vp_request_object),
         )
+        .route(
+            "/oidc4vp/response/direct-post",
+            post(handle_oidc4vp_direct_post_response),
+        )
+        .route(
+            "/oidc4vp/response/direct-post.jwt",
+            post(handle_oidc4vp_direct_post_jwt_response),
+        )
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
         .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
@@ -1825,6 +1842,8 @@ async fn oidc4vp_configuration(State(state): State<AppState>) -> Json<serde_json
         "authorization_endpoint": format!("{}/authorize", state.issuer),
         "request_object_endpoint": format!("{}/oidc4vp/request-object", state.issuer),
         "request_object_validation_endpoint": format!("{}/oidc4vp/request-object/validate", state.issuer),
+        "direct_post_endpoint": format!("{}/oidc4vp/response/direct-post", state.issuer),
+        "direct_post_jwt_endpoint": format!("{}/oidc4vp/response/direct-post.jwt", state.issuer),
         "jwks_uri": format!("{}/jwks.json", state.issuer),
         "response_types_supported": ["vp_token"],
         "response_modes_supported": ["direct_post", "direct_post.jwt"],
@@ -1988,6 +2007,7 @@ struct Oidc4VpRequestObjectClaims {
     nonce: String,
     state: String,
     session_id: String,
+    transaction_id: String,
     iat: i64,
     exp: i64,
     jti: String,
@@ -2100,6 +2120,7 @@ async fn create_oidc4vp_request_object(
     let now = Utc::now();
     let expires_at = now + Duration::seconds(ttl_seconds);
     let request_object_id = Uuid::new_v4().to_string();
+    let transaction_id = Uuid::new_v4().to_string();
     let signing_key = state.active_signing_key()?;
     let claims = Oidc4VpRequestObjectClaims {
         iss: state.issuer.clone(),
@@ -2114,6 +2135,7 @@ async fn create_oidc4vp_request_object(
         nonce: request.nonce.clone(),
         state: request.state.clone(),
         session_id: request.session_id.clone(),
+        transaction_id: transaction_id.clone(),
         iat: now.timestamp(),
         exp: expires_at.timestamp(),
         jti: request_object_id.clone(),
@@ -2125,6 +2147,7 @@ async fn create_oidc4vp_request_object(
 
     let record = Oidc4VpRequestObjectRecord {
         request_object_id: request_object_id.clone(),
+        transaction_id: transaction_id.clone(),
         client_id: request.client_id.clone(),
         redirect_uri: request.redirect_uri.clone(),
         response_mode: request.response_mode.clone(),
@@ -2144,6 +2167,7 @@ async fn create_oidc4vp_request_object(
         request_object,
         request_uri,
         request_object_id,
+        transaction_id,
         expires_at,
         nonce: request.nonce,
         state: request.state,
@@ -2232,6 +2256,7 @@ async fn validate_oidc4vp_request_object(
         || record.nonce != request.nonce
         || record.state != request.state
         || record.session_id != request.session_id
+        || record.transaction_id != claims.transaction_id
     {
         return Err(ApiError::BadRequest(
             "request_object record binding mismatch".to_string(),
@@ -2244,6 +2269,202 @@ async fn validate_oidc4vp_request_object(
         reason: None,
         claims: Some(claims_value),
     }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct Oidc4VpDirectPostJwtClaims {
+    request_object_id: String,
+    client_id: String,
+    redirect_uri: String,
+    nonce: String,
+    state: String,
+    session_id: String,
+    transaction_id: String,
+    vp_token: String,
+    presentation_submission: serde_json::Value,
+    #[serde(default)]
+    exp: Option<i64>,
+}
+
+fn validate_vp_token_semantics(vp_token: &str) -> Result<(), ApiError> {
+    ensure_non_empty("vp_token", vp_token)?;
+    if vp_token.split('.').count() != 3 {
+        return Err(ApiError::BadRequest(
+            "vp_token must be a compact JWT with three segments".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_presentation_submission_semantics(
+    presentation_submission: &serde_json::Value,
+) -> Result<(), ApiError> {
+    let Some(submission) = presentation_submission.as_object() else {
+        return Err(ApiError::BadRequest(
+            "presentation_submission must be a JSON object".to_string(),
+        ));
+    };
+    if submission
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err(ApiError::BadRequest(
+            "presentation_submission.id must be present".to_string(),
+        ));
+    }
+    let Some(descriptor_map) = submission
+        .get("descriptor_map")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Err(ApiError::BadRequest(
+            "presentation_submission.descriptor_map must be an array".to_string(),
+        ));
+    };
+    if descriptor_map.is_empty() {
+        return Err(ApiError::BadRequest(
+            "presentation_submission.descriptor_map must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn process_oidc4vp_submission(
+    state: &AppState,
+    mode: &str,
+    binding: &Oidc4VpSubmissionBinding<'_>,
+) -> Result<Oidc4VpPresentationResponse, ApiError> {
+    ensure_non_empty("request_object_id", binding.request_object_id)?;
+    ensure_non_empty("client_id", binding.client_id)?;
+    ensure_non_empty("redirect_uri", binding.redirect_uri)?;
+    ensure_non_empty("nonce", binding.nonce)?;
+    ensure_non_empty("state", binding.state_value)?;
+    ensure_non_empty("session_id", binding.session_id)?;
+    ensure_non_empty("transaction_id", binding.transaction_id)?;
+    validate_redirect_uri(binding.redirect_uri)?;
+    validate_vp_token_semantics(binding.vp_token)?;
+    validate_presentation_submission_semantics(binding.presentation_submission)?;
+
+    let now = Utc::now();
+    let mut records = state.oidc4vp_request_objects.write().await;
+    let record = records
+        .get_mut(binding.request_object_id)
+        .ok_or_else(|| ApiError::BadRequest("unknown request_object_id".to_string()))?;
+    if record.used {
+        return Err(ApiError::Conflict(
+            "oidc4vp response already consumed for request_object_id".to_string(),
+        ));
+    }
+    if now > record.expires_at {
+        return Err(ApiError::BadRequest(
+            "request_object has expired for oidc4vp response".to_string(),
+        ));
+    }
+    if record.response_mode != mode {
+        return Err(ApiError::BadRequest(
+            "response_mode does not match request_object".to_string(),
+        ));
+    }
+    if record.client_id != binding.client_id
+        || record.redirect_uri != binding.redirect_uri
+        || record.nonce != binding.nonce
+        || record.state != binding.state_value
+        || record.session_id != binding.session_id
+        || record.transaction_id != binding.transaction_id
+    {
+        return Err(ApiError::BadRequest(
+            "oidc4vp response binding does not match request_object".to_string(),
+        ));
+    }
+
+    let replay_key = format!(
+        "{}:{}:{}",
+        binding.request_object_id, binding.transaction_id, binding.vp_token
+    );
+    {
+        let mut seen_submissions = state.oidc4vp_seen_submissions.write().await;
+        if !seen_submissions.insert(replay_key) {
+            return Err(ApiError::Conflict(
+                "oidc4vp response replay detected".to_string(),
+            ));
+        }
+    }
+    record.used = true;
+
+    Ok(Oidc4VpPresentationResponse {
+        accepted: true,
+        mode: mode.to_string(),
+        request_object_id: binding.request_object_id.to_string(),
+        transaction_id: binding.transaction_id.to_string(),
+        verification_result: "accepted".to_string(),
+        reason: None,
+    })
+}
+
+struct Oidc4VpSubmissionBinding<'a> {
+    request_object_id: &'a str,
+    client_id: &'a str,
+    redirect_uri: &'a str,
+    nonce: &'a str,
+    state_value: &'a str,
+    session_id: &'a str,
+    transaction_id: &'a str,
+    vp_token: &'a str,
+    presentation_submission: &'a serde_json::Value,
+}
+
+async fn handle_oidc4vp_direct_post_response(
+    State(state): State<AppState>,
+    Json(request): Json<Oidc4VpDirectPostResponseRequest>,
+) -> Result<Json<Oidc4VpPresentationResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+    let binding = Oidc4VpSubmissionBinding {
+        request_object_id: &request.request_object_id,
+        client_id: &request.client_id,
+        redirect_uri: &request.redirect_uri,
+        nonce: &request.nonce,
+        state_value: &request.state,
+        session_id: &request.session_id,
+        transaction_id: &request.transaction_id,
+        vp_token: &request.vp_token,
+        presentation_submission: &request.presentation_submission,
+    };
+    let response = process_oidc4vp_submission(&state, "direct_post", &binding).await?;
+    Ok(Json(response))
+}
+
+async fn handle_oidc4vp_direct_post_jwt_response(
+    State(state): State<AppState>,
+    Json(request): Json<Oidc4VpDirectPostJwtResponseRequest>,
+) -> Result<Json<Oidc4VpPresentationResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+    ensure_non_empty("response_jwt", &request.response_jwt)?;
+
+    let claims_value = decode_and_verify_jwt(&state, &request.response_jwt)?;
+    let claims: Oidc4VpDirectPostJwtClaims = serde_json::from_value(claims_value)
+        .map_err(|_| ApiError::BadRequest("direct_post.jwt claims are invalid".to_string()))?;
+    if let Some(exp) = claims.exp
+        && exp < Utc::now().timestamp()
+    {
+        return Err(ApiError::BadRequest(
+            "direct_post.jwt has expired".to_string(),
+        ));
+    }
+
+    let binding = Oidc4VpSubmissionBinding {
+        request_object_id: &claims.request_object_id,
+        client_id: &claims.client_id,
+        redirect_uri: &claims.redirect_uri,
+        nonce: &claims.nonce,
+        state_value: &claims.state,
+        session_id: &claims.session_id,
+        transaction_id: &claims.transaction_id,
+        vp_token: &claims.vp_token,
+        presentation_submission: &claims.presentation_submission,
+    };
+    let response = process_oidc4vp_submission(&state, "direct_post.jwt", &binding).await?;
+    Ok(Json(response))
 }
 
 async fn create_challenge(
@@ -3377,6 +3598,8 @@ fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static 
         ("POST", "/did/verify") => Some("did_verify"),
         ("POST", "/oidc4vp/request-object") => Some("oidc4vp_request_object_create"),
         ("POST", "/oidc4vp/request-object/validate") => Some("oidc4vp_request_object_validate"),
+        ("POST", "/oidc4vp/response/direct-post") => Some("oidc4vp_direct_post_response"),
+        ("POST", "/oidc4vp/response/direct-post.jwt") => Some("oidc4vp_direct_post_jwt_response"),
         _ => None,
     }
 }
@@ -4831,6 +5054,160 @@ mod tests {
                 assert!(message.contains("nonce binding"), "{message}");
             }
             _ => panic!("expected bad request for binding mismatch"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_response_accepts_valid_and_rejects_replay() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-dp".to_string(),
+            state: "state-dp".to_string(),
+            session_id: "session-dp".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-direct-post",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+
+        let direct_post_request = Oidc4VpDirectPostResponseRequest {
+            request_object_id: created.request_object_id.clone(),
+            client_id: create_request.client_id.clone(),
+            redirect_uri: create_request.redirect_uri.clone(),
+            nonce: create_request.nonce.clone(),
+            state: create_request.state.clone(),
+            session_id: create_request.session_id.clone(),
+            transaction_id: created.transaction_id.clone(),
+            vp_token: "a.b.c".to_string(),
+            presentation_submission: json!({
+                "id": "submission-1",
+                "descriptor_map": [{
+                    "id": "input-1",
+                    "path": "$.vp_token",
+                    "format": "jwt_vp_json"
+                }]
+            }),
+        };
+        let accepted = handle_oidc4vp_direct_post_response(
+            State(state.clone()),
+            Json(direct_post_request.clone()),
+        )
+        .await
+        .expect("direct_post should be accepted")
+        .0;
+        assert!(accepted.accepted);
+        assert_eq!(accepted.mode, "direct_post");
+        assert_eq!(accepted.transaction_id, created.transaction_id);
+
+        let replay = handle_oidc4vp_direct_post_response(State(state), Json(direct_post_request))
+            .await
+            .expect_err("replayed direct_post response should be rejected");
+        match replay {
+            ApiError::Conflict(message) => {
+                assert!(
+                    message.contains("already consumed") || message.contains("replay detected"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected conflict for replayed direct_post"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_jwt_response_accepts_valid_and_rejects_tampered() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_mode: "direct_post.jwt".to_string(),
+            nonce: "nonce-dpjwt".to_string(),
+            state: "state-dpjwt".to_string(),
+            session_id: "session-dpjwt".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-direct-post-jwt",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+        let signing_key = state.active_signing_key().expect("active signing key");
+        let jwt_claims = Oidc4VpDirectPostJwtClaims {
+            request_object_id: created.request_object_id.clone(),
+            client_id: create_request.client_id.clone(),
+            redirect_uri: create_request.redirect_uri.clone(),
+            nonce: create_request.nonce.clone(),
+            state: create_request.state.clone(),
+            session_id: create_request.session_id.clone(),
+            transaction_id: created.transaction_id.clone(),
+            vp_token: "a.b.c".to_string(),
+            presentation_submission: json!({
+                "id": "submission-jwt-1",
+                "descriptor_map": [{
+                    "id": "input-jwt-1",
+                    "path": "$.vp_token",
+                    "format": "jwt_vp_json"
+                }]
+            }),
+            exp: Some((Utc::now() + Duration::seconds(120)).timestamp()),
+        };
+        let response_jwt = sign_jwt(&jwt_claims, "vp_token+jwt", signing_key)
+            .expect("sign direct_post.jwt response");
+        let accepted = handle_oidc4vp_direct_post_jwt_response(
+            State(state.clone()),
+            Json(Oidc4VpDirectPostJwtResponseRequest {
+                response_jwt: response_jwt.clone(),
+            }),
+        )
+        .await
+        .expect("direct_post.jwt should be accepted")
+        .0;
+        assert!(accepted.accepted);
+        assert_eq!(accepted.mode, "direct_post.jwt");
+
+        let mut tampered_jwt = response_jwt;
+        tampered_jwt.push('x');
+        let tampered = handle_oidc4vp_direct_post_jwt_response(
+            State(state),
+            Json(Oidc4VpDirectPostJwtResponseRequest {
+                response_jwt: tampered_jwt,
+            }),
+        )
+        .await
+        .expect_err("tampered direct_post.jwt must be rejected");
+        match tampered {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("signature"), "{message}");
+            }
+            _ => panic!("expected bad request for tampered direct_post.jwt"),
         }
     }
 

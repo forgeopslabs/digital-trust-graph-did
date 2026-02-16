@@ -159,6 +159,7 @@ pub struct Oidc4VpRequestObjectResponse {
     pub request_object: String,
     pub request_uri: String,
     pub request_object_id: String,
+    pub transaction_id: String,
     pub expires_at: DateTime<Utc>,
     pub nonce: String,
     pub state: String,
@@ -188,6 +189,45 @@ pub struct Oidc4VpValidateRequestObjectResponse {
     pub valid: bool,
     pub reason: Option<String>,
     pub claims: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpDirectPostResponseRequest {
+    #[serde(alias = "request_object_id")]
+    pub request_object_id: String,
+    #[serde(alias = "client_id")]
+    pub client_id: String,
+    #[serde(alias = "redirect_uri")]
+    pub redirect_uri: String,
+    pub nonce: String,
+    pub state: String,
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+    #[serde(alias = "transaction_id")]
+    pub transaction_id: String,
+    #[serde(alias = "vp_token")]
+    pub vp_token: String,
+    #[serde(alias = "presentation_submission")]
+    pub presentation_submission: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpDirectPostJwtResponseRequest {
+    #[serde(alias = "response_jwt")]
+    pub response_jwt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpPresentationResponse {
+    pub accepted: bool,
+    pub mode: String,
+    pub request_object_id: String,
+    pub transaction_id: String,
+    pub verification_result: String,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -437,5 +477,40 @@ mod tests {
         assert_eq!(request.client_id, "wallet-ui");
         assert_eq!(request.redirect_uri, "https://wallet.example/callback");
         assert_eq!(request.session_id, "session-1");
+    }
+
+    #[test]
+    fn oidc4vp_direct_post_request_accepts_oidc_snake_case_aliases() {
+        let payload = json!({
+            "request_object_id": "req-1",
+            "client_id": "wallet-ui",
+            "redirect_uri": "https://wallet.example/callback",
+            "nonce": "nonce-1",
+            "state": "state-1",
+            "session_id": "session-1",
+            "transaction_id": "tx-1",
+            "vp_token": "a.b.c",
+            "presentation_submission": {
+                "id": "ps-1",
+                "descriptor_map": []
+            }
+        });
+
+        let request: Oidc4VpDirectPostResponseRequest =
+            serde_json::from_value(payload).expect("direct_post payload should deserialize");
+        assert_eq!(request.request_object_id, "req-1");
+        assert_eq!(request.client_id, "wallet-ui");
+        assert_eq!(request.transaction_id, "tx-1");
+        assert_eq!(request.vp_token, "a.b.c");
+    }
+
+    #[test]
+    fn oidc4vp_direct_post_jwt_request_accepts_oidc_snake_case_aliases() {
+        let payload = json!({
+            "response_jwt": "a.b.c"
+        });
+        let request: Oidc4VpDirectPostJwtResponseRequest =
+            serde_json::from_value(payload).expect("direct_post.jwt payload should deserialize");
+        assert_eq!(request.response_jwt, "a.b.c");
     }
 }

@@ -261,6 +261,8 @@ curl -i -sS \
 - `POST /did/verify`
 - `POST /oidc4vp/request-object`
 - `POST /oidc4vp/request-object/validate`
+- `POST /oidc4vp/response/direct-post`
+- `POST /oidc4vp/response/direct-post.jwt`
 
 `GET /authorize` query fields:
 - `response_type` (must be `code`)
@@ -293,6 +295,8 @@ Wire-format notes:
   - `/.well-known/openid-configuration/oidc4vp` publishes verifier metadata (`response_modes_supported`, `request_object_endpoint`, `request_object_signing_alg_values_supported`).
   - `/oidc4vp/request-object` generates signed request objects (`oauth-authz-req+jwt`) with nonce/state/session binding.
   - `/oidc4vp/request-object/validate` verifies signature, expiry, and nonce/state/session binding with replay protection.
+  - `/oidc4vp/response/direct-post` validates `vp_token` + `presentation_submission` semantics and enforces request-object transaction binding.
+  - `/oidc4vp/response/direct-post.jwt` validates signed JWT response payload, checks transaction binding, and rejects replay/tampered submissions.
 
 `POST /did/challenge` request fields:
 - `did`
@@ -334,6 +338,16 @@ Finality-gated OIDC behavior:
 - `presentationDefinition` or `presentation_definition` (optional)
 - `expiresInSeconds` or `expires_in_seconds` (optional; default from `OIDC4VP_REQUEST_OBJECT_TTL_SECONDS`)
 
+`POST /oidc4vp/request-object` response fields:
+- `requestObject`
+- `requestUri`
+- `requestObjectId`
+- `transactionId`
+- `expiresAt`
+- `nonce`
+- `state`
+- `sessionId`
+
 `POST /oidc4vp/request-object/validate` request fields:
 - `requestObject` or `request_object`
 - `requestObjectId` or `request_object_id`
@@ -342,6 +356,20 @@ Finality-gated OIDC behavior:
 - `nonce`
 - `state`
 - `sessionId` or `session_id`
+
+`POST /oidc4vp/response/direct-post` request fields:
+- `requestObjectId` or `request_object_id`
+- `clientId` or `client_id`
+- `redirectUri` or `redirect_uri`
+- `nonce`
+- `state`
+- `sessionId` or `session_id`
+- `transactionId` or `transaction_id`
+- `vpToken` or `vp_token` (compact JWT expected)
+- `presentationSubmission` or `presentation_submission`
+
+`POST /oidc4vp/response/direct-post.jwt` request fields:
+- `responseJwt` or `response_jwt` (signed JWT that embeds `vp_token`, `presentation_submission`, request-object identifiers, and transaction binding fields)
 
 ## API Gateway (`:8080`)
 
@@ -364,6 +392,8 @@ Finality-gated OIDC behavior:
 - `GET /v1/auth/oidc4vp/metadata`
 - `POST /v1/auth/oidc4vp/request-object`
 - `POST /v1/auth/oidc4vp/request-object/validate`
+- `POST /v1/auth/oidc4vp/response/direct-post`
+- `POST /v1/auth/oidc4vp/response/direct-post.jwt`
 - `POST /v1/vc/issue`
 - `POST /v1/vc/verify`
 - `POST /v1/vc/revoke`

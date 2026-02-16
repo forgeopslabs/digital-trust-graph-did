@@ -21,7 +21,8 @@ use axum::{
     routing::{get, post},
 };
 use did_api_types::{
-    ChallengeRequest, ErrorResponse, Oidc4VpRequestObjectRequest,
+    ChallengeRequest, ErrorResponse, Oidc4VpDirectPostJwtResponseRequest,
+    Oidc4VpDirectPostResponseRequest, Oidc4VpRequestObjectRequest,
     Oidc4VpValidateRequestObjectRequest, TokenRequest, VcIssueRequest, VcRevokeRequest,
     VcVerifyRequest, VerifyRequest,
 };
@@ -1002,6 +1003,14 @@ fn build_app(state: AppState) -> Router {
             "/v1/auth/oidc4vp/request-object/validate",
             post(proxy_oidc4vp_validate_request_object),
         )
+        .route(
+            "/v1/auth/oidc4vp/response/direct-post",
+            post(proxy_oidc4vp_direct_post_response),
+        )
+        .route(
+            "/v1/auth/oidc4vp/response/direct-post.jwt",
+            post(proxy_oidc4vp_direct_post_jwt_response),
+        )
         .route("/v1/vc/issue", post(proxy_vc_issue))
         .route("/v1/vc/verify", post(proxy_vc_verify))
         .route("/v1/vc/revoke", post(proxy_vc_revoke))
@@ -1457,6 +1466,50 @@ async fn proxy_oidc4vp_validate_request_object(
         .await?;
 
     let endpoint = format!("{}/oidc4vp/request-object/validate", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_oidc4vp_direct_post_response(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Oidc4VpDirectPostResponseRequest>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_oidc4vp_direct_post_response",
+            &headers,
+            Some(&payload.client_id),
+            None,
+        )
+        .await?;
+
+    let endpoint = format!("{}/oidc4vp/response/direct-post", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_oidc4vp_direct_post_jwt_response(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Oidc4VpDirectPostJwtResponseRequest>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_oidc4vp_direct_post_jwt_response",
+            &headers,
+            None,
+            None,
+        )
+        .await?;
+
+    let endpoint = format!("{}/oidc4vp/response/direct-post.jwt", state.oidc_base_url);
     proxy_upstream(&state, "oidc", headers, || {
         state.http.post(&endpoint).json(&payload)
     })
@@ -2208,6 +2261,59 @@ mod tests {
         let validate_body: Value = validate_response.json().await.expect("validate json");
         assert_eq!(validate_body["valid"], json!(true));
 
+        let direct_post_payload = Oidc4VpDirectPostResponseRequest {
+            request_object_id: "req-1".to_string(),
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            nonce: "nonce-1".to_string(),
+            state: "state-1".to_string(),
+            session_id: "session-1".to_string(),
+            transaction_id: "tx-1".to_string(),
+            vp_token: "a.b.c".to_string(),
+            presentation_submission: json!({
+                "id": "submission-1",
+                "descriptor_map": [{
+                    "id": "cred-1",
+                    "path": "$.vp_token",
+                    "format": "jwt_vp_json"
+                }]
+            }),
+        };
+        let direct_post_response = client
+            .post(format!(
+                "{gateway_url}/v1/auth/oidc4vp/response/direct-post"
+            ))
+            .json(&direct_post_payload)
+            .send()
+            .await
+            .expect("direct_post response");
+        assert_eq!(direct_post_response.status(), StatusCode::OK);
+        let direct_post_body: Value = direct_post_response
+            .json()
+            .await
+            .expect("direct_post body json");
+        assert_eq!(direct_post_body["accepted"], json!(true));
+        assert_eq!(direct_post_body["mode"], json!("direct_post"));
+
+        let direct_post_jwt_payload = Oidc4VpDirectPostJwtResponseRequest {
+            response_jwt: "stub-jwt".to_string(),
+        };
+        let direct_post_jwt_response = client
+            .post(format!(
+                "{gateway_url}/v1/auth/oidc4vp/response/direct-post.jwt"
+            ))
+            .json(&direct_post_jwt_payload)
+            .send()
+            .await
+            .expect("direct_post.jwt response");
+        assert_eq!(direct_post_jwt_response.status(), StatusCode::OK);
+        let direct_post_jwt_body: Value = direct_post_jwt_response
+            .json()
+            .await
+            .expect("direct_post.jwt json body");
+        assert_eq!(direct_post_jwt_body["accepted"], json!(true));
+        assert_eq!(direct_post_jwt_body["mode"], json!("direct_post.jwt"));
+
         gateway_handle.abort();
         vc_handle.abort();
         oidc_handle.abort();
@@ -2526,6 +2632,7 @@ mod tests {
                             "requestObject": "stub-request-object",
                             "requestUri": "urn:ietf:params:oauth:request_uri:req-1",
                             "requestObjectId": "req-1",
+                            "transactionId": "tx-1",
                             "expiresAt": "2026-02-16T00:00:00Z",
                             "nonce": "nonce-1",
                             "state": "state-1",
@@ -2537,6 +2644,38 @@ mod tests {
             .route(
                 "/oidc4vp/request-object/validate",
                 post(|| async { (StatusCode::OK, Json(json!({"valid": true}))) }),
+            )
+            .route(
+                "/oidc4vp/response/direct-post",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "accepted": true,
+                            "mode": "direct_post",
+                            "requestObjectId": "req-1",
+                            "transactionId": "tx-1",
+                            "verificationResult": "accepted",
+                            "reason": null
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vp/response/direct-post.jwt",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "accepted": true,
+                            "mode": "direct_post.jwt",
+                            "requestObjectId": "req-1",
+                            "transactionId": "tx-1",
+                            "verificationResult": "accepted",
+                            "reason": null
+                        })),
+                    )
+                }),
             );
         spawn_server(app).await
     }
