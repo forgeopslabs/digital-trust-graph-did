@@ -21,10 +21,10 @@ use axum::{
     routing::{get, post},
 };
 use did_api_types::{
-    ChallengeRequest, ErrorResponse, Oidc4VpDirectPostJwtResponseRequest,
-    Oidc4VpDirectPostResponseRequest, Oidc4VpRequestObjectRequest,
-    Oidc4VpValidateRequestObjectRequest, TokenRequest, VcIssueRequest, VcRevokeRequest,
-    VcVerifyRequest, VerifyRequest,
+    ChallengeRequest, ErrorResponse, Oidc4VciCreateCredentialOfferRequest,
+    Oidc4VpDirectPostJwtResponseRequest, Oidc4VpDirectPostResponseRequest,
+    Oidc4VpRequestObjectRequest, Oidc4VpValidateRequestObjectRequest, TokenRequest, VcIssueRequest,
+    VcRevokeRequest, VcVerifyRequest, VerifyRequest,
 };
 use reqwest::{Client, redirect::Policy};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -995,6 +995,15 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/auth/verify", post(proxy_verify))
         .route("/v1/auth/token", post(proxy_token))
         .route("/v1/auth/oidc4vp/metadata", get(proxy_oidc4vp_metadata))
+        .route("/v1/auth/oidc4vci/metadata", get(proxy_oidc4vci_metadata))
+        .route(
+            "/v1/auth/oidc4vci/credential-offers",
+            post(proxy_oidc4vci_create_credential_offer),
+        )
+        .route(
+            "/v1/auth/oidc4vci/credential-offers/{offer_id}",
+            get(proxy_oidc4vci_get_credential_offer),
+        )
         .route(
             "/v1/auth/oidc4vp/request-object",
             post(proxy_oidc4vp_request_object),
@@ -1423,6 +1432,66 @@ async fn proxy_oidc4vp_metadata(
 
     let endpoint = format!(
         "{}/.well-known/openid-configuration/oidc4vp",
+        state.oidc_base_url
+    );
+    proxy_upstream(&state, "oidc", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_oidc4vci_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_oidc4vci_metadata", &headers, None, None)
+        .await?;
+
+    let endpoint = format!(
+        "{}/.well-known/openid-credential-issuer",
+        state.oidc_base_url
+    );
+    proxy_upstream(&state, "oidc", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_oidc4vci_create_credential_offer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Oidc4VciCreateCredentialOfferRequest>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_oidc4vci_credential_offer_create",
+            &headers,
+            None,
+            Some(&payload.credential_subject_did),
+        )
+        .await?;
+
+    let endpoint = format!("{}/oidc4vci/credential-offers", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_oidc4vci_get_credential_offer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(offer_id): Path<String>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_oidc4vci_credential_offer_get",
+            &headers,
+            None,
+            None,
+        )
+        .await?;
+
+    let endpoint = format!(
+        "{}/oidc4vci/credential-offers/{offer_id}",
         state.oidc_base_url
     );
     proxy_upstream(&state, "oidc", headers, || state.http.get(&endpoint)).await
@@ -2187,7 +2256,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_proxies_oidc4vp_metadata_and_request_object_endpoints() {
+    async fn gateway_proxies_oidc4vp_and_oidc4vci_endpoints() {
         let resolver_payload = json!({
             "document": {
                 "id": "did:dtg:dev:alice",
@@ -2216,6 +2285,66 @@ mod tests {
         assert_eq!(
             metadata_payload["response_modes_supported"],
             json!(["direct_post", "direct_post.jwt"])
+        );
+
+        let oidc4vci_metadata_response = client
+            .get(format!("{gateway_url}/v1/auth/oidc4vci/metadata"))
+            .send()
+            .await
+            .expect("oidc4vci metadata request");
+        assert_eq!(oidc4vci_metadata_response.status(), StatusCode::OK);
+        let oidc4vci_metadata_payload: Value = oidc4vci_metadata_response
+            .json()
+            .await
+            .expect("oidc4vci metadata json");
+        assert_eq!(
+            oidc4vci_metadata_payload["credential_issuer"],
+            json!("https://issuer.wallet.example")
+        );
+        assert!(
+            oidc4vci_metadata_payload["credential_configurations_supported"]["IdentityCredential"]
+                .is_object()
+        );
+
+        let create_offer_response = client
+            .post(format!("{gateway_url}/v1/auth/oidc4vci/credential-offers"))
+            .json(&Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: "did:dtg:dev:alice".to_string(),
+                pre_authorized_code: Some("pre-offer-code-1".to_string()),
+                issuer_state: Some("issuer-state-1".to_string()),
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            })
+            .send()
+            .await
+            .expect("create credential offer response");
+        assert_eq!(create_offer_response.status(), StatusCode::OK);
+        let create_offer_payload: Value = create_offer_response
+            .json()
+            .await
+            .expect("create credential offer payload");
+        assert_eq!(create_offer_payload["offerId"], json!("offer-1"));
+        assert_eq!(
+            create_offer_payload["credentialOffer"]["credential_configuration_ids"],
+            json!(["IdentityCredential"])
+        );
+
+        let get_offer_response = client
+            .get(format!(
+                "{gateway_url}/v1/auth/oidc4vci/credential-offers/offer-1"
+            ))
+            .send()
+            .await
+            .expect("get credential offer response");
+        assert_eq!(get_offer_response.status(), StatusCode::OK);
+        let get_offer_payload: Value = get_offer_response
+            .json()
+            .await
+            .expect("get credential offer payload");
+        assert_eq!(
+            get_offer_payload["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]["pre-authorized_code"],
+            json!("pre-offer-code-1")
         );
 
         let create_payload = Oidc4VpRequestObjectRequest {
@@ -2619,6 +2748,73 @@ mod tests {
                         Json(json!({
                             "issuer": "https://issuer.wallet.example",
                             "response_modes_supported": ["direct_post", "direct_post.jwt"]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/.well-known/openid-credential-issuer",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "credential_issuer": "https://issuer.wallet.example",
+                            "credential_endpoint": "https://issuer.wallet.example/oidc4vci/credentials",
+                            "credential_offer_endpoint": "https://issuer.wallet.example/oidc4vci/credential-offers",
+                            "credential_configurations_supported": {
+                                "IdentityCredential": {
+                                    "format": "vc+sd-jwt",
+                                    "scope": "credential:IdentityCredential",
+                                    "credential_signing_alg_values_supported": ["EdDSA"]
+                                }
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vci/credential-offers",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "offerId": "offer-1",
+                            "credentialOfferUri": "openid-credential-offer://?credential_offer_uri=https%3A%2F%2Fissuer.wallet.example%2Foidc4vci%2Fcredential-offers%2Foffer-1",
+                            "credentialOfferEndpoint": "https://issuer.wallet.example/oidc4vci/credential-offers/offer-1",
+                            "preAuthorizedCode": "pre-offer-code-1",
+                            "expiresAt": "2026-02-16T00:00:00Z",
+                            "credentialOffer": {
+                                "credential_issuer": "https://issuer.wallet.example",
+                                "credential_configuration_ids": ["IdentityCredential"],
+                                "grants": {
+                                    "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
+                                        "pre-authorized_code": "pre-offer-code-1"
+                                    }
+                                },
+                                "credential_subject": {
+                                    "id": "did:dtg:dev:alice"
+                                }
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vci/credential-offers/{offer_id}",
+                get(|Path(_offer_id): Path<String>| async move {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "credential_issuer": "https://issuer.wallet.example",
+                            "credential_configuration_ids": ["IdentityCredential"],
+                            "grants": {
+                                "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
+                                    "pre-authorized_code": "pre-offer-code-1"
+                                }
+                            },
+                            "credential_subject": {
+                                "id": "did:dtg:dev:alice"
+                            }
                         })),
                     )
                 }),

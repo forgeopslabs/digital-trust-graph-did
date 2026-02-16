@@ -10,7 +10,7 @@ use std::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderName, Request, StatusCode, header::CONTENT_TYPE},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -19,7 +19,8 @@ use axum::{
 use base64::Engine;
 use chrono::{Duration, Utc};
 use did_api_types::{
-    ChallengeRequest, ChallengeResponse, ErrorResponse, Oidc4VpDirectPostJwtResponseRequest,
+    ChallengeRequest, ChallengeResponse, ErrorResponse, Oidc4VciCreateCredentialOfferRequest,
+    Oidc4VciCredentialOfferResponse, Oidc4VciTxCode, Oidc4VpDirectPostJwtResponseRequest,
     Oidc4VpDirectPostResponseRequest, Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest,
     Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
     Oidc4VpValidateRequestObjectResponse, TokenRequest, TokenResponse, VerifyRequest,
@@ -86,6 +87,28 @@ struct Oidc4VpRequestObjectRecord {
     used: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Oidc4VciCredentialOfferRecord {
+    offer_id: String,
+    credential_configuration_id: String,
+    credential_subject_did: String,
+    pre_authorized_code: String,
+    issuer_state: String,
+    tx_code: Option<Oidc4VciTxCode>,
+    expires_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Oidc4VciCredentialConfiguration {
+    id: String,
+    format: String,
+    scope: String,
+    cryptographic_binding_methods_supported: Vec<String>,
+    credential_signing_alg_values_supported: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct DidStateSnapshot {
@@ -106,6 +129,7 @@ struct AppRuntimeConfig {
     challenge_ttl_seconds: i64,
     auth_code_ttl_seconds: i64,
     oidc4vp_request_object_ttl_seconds: i64,
+    oidc4vci_offer_ttl_seconds: i64,
     rate_limit_window_seconds: i64,
     rate_limit_max_requests: u32,
     auth_state_cleanup_interval_seconds: i64,
@@ -143,6 +167,12 @@ impl AppRuntimeConfig {
                 DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 30,
                 MAX_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+            ),
+            oidc4vci_offer_ttl_seconds: parse_env_i64_in_range(
+                "OIDC4VCI_OFFER_TTL_SECONDS",
+                DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
+                30,
+                MAX_OIDC4VCI_OFFER_TTL_SECONDS,
             ),
             rate_limit_window_seconds: parse_env_i64_in_range(
                 "RATE_LIMIT_WINDOW_SECONDS",
@@ -227,10 +257,13 @@ struct AppState {
     challenge_ttl_seconds: i64,
     auth_code_ttl_seconds: i64,
     oidc4vp_request_object_ttl_seconds: i64,
+    oidc4vci_offer_ttl_seconds: i64,
     auth_state_cleanup_interval_seconds: i64,
     last_auth_state_cleanup_at: Arc<RwLock<chrono::DateTime<Utc>>>,
     oidc4vp_request_objects: Arc<RwLock<HashMap<String, Oidc4VpRequestObjectRecord>>>,
     oidc4vp_seen_submissions: Arc<RwLock<HashSet<String>>>,
+    oidc4vci_offers: Arc<RwLock<HashMap<String, Oidc4VciCredentialOfferRecord>>>,
+    oidc4vci_supported_credentials: Arc<HashMap<String, Oidc4VciCredentialConfiguration>>,
 }
 
 impl SqliteAuthStateStore {
@@ -1321,6 +1354,7 @@ impl AppState {
                 challenge_ttl_seconds,
                 auth_code_ttl_seconds,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 rate_limit_window_seconds: rate_limit_window_seconds.max(1),
                 rate_limit_max_requests: rate_limit_max_requests.max(1),
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -1351,6 +1385,7 @@ impl AppState {
         config: AppRuntimeConfig,
         auth_state_backend: AuthStateBackend,
     ) -> Self {
+        let supported_credentials = Arc::new(load_oidc4vci_supported_credentials());
         Self {
             auth_state_backend,
             rate_limiter: RateLimiter::new(
@@ -1366,10 +1401,13 @@ impl AppState {
             challenge_ttl_seconds: config.challenge_ttl_seconds,
             auth_code_ttl_seconds: config.auth_code_ttl_seconds,
             oidc4vp_request_object_ttl_seconds: config.oidc4vp_request_object_ttl_seconds,
+            oidc4vci_offer_ttl_seconds: config.oidc4vci_offer_ttl_seconds,
             auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
             last_auth_state_cleanup_at: Arc::new(RwLock::new(Utc::now())),
             oidc4vp_request_objects: Arc::new(RwLock::new(HashMap::new())),
             oidc4vp_seen_submissions: Arc::new(RwLock::new(HashSet::new())),
+            oidc4vci_offers: Arc::new(RwLock::new(HashMap::new())),
+            oidc4vci_supported_credentials: supported_credentials,
         }
     }
 
@@ -1412,6 +1450,19 @@ impl AppState {
                 event = "oidc4vp_request_object_cleanup",
                 removed_request_objects = removed_oidc4vp,
                 "removed expired oidc4vp request-object records"
+            );
+        }
+        let removed_oidc4vci_offers = {
+            let mut offers = self.oidc4vci_offers.write().await;
+            let before = offers.len();
+            offers.retain(|_, item| item.expires_at > now);
+            before.saturating_sub(offers.len())
+        };
+        if removed_oidc4vci_offers > 0 {
+            info!(
+                event = "oidc4vci_offer_cleanup",
+                removed_offers = removed_oidc4vci_offers,
+                "removed expired oidc4vci credential offers"
             );
         }
         Ok(())
@@ -1608,6 +1659,7 @@ const REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
 const DEFAULT_AUTH_CODE_TTL_SECONDS: i64 = 120;
 const DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS: i64 = 300;
+const DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS: i64 = 300;
 const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
 const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 600;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
@@ -1618,6 +1670,7 @@ const DEFAULT_REDIS_OPERATION_RETRIES: usize = 2;
 const MAX_CHALLENGE_TTL_SECONDS: i64 = 900;
 const MAX_AUTH_CODE_TTL_SECONDS: i64 = 600;
 const MAX_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS: i64 = 900;
+const MAX_OIDC4VCI_OFFER_TTL_SECONDS: i64 = 900;
 const MAX_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
 const MAX_ID_TOKEN_TTL_SECONDS: i64 = 900;
 const MAX_RATE_LIMIT_WINDOW_SECONDS: i64 = 3600;
@@ -1670,6 +1723,7 @@ async fn main() {
         challenge_ttl_seconds = config.challenge_ttl_seconds,
         auth_code_ttl_seconds = config.auth_code_ttl_seconds,
         oidc4vp_request_object_ttl_seconds = config.oidc4vp_request_object_ttl_seconds,
+        oidc4vci_offer_ttl_seconds = config.oidc4vci_offer_ttl_seconds,
         rate_limit_window_seconds = config.rate_limit_window_seconds,
         rate_limit_max_requests = config.rate_limit_max_requests,
         auth_state_backend = auth_state_backend.name(),
@@ -1698,6 +1752,14 @@ fn build_app(state: AppState) -> Router {
             "/.well-known/openid-configuration/oidc4vp",
             get(oidc4vp_configuration),
         )
+        .route(
+            "/.well-known/openid-configuration/oidc4vci",
+            get(oidc4vci_configuration),
+        )
+        .route(
+            "/.well-known/openid-credential-issuer",
+            get(oidc4vci_configuration),
+        )
         .route("/jwks.json", get(jwks))
         .route("/authorize", get(authorize))
         .route("/token", post(token))
@@ -1718,6 +1780,14 @@ fn build_app(state: AppState) -> Router {
         .route(
             "/oidc4vp/response/direct-post.jwt",
             post(handle_oidc4vp_direct_post_jwt_response),
+        )
+        .route(
+            "/oidc4vci/credential-offers",
+            post(create_oidc4vci_credential_offer),
+        )
+        .route(
+            "/oidc4vci/credential-offers/{offer_id}",
+            get(get_oidc4vci_credential_offer),
         )
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
@@ -1754,6 +1824,13 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
     state.maybe_cleanup_expired_auth_state().await?;
     let (challenge_count, auth_code_count) = state.auth_state_backend.counts().await?;
     let oidc4vp_request_object_count = state.oidc4vp_request_objects.read().await.len();
+    let oidc4vci_offer_count = state.oidc4vci_offers.read().await.len();
+    let mut oidc4vci_supported_credentials: Vec<String> = state
+        .oidc4vci_supported_credentials
+        .keys()
+        .cloned()
+        .collect();
+    oidc4vci_supported_credentials.sort();
     let active_signing_kid = state
         .active_signing_key()
         .map(|item| item.kid.clone())
@@ -1764,6 +1841,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "challengeStoreSize": challenge_count,
         "authCodeStoreSize": auth_code_count,
         "oidc4vpRequestObjectStoreSize": oidc4vp_request_object_count,
+        "oidc4vciCredentialOfferStoreSize": oidc4vci_offer_count,
         "authStateBackend": state.auth_state_backend.name(),
         "issuer": state.issuer,
         "activeSigningKid": active_signing_kid,
@@ -1773,6 +1851,8 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "challengeTtlSeconds": state.challenge_ttl_seconds,
         "authCodeTtlSeconds": state.auth_code_ttl_seconds,
         "oidc4vpRequestObjectTtlSeconds": state.oidc4vp_request_object_ttl_seconds,
+        "oidc4vciOfferTtlSeconds": state.oidc4vci_offer_ttl_seconds,
+        "oidc4vciSupportedCredentialConfigurations": oidc4vci_supported_credentials,
         "authStateCleanupIntervalSeconds": state.auth_state_cleanup_interval_seconds,
         "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
         "rateLimitMaxRequests": state.rate_limiter.max_requests,
@@ -1828,6 +1908,10 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "id_token_signing_alg_values_supported": ["EdDSA"],
         "request_object_endpoint": format!("{}/oidc4vp/request-object", state.issuer),
         "request_object_signing_alg_values_supported": ["EdDSA"],
+        "credential_issuer": state.issuer,
+        "credential_endpoint": format!("{}/oidc4vci/credentials", state.issuer),
+        "credential_offer_endpoint": format!("{}/oidc4vci/credential-offers", state.issuer),
+        "credential_issuer_metadata_endpoint": format!("{}/.well-known/openid-credential-issuer", state.issuer),
         "vp_formats_supported": {
             "jwt_vp_json": {
                 "alg_values_supported": ["EdDSA"]
@@ -1857,6 +1941,179 @@ async fn oidc4vp_configuration(State(state): State<AppState>) -> Json<serde_json
             }
         }
     }))
+}
+
+async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let credential_configurations_supported = state
+        .oidc4vci_supported_credentials
+        .iter()
+        .map(|(id, config)| {
+            (
+                id.clone(),
+                json!({
+                    "format": config.format,
+                    "scope": config.scope,
+                    "cryptographic_binding_methods_supported": config.cryptographic_binding_methods_supported,
+                    "credential_signing_alg_values_supported": config.credential_signing_alg_values_supported
+                }),
+            )
+        })
+        .collect::<serde_json::Map<String, serde_json::Value>>();
+
+    Json(json!({
+        "credential_issuer": state.issuer,
+        "issuer": state.issuer,
+        "authorization_servers": [state.issuer],
+        "authorization_endpoint": format!("{}/authorize", state.issuer),
+        "token_endpoint": format!("{}/token", state.issuer),
+        "jwks_uri": format!("{}/jwks.json", state.issuer),
+        "credential_endpoint": format!("{}/oidc4vci/credentials", state.issuer),
+        "credential_offer_endpoint": format!("{}/oidc4vci/credential-offers", state.issuer),
+        "credential_configurations_supported": credential_configurations_supported,
+        "grant_types_supported": ["authorization_code", "urn:ietf:params:oauth:grant-type:pre-authorized_code"],
+        "pre-authorized_grant_anonymous_access_supported": true
+    }))
+}
+
+fn build_oidc4vci_credential_offer_payload(
+    state: &AppState,
+    record: &Oidc4VciCredentialOfferRecord,
+) -> serde_json::Value {
+    let mut grant_payload = json!({
+        "pre-authorized_code": record.pre_authorized_code
+    });
+    if let Some(tx_code) = &record.tx_code
+        && let Some(grant_object) = grant_payload.as_object_mut()
+    {
+        grant_object.insert(
+            "tx_code".to_string(),
+            json!({
+                "input_mode": tx_code.input_mode,
+                "length": tx_code.length
+            }),
+        );
+    }
+
+    json!({
+        "credential_issuer": state.issuer,
+        "credential_configuration_ids": [record.credential_configuration_id],
+        "grants": {
+            "urn:ietf:params:oauth:grant-type:pre-authorized_code": grant_payload
+        },
+        "issuer_state": record.issuer_state,
+        "credential_subject": {
+            "id": record.credential_subject_did
+        },
+        "expires_at": record.expires_at
+    })
+}
+
+async fn create_oidc4vci_credential_offer(
+    State(state): State<AppState>,
+    Json(request): Json<Oidc4VciCreateCredentialOfferRequest>,
+) -> Result<Json<Oidc4VciCredentialOfferResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+
+    ensure_non_empty(
+        "credential_configuration_id",
+        &request.credential_configuration_id,
+    )?;
+    ensure_non_empty("credential_subject_did", &request.credential_subject_did)?;
+    if !request.credential_subject_did.starts_with("did:") {
+        return Err(ApiError::BadRequest(
+            "credential_subject_did must be a did".to_string(),
+        ));
+    }
+
+    let supported_config = state
+        .oidc4vci_supported_credentials
+        .get(&request.credential_configuration_id)
+        .ok_or_else(|| {
+            ApiError::BadRequest(format!(
+                "unsupported credential_configuration_id: {}",
+                request.credential_configuration_id
+            ))
+        })?;
+
+    let ttl_seconds = request
+        .expires_in_seconds
+        .unwrap_or(state.oidc4vci_offer_ttl_seconds);
+    if !(30..=MAX_OIDC4VCI_OFFER_TTL_SECONDS).contains(&ttl_seconds) {
+        return Err(ApiError::BadRequest(format!(
+            "expires_in_seconds must be between 30 and {}",
+            MAX_OIDC4VCI_OFFER_TTL_SECONDS
+        )));
+    }
+
+    let offer_id = Uuid::new_v4().to_string();
+    let pre_authorized_code = request
+        .pre_authorized_code
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    ensure_non_empty("pre_authorized_code", &pre_authorized_code)?;
+    let issuer_state = request
+        .issuer_state
+        .unwrap_or_else(|| format!("issuer-state-{offer_id}"));
+    ensure_non_empty("issuer_state", &issuer_state)?;
+
+    let expires_at = Utc::now() + Duration::seconds(ttl_seconds);
+    let record = Oidc4VciCredentialOfferRecord {
+        offer_id: offer_id.clone(),
+        credential_configuration_id: supported_config.id.clone(),
+        credential_subject_did: request.credential_subject_did.clone(),
+        pre_authorized_code: pre_authorized_code.clone(),
+        issuer_state,
+        tx_code: request.tx_code,
+        expires_at,
+    };
+    state
+        .oidc4vci_offers
+        .write()
+        .await
+        .insert(offer_id.clone(), record.clone());
+
+    let credential_offer_endpoint =
+        format!("{}/oidc4vci/credential-offers/{offer_id}", state.issuer);
+    let encoded_offer_endpoint: String =
+        url::form_urlencoded::byte_serialize(credential_offer_endpoint.as_bytes()).collect();
+    let credential_offer_uri =
+        format!("openid-credential-offer://?credential_offer_uri={encoded_offer_endpoint}");
+    let credential_offer = build_oidc4vci_credential_offer_payload(&state, &record);
+
+    Ok(Json(Oidc4VciCredentialOfferResponse {
+        offer_id,
+        credential_offer_uri,
+        credential_offer_endpoint,
+        credential_offer,
+        pre_authorized_code,
+        expires_at,
+    }))
+}
+
+async fn get_oidc4vci_credential_offer(
+    State(state): State<AppState>,
+    Path(offer_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+    ensure_non_empty("offer_id", &offer_id)?;
+
+    let record = state
+        .oidc4vci_offers
+        .read()
+        .await
+        .get(&offer_id)
+        .cloned()
+        .ok_or_else(|| ApiError::NotFound("credential offer not found".to_string()))?;
+
+    if Utc::now() > record.expires_at {
+        state.oidc4vci_offers.write().await.remove(&offer_id);
+        return Err(ApiError::BadRequest(
+            "credential offer has expired".to_string(),
+        ));
+    }
+
+    Ok(Json(build_oidc4vci_credential_offer_payload(
+        &state, &record,
+    )))
 }
 
 async fn jwks(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -3508,6 +3765,29 @@ fn parse_env_usize_in_range(key: &str, default: usize, min: usize, max: usize) -
     value
 }
 
+fn load_oidc4vci_supported_credentials() -> HashMap<String, Oidc4VciCredentialConfiguration> {
+    let configured = std::env::var("OIDC4VCI_SUPPORTED_CREDENTIAL_CONFIGS")
+        .unwrap_or_else(|_| "IdentityCredential".to_string());
+
+    configured
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|id| {
+            (
+                id.to_string(),
+                Oidc4VciCredentialConfiguration {
+                    id: id.to_string(),
+                    format: "vc+sd-jwt".to_string(),
+                    scope: format!("credential:{id}"),
+                    cryptographic_binding_methods_supported: vec!["did:dtg".to_string()],
+                    credential_signing_alg_values_supported: vec!["EdDSA".to_string()],
+                },
+            )
+        })
+        .collect()
+}
+
 fn validate_redirect_uri(redirect_uri: &str) -> Result<(), ApiError> {
     let parsed = Url::parse(redirect_uri)
         .map_err(|_| ApiError::BadRequest("redirect_uri is invalid".to_string()))?;
@@ -3586,11 +3866,17 @@ fn log_token_decision(result: &str, reason: &str, client_id: &str, did: Option<&
 }
 
 fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
+    if method == axum::http::Method::GET && path.starts_with("/oidc4vci/credential-offers/") {
+        return Some("oidc4vci_credential_offer_get");
+    }
+
     match (method.as_str(), path) {
         (_, "/healthz")
         | (_, "/readyz")
         | (_, "/.well-known/openid-configuration")
         | (_, "/.well-known/openid-configuration/oidc4vp")
+        | (_, "/.well-known/openid-configuration/oidc4vci")
+        | (_, "/.well-known/openid-credential-issuer")
         | (_, "/jwks.json") => None,
         ("GET", "/authorize") => Some("authorize"),
         ("POST", "/token") => Some("token_exchange"),
@@ -3600,6 +3886,7 @@ fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static 
         ("POST", "/oidc4vp/request-object/validate") => Some("oidc4vp_request_object_validate"),
         ("POST", "/oidc4vp/response/direct-post") => Some("oidc4vp_direct_post_response"),
         ("POST", "/oidc4vp/response/direct-post.jwt") => Some("oidc4vp_direct_post_jwt_response"),
+        ("POST", "/oidc4vci/credential-offers") => Some("oidc4vci_credential_offer_create"),
         _ => None,
     }
 }
@@ -4756,6 +5043,7 @@ mod tests {
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -4890,7 +5178,7 @@ mod tests {
             json!("https://issuer.wallet.example/jwks.json")
         );
 
-        let oidc4vp_metadata = oidc4vp_configuration(State(state)).await.0;
+        let oidc4vp_metadata = oidc4vp_configuration(State(state.clone())).await.0;
         assert_eq!(
             oidc4vp_metadata["issuer"],
             json!("https://issuer.wallet.example")
@@ -4906,6 +5194,23 @@ mod tests {
         assert_eq!(
             oidc4vp_metadata["response_types_supported"],
             json!(["vp_token"])
+        );
+        let oidc4vci_metadata = oidc4vci_configuration(State(state)).await.0;
+        assert_eq!(
+            oidc4vci_metadata["credential_issuer"],
+            json!("https://issuer.wallet.example")
+        );
+        assert_eq!(
+            oidc4vci_metadata["credential_endpoint"],
+            json!("https://issuer.wallet.example/oidc4vci/credentials")
+        );
+        assert_eq!(
+            oidc4vci_metadata["credential_offer_endpoint"],
+            json!("https://issuer.wallet.example/oidc4vci/credential-offers")
+        );
+        assert!(
+            oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]
+                .is_object()
         );
         resolver_handle.abort();
     }
@@ -5211,6 +5516,117 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn oidc4vci_credential_offer_roundtrip_and_expiry_are_enforced() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let created = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: "did:dtg:dev:alice".to_string(),
+                pre_authorized_code: Some("pre-auth-code-1".to_string()),
+                issuer_state: Some("issuer-state-1".to_string()),
+                tx_code: Some(Oidc4VciTxCode {
+                    input_mode: "numeric".to_string(),
+                    length: 6,
+                }),
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("create offer should succeed")
+        .0;
+
+        assert!(
+            created
+                .credential_offer_uri
+                .starts_with("openid-credential-offer://?credential_offer_uri=")
+        );
+        assert_eq!(created.pre_authorized_code, "pre-auth-code-1");
+        assert_eq!(
+            created.credential_offer["credential_configuration_ids"],
+            json!(["IdentityCredential"])
+        );
+        assert_eq!(
+            created.credential_offer["grants"]["urn:ietf:params:oauth:grant-type:pre-authorized_code"]
+                ["pre-authorized_code"],
+            json!("pre-auth-code-1")
+        );
+
+        let fetched =
+            get_oidc4vci_credential_offer(State(state.clone()), Path(created.offer_id.clone()))
+                .await
+                .expect("fetching created offer should succeed")
+                .0;
+        assert_eq!(fetched["credential_issuer"], json!("http://127.0.0.1:8082"));
+        assert_eq!(
+            fetched["credential_subject"]["id"],
+            json!("did:dtg:dev:alice")
+        );
+
+        {
+            let mut offers = state.oidc4vci_offers.write().await;
+            let record = offers
+                .get_mut(&created.offer_id)
+                .expect("created offer should exist");
+            record.expires_at = Utc::now() - Duration::seconds(1);
+        }
+
+        let expired = get_oidc4vci_credential_offer(State(state.clone()), Path(created.offer_id))
+            .await
+            .expect_err("expired offer should fail");
+        match expired {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("expired"), "{message}");
+            }
+            _ => panic!("expected bad request for expired offer"),
+        }
+
+        let missing =
+            get_oidc4vci_credential_offer(State(state), Path("offer-does-not-exist".to_string()))
+                .await
+                .expect_err("unknown offer should fail");
+        assert!(matches!(missing, ApiError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_credential_offer_rejects_unsupported_configuration() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let error = create_oidc4vci_credential_offer(
+            State(state),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "UnknownCredential".to_string(),
+                credential_subject_did: "did:dtg:dev:alice".to_string(),
+                pre_authorized_code: None,
+                issuer_state: None,
+                tx_code: None,
+                expires_in_seconds: None,
+            }),
+        )
+        .await
+        .expect_err("unsupported credential config should be rejected");
+
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("unsupported credential_configuration_id"));
+            }
+            _ => panic!("expected bad request for unsupported credential config"),
+        }
+    }
+
     #[test]
     fn signing_key_rotation_window_switches_active_signing_key() {
         let now = Utc::now();
@@ -5238,6 +5654,7 @@ mod tests {
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -5287,6 +5704,7 @@ mod tests {
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,

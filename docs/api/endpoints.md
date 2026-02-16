@@ -254,6 +254,8 @@ curl -i -sS \
 - `GET /readyz`
 - `GET /.well-known/openid-configuration`
 - `GET /.well-known/openid-configuration/oidc4vp`
+- `GET /.well-known/openid-configuration/oidc4vci`
+- `GET /.well-known/openid-credential-issuer`
 - `GET /jwks.json`
 - `GET /authorize`
 - `POST /token`
@@ -263,6 +265,8 @@ curl -i -sS \
 - `POST /oidc4vp/request-object/validate`
 - `POST /oidc4vp/response/direct-post`
 - `POST /oidc4vp/response/direct-post.jwt`
+- `POST /oidc4vci/credential-offers`
+- `GET /oidc4vci/credential-offers/{offer_id}`
 
 `GET /authorize` query fields:
 - `response_type` (must be `code`)
@@ -297,6 +301,11 @@ Wire-format notes:
   - `/oidc4vp/request-object/validate` verifies signature, expiry, and nonce/state/session binding with replay protection.
   - `/oidc4vp/response/direct-post` validates `vp_token` + `presentation_submission` semantics and enforces request-object transaction binding.
   - `/oidc4vp/response/direct-post.jwt` validates signed JWT response payload, checks transaction binding, and rejects replay/tampered submissions.
+- OIDC4VCI issuer and offer flow:
+  - `/.well-known/openid-credential-issuer` and `/.well-known/openid-configuration/oidc4vci` publish issuer metadata (`credential_endpoint`, `credential_offer_endpoint`, `credential_configurations_supported`).
+  - `/oidc4vci/credential-offers` creates pre-authorized credential offers bound to issuer-supported credential configuration IDs.
+  - `/oidc4vci/credential-offers/{offer_id}` serves the offer document for URI-based wallet retrieval.
+  - Unsupported credential configuration IDs are rejected deterministically (HTTP `400`), unknown offers return HTTP `404`, and expired offers return HTTP `400`.
 
 `POST /did/challenge` request fields:
 - `did`
@@ -371,6 +380,25 @@ Finality-gated OIDC behavior:
 `POST /oidc4vp/response/direct-post.jwt` request fields:
 - `responseJwt` or `response_jwt` (signed JWT that embeds `vp_token`, `presentation_submission`, request-object identifiers, and transaction binding fields)
 
+`POST /oidc4vci/credential-offers` request fields:
+- `credentialConfigurationId` or `credential_configuration_id` (must be in issuer metadata `credential_configurations_supported`)
+- `credentialSubjectDid` or `credential_subject_did` (DID subject for issuance session binding)
+- `preAuthorizedCode` or `pre_authorized_code` (optional; generated if omitted)
+- `issuerState` or `issuer_state` (optional; generated if omitted)
+- `txCode` or `tx_code` (optional object with `inputMode`/`input_mode` and `length`)
+- `expiresInSeconds` or `expires_in_seconds` (optional; default from `OIDC4VCI_OFFER_TTL_SECONDS`)
+
+`POST /oidc4vci/credential-offers` response fields:
+- `offerId`
+- `credentialOfferUri` (OIDC4VCI URI format with encoded `credential_offer_uri`)
+- `credentialOfferEndpoint`
+- `credentialOffer`
+- `preAuthorizedCode`
+- `expiresAt`
+
+`GET /oidc4vci/credential-offers/{offer_id}` response:
+- returns `credential_offer` document payload used by wallet retrieval.
+
 ## API Gateway (`:8080`)
 
 - `GET /healthz`
@@ -390,6 +418,9 @@ Finality-gated OIDC behavior:
 - `POST /v1/auth/verify`
 - `POST /v1/auth/token`
 - `GET /v1/auth/oidc4vp/metadata`
+- `GET /v1/auth/oidc4vci/metadata`
+- `POST /v1/auth/oidc4vci/credential-offers`
+- `GET /v1/auth/oidc4vci/credential-offers/{offer_id}`
 - `POST /v1/auth/oidc4vp/request-object`
 - `POST /v1/auth/oidc4vp/request-object/validate`
 - `POST /v1/auth/oidc4vp/response/direct-post`

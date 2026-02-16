@@ -120,6 +120,64 @@ Expected output includes:
 - Mismatched `client_id` or `redirect_uri` at `/token` must fail.
 - Replay or DID mismatch at `/did/verify` must fail.
 
+## OIDC4VCI Issuer Metadata And Credential Offer
+
+Use these steps to validate wallet interoperability requirements for issuer discovery and credential offer retrieval.
+
+### 1. Discover credential issuer metadata
+
+```bash
+curl -sS "${BASE_AUTH}/oidc4vci/metadata" | jq .
+```
+
+Expected fields:
+- `credential_issuer`
+- `credential_endpoint`
+- `credential_offer_endpoint`
+- `credential_configurations_supported`
+
+### 2. Create a credential offer
+
+```bash
+OFFER_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/oidc4vci/credential-offers" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg credentialConfigurationId "IdentityCredential" \
+        --arg credentialSubjectDid "${DID}" \
+        --arg preAuthorizedCode "pre-code-$(date +%s)" \
+        --arg issuerState "issuer-state-$(date +%s)" \
+        '{
+          credentialConfigurationId: $credentialConfigurationId,
+          credentialSubjectDid: $credentialSubjectDid,
+          preAuthorizedCode: $preAuthorizedCode,
+          issuerState: $issuerState,
+          expiresInSeconds: 300
+        }'
+    )"
+)"
+printf '%s' "${OFFER_RESPONSE}" | jq .
+```
+
+Capture values:
+
+```bash
+OFFER_ID="$(printf '%s' "${OFFER_RESPONSE}" | jq -r '.offerId')"
+PRE_AUTHORIZED_CODE="$(printf '%s' "${OFFER_RESPONSE}" | jq -r '.preAuthorizedCode')"
+```
+
+### 3. Resolve the offer by URI contract
+
+```bash
+curl -sS "${BASE_AUTH}/oidc4vci/credential-offers/${OFFER_ID}" | jq .
+```
+
+Deterministic error behavior:
+- unsupported `credentialConfigurationId` returns HTTP `400`
+- unknown offer ID returns HTTP `404`
+- expired offer returns HTTP `400`
+
 ## Manual API Flow (curl + OpenSSL)
 
 This section shows the same flow manually, including how to generate a DID Ed25519 private key and use it to sign the challenge.

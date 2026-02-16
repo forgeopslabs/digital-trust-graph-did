@@ -230,6 +230,46 @@ pub struct Oidc4VpPresentationResponse {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciTxCode {
+    #[serde(alias = "input_mode")]
+    pub input_mode: String,
+    pub length: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciCreateCredentialOfferRequest {
+    #[serde(alias = "credential_configuration_id")]
+    pub credential_configuration_id: String,
+    #[serde(alias = "credential_subject_did")]
+    pub credential_subject_did: String,
+    #[serde(alias = "pre_authorized_code")]
+    pub pre_authorized_code: Option<String>,
+    #[serde(alias = "issuer_state")]
+    pub issuer_state: Option<String>,
+    #[serde(alias = "tx_code")]
+    pub tx_code: Option<Oidc4VciTxCode>,
+    #[serde(alias = "expires_in_seconds")]
+    pub expires_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciCredentialOfferResponse {
+    pub offer_id: String,
+    #[serde(alias = "credential_offer_uri")]
+    pub credential_offer_uri: String,
+    #[serde(alias = "credential_offer_endpoint")]
+    pub credential_offer_endpoint: String,
+    #[serde(alias = "credential_offer")]
+    pub credential_offer: Value,
+    #[serde(alias = "pre_authorized_code")]
+    pub pre_authorized_code: String,
+    pub expires_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VcIssueRequest {
@@ -512,5 +552,35 @@ mod tests {
         let request: Oidc4VpDirectPostJwtResponseRequest =
             serde_json::from_value(payload).expect("direct_post.jwt payload should deserialize");
         assert_eq!(request.response_jwt, "a.b.c");
+    }
+
+    #[test]
+    fn oidc4vci_create_offer_request_accepts_oidc_snake_case_aliases() {
+        let payload = json!({
+            "credential_configuration_id": "IdentityCredential",
+            "credential_subject_did": "did:dtg:dev:alice",
+            "pre_authorized_code": "pre-code-1",
+            "issuer_state": "state-1",
+            "tx_code": {
+                "input_mode": "numeric",
+                "length": 6
+            },
+            "expires_in_seconds": 300
+        });
+
+        let request: Oidc4VciCreateCredentialOfferRequest =
+            serde_json::from_value(payload).expect("oidc4vci create offer payload");
+        assert_eq!(request.credential_configuration_id, "IdentityCredential");
+        assert_eq!(request.credential_subject_did, "did:dtg:dev:alice");
+        assert_eq!(request.pre_authorized_code.as_deref(), Some("pre-code-1"));
+        assert_eq!(request.issuer_state.as_deref(), Some("state-1"));
+        assert_eq!(
+            request.tx_code,
+            Some(Oidc4VciTxCode {
+                input_mode: "numeric".to_string(),
+                length: 6
+            })
+        );
+        assert_eq!(request.expires_in_seconds, Some(300));
     }
 }
