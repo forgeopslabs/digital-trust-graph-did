@@ -31,6 +31,8 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Latest DR restore drill succeeded (`.github/workflows/dr-restore-drill.yml`).
 - [ ] DR evidence linked (`docs/runbooks/backup-and-disaster-recovery.md`).
 - [ ] Pen-test tracker reviewed (`docs/security/pentest-remediation-tracker.md`).
+- [ ] BYOI cutover guard passes (`./scripts/interop/assert_no_server_signer.sh`).
+- [ ] Migration plan reviewed (`docs/runbooks/byoi-cutover-and-migration.md`).
 
 ## Release Execution
 
@@ -48,6 +50,7 @@ This checklist covers runtime-compatible service releases and operational readin
 
 3. Post-deploy verification
 - [ ] `GET /healthz` and `GET /readyz` pass for all services.
+- [ ] `GET /v1/capabilities` reports expected `migration.stage` and write-flow mode.
 - [ ] DID resolution, auth, and VC smoke tests pass.
 - [ ] Dashboard/alerts show expected baseline.
 - [ ] Kubernetes rollout checks pass (`kubectl rollout status`, HPA/PDB healthy).

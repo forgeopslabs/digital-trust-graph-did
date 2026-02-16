@@ -523,10 +523,7 @@ CREATE_INTENT_PAYLOAD="$(
   jq -n \
     --arg signerAccount "${SIGNER_ACCOUNT}" \
     --argjson request "${CREATE_REQUEST}" \
-    '{
-      signerAccount: $signerAccount,
-      request: $request
-    }'
+    '$request + { signerAccount: $signerAccount }'
 )"
 request_json \
   "POST" \
@@ -588,10 +585,7 @@ UNAUTHORIZED_UPDATE_INTENT_PAYLOAD="$(
   jq -n \
     --arg signerAccount "${UNAUTHORIZED_SIGNER_ACCOUNT}" \
     --argjson request "${UNAUTHORIZED_UPDATE_REQUEST}" \
-    '{
-      signerAccount: $signerAccount,
-      request: $request
-    }'
+    '$request + { signerAccount: $signerAccount }'
 )"
 request_json \
   "POST" \
@@ -649,19 +643,13 @@ UPDATE_INTENT_PAYLOAD_A="$(
   jq -n \
     --arg signerAccount "${SIGNER_ACCOUNT}" \
     --argjson request "${UPDATE_REQUEST_A}" \
-    '{
-      signerAccount: $signerAccount,
-      request: $request
-    }'
+    '$request + { signerAccount: $signerAccount }'
 )"
 UPDATE_INTENT_PAYLOAD_B="$(
   jq -n \
     --arg signerAccount "${SIGNER_ACCOUNT}" \
     --argjson request "${UPDATE_REQUEST_B}" \
-    '{
-      signerAccount: $signerAccount,
-      request: $request
-    }'
+    '$request + { signerAccount: $signerAccount }'
 )"
 request_json \
   "POST" \
@@ -734,10 +722,7 @@ ROTATE_INTENT_PAYLOAD="$(
   jq -n \
     --arg signerAccount "${SIGNER_ACCOUNT}" \
     --argjson request "${ROTATE_REQUEST}" \
-    '{
-      signerAccount: $signerAccount,
-      request: $request
-    }'
+    '$request + { signerAccount: $signerAccount }'
 )"
 request_json \
   "POST" \
@@ -765,10 +750,7 @@ DEACTIVATE_INTENT_PAYLOAD="$(
   jq -n \
     --arg signerAccount "${SIGNER_ACCOUNT}" \
     --argjson request "${DEACTIVATE_REQUEST}" \
-    '{
-      signerAccount: $signerAccount,
-      request: $request
-    }'
+    '$request + { signerAccount: $signerAccount }'
 )"
 request_json \
   "POST" \
@@ -817,10 +799,7 @@ RECOVER_INTENT_PAYLOAD="$(
   jq -n \
     --arg signerAccount "${SIGNER_ACCOUNT}" \
     --argjson request "${RECOVER_REQUEST}" \
-    '{
-      signerAccount: $signerAccount,
-      request: $request
-    }'
+    '$request + { signerAccount: $signerAccount }'
 )"
 request_json \
   "POST" \

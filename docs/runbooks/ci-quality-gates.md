@@ -19,6 +19,7 @@ Additional checks:
 - did-method contract suite (`cargo test -p resolver-service contract_`)
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
 - Polkadot chain E2E smoke (`polkadot-chain-e2e`): pinned runtime Wasm build + chain-mode DID lifecycle/auth smoke with artifacts.
+- BYOI signer decommission guard (`scripts/interop/assert_no_server_signer.sh`) ensures no runtime config path references `CHAIN_SIGNER_URI`.
 - load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
 - reliability qualification workflow (`.github/workflows/reliability-gates.yml`) runs soak, chaos, and regression checks.
 - DR restore drill workflow (`.github/workflows/dr-restore-drill.yml`) provides weekly recovery evidence.
@@ -78,6 +79,9 @@ Node cache strategy:
 6. `polkadot-chain-e2e` fails:
    - Run `ARTIFACT_DIR=./artifacts/polkadot-e2e E2E_DEVNET_BACKEND=omni-dev PROFILE=dev ./scripts/interop/run_polkadot_chain_e2e.sh`
    - Inspect `artifacts/polkadot-e2e/report.json` and `artifacts/polkadot-e2e/traces/*.json`.
+7. BYOI decommission guard fails:
+   - Run `./scripts/interop/assert_no_server_signer.sh`
+   - Remove server-signer references from service/workflow runtime paths.
 
 ## Updating Required Checks
 

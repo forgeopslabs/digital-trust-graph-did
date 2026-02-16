@@ -136,5 +136,6 @@ W3C DID Core v1.1 compatibility-to-implementation mapping is maintained in `docs
 - Polkadot runtime upgrades and node incident response: `docs/runbooks/polkadot-runtime-upgrade-and-operator-response.md`
 - Chain bootstrap and local topology: `docs/runbooks/polkadot-template-bootstrap.md`
 - Chain E2E validation: `docs/runbooks/polkadot-chain-e2e-validation.md`
+- BYOI cutover and migration: `docs/runbooks/byoi-cutover-and-migration.md`
 - Release checklist: `docs/runbooks/release-checklist.md`
 - Rollback playbook: `docs/runbooks/rollback-playbook.md`

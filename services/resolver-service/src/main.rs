@@ -145,6 +145,7 @@ const DID_JSON_MEDIA_TYPE: &str = "application/did+json";
 const DID_JSON_LD_MEDIA_TYPE: &str = "application/did+ld+json";
 const DID_LD_PROFILE_MEDIA_TYPE: &str = "application/ld+json";
 const DID_CORE_CONTEXT_V1: &str = "https://www.w3.org/ns/did/v1";
+const DEFAULT_MIGRATION_STAGE: &str = "full_cutover";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DidRepresentation {
@@ -157,6 +158,33 @@ impl DidRepresentation {
         match self {
             Self::Json => DID_JSON_MEDIA_TYPE,
             Self::JsonLd => DID_JSON_LD_MEDIA_TYPE,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MigrationRuntimeConfig {
+    stage: String,
+    legacy_write_compatibility_enabled: bool,
+    compatibility_window_end_utc: Option<String>,
+}
+
+impl MigrationRuntimeConfig {
+    fn from_env() -> Self {
+        Self {
+            stage: std::env::var("MIGRATION_STAGE")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| DEFAULT_MIGRATION_STAGE.to_string()),
+            legacy_write_compatibility_enabled: parse_bool_env(
+                "LEGACY_WRITE_COMPATIBILITY_ENABLED",
+                false,
+            ),
+            compatibility_window_end_utc: std::env::var("MIGRATION_COMPAT_WINDOW_END_UTC")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
         }
     }
 }
@@ -266,6 +294,7 @@ fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/v1/capabilities", get(capabilities))
         .route("/v1/dids", post(create_did))
         .route("/v1/dids/{did}", get(resolve_did).patch(update_did))
         .route("/v1/identifiers/{did}", get(resolve_did_envelope))
@@ -318,6 +347,9 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
 }
 
 async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let migration = MigrationRuntimeConfig::from_env();
+    let write_flow_mode = write_flow_mode(&state.backend, &migration).to_string();
+
     let payload = match &state.backend {
         ResolverBackend::InMemory(_) => json!({
             "status": "ready",
@@ -326,7 +358,11 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
             "rateLimitMaxRequests": state.rate_limiter.max_requests,
             "txIntentTtlSeconds": state.tx_intent_ttl_seconds,
             "txIntentSignerRateLimitWindowSeconds": state.tx_intent_signer_limiter.window_seconds,
-            "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests
+            "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests,
+            "migrationStage": migration.stage,
+            "legacyWriteCompatibilityEnabled": migration.legacy_write_compatibility_enabled,
+            "compatibilityWindowEndUtc": migration.compatibility_window_end_utc,
+            "writeFlowMode": write_flow_mode
         }),
         ResolverBackend::Runtime(engine) => {
             let finalized_block = engine
@@ -341,7 +377,11 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
                 "rateLimitMaxRequests": state.rate_limiter.max_requests,
                 "txIntentTtlSeconds": state.tx_intent_ttl_seconds,
                 "txIntentSignerRateLimitWindowSeconds": state.tx_intent_signer_limiter.window_seconds,
-                "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests
+                "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests,
+                "migrationStage": migration.stage,
+                "legacyWriteCompatibilityEnabled": migration.legacy_write_compatibility_enabled,
+                "compatibilityWindowEndUtc": migration.compatibility_window_end_utc,
+                "writeFlowMode": write_flow_mode
             })
         }
         ResolverBackend::Chain(engine) => {
@@ -357,12 +397,104 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
                 "rateLimitMaxRequests": state.rate_limiter.max_requests,
                 "txIntentTtlSeconds": state.tx_intent_ttl_seconds,
                 "txIntentSignerRateLimitWindowSeconds": state.tx_intent_signer_limiter.window_seconds,
-                "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests
+                "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests,
+                "migrationStage": migration.stage,
+                "legacyWriteCompatibilityEnabled": migration.legacy_write_compatibility_enabled,
+                "compatibilityWindowEndUtc": migration.compatibility_window_end_utc,
+                "writeFlowMode": write_flow_mode
             })
         }
     };
 
     Ok(Json(payload))
+}
+
+async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(resolver_capabilities_payload(
+        state.backend.as_str(),
+        backend_supports_direct_mutations(&state.backend),
+        &MigrationRuntimeConfig::from_env(),
+    ))
+}
+
+fn parse_bool_env(name: &str, default_value: bool) -> bool {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "y" | "on" => true,
+            "0" | "false" | "no" | "n" | "off" => false,
+            _ => default_value,
+        },
+        Err(_) => default_value,
+    }
+}
+
+fn backend_supports_direct_mutations(backend: &ResolverBackend) -> bool {
+    !matches!(backend, ResolverBackend::Chain(_))
+}
+
+fn write_flow_mode(backend: &ResolverBackend, migration: &MigrationRuntimeConfig) -> &'static str {
+    if matches!(backend, ResolverBackend::Chain(_)) {
+        "wallet_tx_intent_only"
+    } else if migration.legacy_write_compatibility_enabled {
+        "legacy_and_wallet_tx_intent"
+    } else {
+        "wallet_tx_intent_preferred"
+    }
+}
+
+fn resolver_capabilities_payload(
+    backend: &str,
+    direct_mutations_supported: bool,
+    migration: &MigrationRuntimeConfig,
+) -> serde_json::Value {
+    let tx_intent_endpoints = json!([
+        "/v1/tx-intents/dids",
+        "/v1/tx-intents/dids/{did}/update",
+        "/v1/tx-intents/dids/{did}/rotate-key",
+        "/v1/tx-intents/dids/{did}/deactivate",
+        "/v1/tx-intents/dids/{did}/recover"
+    ]);
+
+    let direct_mutation_endpoints = json!([
+        "/v1/dids",
+        "/v1/dids/{did}",
+        "/v1/dids/{did}/rotate-key",
+        "/v1/dids/{did}/deactivate",
+        "/v1/dids/{did}/recover"
+    ]);
+
+    let direct_mutation_endpoints_enabled =
+        direct_mutations_supported && migration.legacy_write_compatibility_enabled;
+
+    json!({
+        "backend": backend,
+        "capabilityVersion": "2026-02-16",
+        "writeFlow": {
+            "mode": if matches!(backend, "chain") {
+                "wallet_tx_intent_only"
+            } else if migration.legacy_write_compatibility_enabled {
+                "legacy_and_wallet_tx_intent"
+            } else {
+                "wallet_tx_intent_preferred"
+            },
+            "txIntentRequired": !direct_mutations_supported,
+            "txIntentEndpoints": tx_intent_endpoints,
+            "txStatusEndpoint": "/v1/tx-status/{extrinsicHash}",
+            "directMutationEndpoints": direct_mutation_endpoints,
+            "directMutationEndpointsEnabled": direct_mutation_endpoints_enabled
+        },
+        "migration": {
+            "stage": migration.stage,
+            "legacyWriteCompatibilityEnabled": migration.legacy_write_compatibility_enabled,
+            "compatibilityWindowEndUtc": migration.compatibility_window_end_utc
+        }
+    })
+}
+
+fn chain_mode_tx_intent_hint(endpoint: &str) -> String {
+    format!(
+        "chain mode requires wallet tx intents; use POST {endpoint} (discover via GET /v1/capabilities)"
+    )
 }
 
 async fn rate_limit_middleware(
@@ -417,9 +549,9 @@ async fn create_did(
         }
         ResolverBackend::Chain(engine) => {
             let _ = engine;
-            return Err(ApiError::BadRequest(
-                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids".to_string(),
-            ));
+            return Err(ApiError::BadRequest(chain_mode_tx_intent_hint(
+                "/v1/tx-intents/dids",
+            )));
         }
     };
 
@@ -904,8 +1036,8 @@ async fn update_did(
         }
         ResolverBackend::Chain(engine) => {
             let _ = engine;
-            return Err(ApiError::BadRequest(format!(
-                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids/{did}/update"
+            return Err(ApiError::BadRequest(chain_mode_tx_intent_hint(
+                "/v1/tx-intents/dids/{did}/update",
             )));
         }
     };
@@ -940,8 +1072,8 @@ async fn rotate_key(
         }
         ResolverBackend::Chain(engine) => {
             let _ = engine;
-            return Err(ApiError::BadRequest(format!(
-                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids/{did}/rotate-key"
+            return Err(ApiError::BadRequest(chain_mode_tx_intent_hint(
+                "/v1/tx-intents/dids/{did}/rotate-key",
             )));
         }
     };
@@ -976,8 +1108,8 @@ async fn deactivate_did(
         }
         ResolverBackend::Chain(engine) => {
             let _ = engine;
-            return Err(ApiError::BadRequest(format!(
-                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids/{did}/deactivate"
+            return Err(ApiError::BadRequest(chain_mode_tx_intent_hint(
+                "/v1/tx-intents/dids/{did}/deactivate",
             )));
         }
     };
@@ -1012,8 +1144,8 @@ async fn recover_did(
         }
         ResolverBackend::Chain(engine) => {
             let _ = engine;
-            return Err(ApiError::BadRequest(format!(
-                "chain mode requires wallet tx intents; use POST /v1/tx-intents/dids/{did}/recover"
+            return Err(ApiError::BadRequest(chain_mode_tx_intent_hint(
+                "/v1/tx-intents/dids/{did}/recover",
             )));
         }
     };
@@ -1560,6 +1692,69 @@ mod tests {
         let error = require_chain_backend(&backend).expect_err("non-chain backend should fail");
         let response = error.into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn chain_mode_tx_intent_hint_includes_capabilities_endpoint() {
+        let message = chain_mode_tx_intent_hint("/v1/tx-intents/dids");
+        assert!(message.contains("/v1/tx-intents/dids"));
+        assert!(message.contains("/v1/capabilities"));
+    }
+
+    #[test]
+    fn capabilities_payload_reports_wallet_tx_intent_mode_for_chain_backend() {
+        let migration = MigrationRuntimeConfig {
+            stage: "full_cutover".to_string(),
+            legacy_write_compatibility_enabled: false,
+            compatibility_window_end_utc: None,
+        };
+
+        let payload = resolver_capabilities_payload("chain", false, &migration);
+        assert_eq!(
+            payload["writeFlow"]["mode"],
+            json!("wallet_tx_intent_only")
+        );
+        assert_eq!(payload["writeFlow"]["txIntentRequired"], json!(true));
+        assert_eq!(
+            payload["writeFlow"]["directMutationEndpointsEnabled"],
+            json!(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn capabilities_endpoint_exposes_tx_intent_negotiation_contract() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
+            ),
+        };
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+
+        let response = client
+            .get(format!("{base_url}/v1/capabilities"))
+            .send()
+            .await
+            .expect("capabilities request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = response.json().await.expect("capabilities body");
+        assert_eq!(body["backend"], json!("inmemory"));
+        assert_eq!(
+            body["writeFlow"]["txStatusEndpoint"],
+            json!("/v1/tx-status/{extrinsicHash}")
+        );
+        assert_eq!(
+            body["writeFlow"]["txIntentEndpoints"][0],
+            json!("/v1/tx-intents/dids")
+        );
+        assert_eq!(body["migration"]["stage"], json!(DEFAULT_MIGRATION_STAGE));
+
+        handle.abort();
     }
 
     #[test]

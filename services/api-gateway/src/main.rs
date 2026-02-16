@@ -56,6 +56,7 @@ const DEFAULT_ABUSE_CLEANUP_INTERVAL_SECONDS: i64 = 30;
 const MAX_ABUSE_WINDOW_SECONDS: i64 = 3_600;
 const MAX_ABUSE_MAX_REQUESTS: u32 = 100_000;
 const MAX_ABUSE_CLEANUP_INTERVAL_SECONDS: i64 = 3_600;
+const DEFAULT_MIGRATION_STAGE: &str = "full_cutover";
 
 #[derive(Clone, Copy, Debug)]
 enum AbuseProfile {
@@ -747,6 +748,7 @@ fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/v1/capabilities", get(proxy_capabilities))
         .route("/v1/dids/{did}", get(proxy_resolve_did))
         .route("/v1/identifiers/{did}", get(proxy_resolve_identifier))
         .route("/v1/dereference", get(proxy_dereference))
@@ -826,8 +828,78 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
         "abuseBurstMaxRequests": state.abuse_limiter.policy.burst_max_requests,
         "abuseSustainedWindowSeconds": state.abuse_limiter.policy.sustained_window_seconds,
         "abuseSustainedMaxRequests": state.abuse_limiter.policy.sustained_max_requests,
-        "abuseCounterCount": abuse_counter_count
+        "abuseCounterCount": abuse_counter_count,
+        "migrationStage": migration_stage(),
+        "legacyWriteCompatibilityEnabled": parse_bool_env("LEGACY_WRITE_COMPATIBILITY_ENABLED", false),
+        "compatibilityWindowEndUtc": migration_compatibility_window_end_utc()
     })))
+}
+
+async fn proxy_capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_capabilities", &headers, None, None)
+        .await?;
+
+    let endpoint = format!("{}/v1/capabilities", state.resolver_base_url);
+    let response = send_with_retry(&state, "resolver", || state.http.get(&endpoint)).await?;
+    if !response.status().is_success() {
+        return Err(ApiError::Upstream(format!(
+            "resolver capabilities request failed with status {}",
+            response.status()
+        )));
+    }
+
+    let resolver_payload: Value = response
+        .json()
+        .await
+        .map_err(|error| {
+            ApiError::Upstream(format!("invalid resolver capabilities payload: {error}"))
+        })?;
+
+    Ok(Json(gateway_capabilities_payload(resolver_payload)))
+}
+
+fn parse_bool_env(name: &str, default_value: bool) -> bool {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "y" | "on" => true,
+            "0" | "false" | "no" | "n" | "off" => false,
+            _ => default_value,
+        },
+        Err(_) => default_value,
+    }
+}
+
+fn migration_stage() -> String {
+    std::env::var("MIGRATION_STAGE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_MIGRATION_STAGE.to_string())
+}
+
+fn migration_compatibility_window_end_utc() -> Option<String> {
+    std::env::var("MIGRATION_COMPAT_WINDOW_END_UTC")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn gateway_capabilities_payload(resolver_payload: Value) -> Value {
+    json!({
+        "capabilityVersion": "2026-02-16",
+        "resolver": resolver_payload,
+        "gateway": {
+            "migrationStage": migration_stage(),
+            "legacyWriteCompatibilityEnabled": parse_bool_env("LEGACY_WRITE_COMPATIBILITY_ENABLED", false),
+            "compatibilityWindowEndUtc": migration_compatibility_window_end_utc(),
+            "capabilitiesEndpoint": "/v1/capabilities"
+        }
+    })
 }
 
 async fn proxy_resolve_did(
@@ -1564,6 +1636,74 @@ mod tests {
         assert_eq!(
             dereference_response["contentStream"]["id"],
             json!(format!("{did}#key-1"))
+        );
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[test]
+    fn gateway_capabilities_payload_wraps_resolver_contract() {
+        let resolver_payload = json!({
+            "backend": "chain",
+            "writeFlow": {
+                "mode": "wallet_tx_intent_only"
+            }
+        });
+
+        let payload = gateway_capabilities_payload(resolver_payload);
+        assert_eq!(payload["capabilityVersion"], json!("2026-02-16"));
+        assert_eq!(payload["resolver"]["backend"], json!("chain"));
+        assert_eq!(
+            payload["gateway"]["capabilitiesEndpoint"],
+            json!("/v1/capabilities")
+        );
+        assert_eq!(
+            payload["gateway"]["migrationStage"],
+            json!(DEFAULT_MIGRATION_STAGE)
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_proxies_capabilities_with_gateway_migration_metadata() {
+        let resolver_app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/v1/capabilities",
+                get(|| async {
+                    Json(json!({
+                        "backend": "chain",
+                        "writeFlow": {
+                            "mode": "wallet_tx_intent_only",
+                            "txIntentRequired": true
+                        }
+                    }))
+                }),
+            );
+        let (resolver_url, resolver_handle) = spawn_server(resolver_app).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
+        let client = Client::new();
+
+        let response = client
+            .get(format!("{gateway_url}/v1/capabilities"))
+            .send()
+            .await
+            .expect("capabilities request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.expect("capabilities response json");
+        assert_eq!(body["resolver"]["backend"], json!("chain"));
+        assert_eq!(
+            body["resolver"]["writeFlow"]["txIntentRequired"],
+            json!(true)
+        );
+        assert_eq!(
+            body["gateway"]["capabilitiesEndpoint"],
+            json!("/v1/capabilities")
         );
 
         gateway_handle.abort();

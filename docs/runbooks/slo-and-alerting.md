@@ -74,6 +74,13 @@ Alert thresholds:
 - `ReplayDenialsSpike`: replay denials > `2 req/s` over 5m (`severity=warn`).
 - `AbuseRejectionsSpike`: abuse-control rejects > `5 req/s` over 5m (`severity=warn`).
 
+BYOI migration-specific thresholds:
+
+- `WalletWriteSuccessLow`: finalized wallet-signed tx ratio < `99%` for 10m (`severity=warn`) and < `98%` (`severity=page`).
+- `UnauthorizedSignerSpike`: unauthorized signer rejection rate > 3x 24h baseline for 10m (`severity=warn`).
+- `NonceConflictSpike`: nonce conflict rate > 2x 24h baseline for 10m (`severity=warn`).
+- `AuthConversionDrop`: challenge->token conversion drop > 2% versus 24h baseline (`severity=warn`).
+
 ## On-Call Response
 
 1. `severity=page`:

@@ -29,6 +29,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Enforce BYOI signer decommission guard
+        run: |
+          chmod +x scripts/interop/assert_no_server_signer.sh
+          ./scripts/interop/assert_no_server_signer.sh
+
       - name: Test
         run: cargo test --workspace --locked
 

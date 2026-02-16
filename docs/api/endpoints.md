@@ -4,6 +4,7 @@
 
 - `GET /healthz`
 - `GET /readyz`
+- `GET /v1/capabilities`
 - `POST /v1/dids`
 - `GET /v1/dids/{did}`
 - `GET /v1/dids/{did}?atBlock={n}` (runtime or chain backend)
@@ -28,6 +29,11 @@ Resolver backend mode:
 - `RESOLVER_BACKEND=chain` (uses `did-chain-client` event replay + typed storage reads)
   - required env: `CHAIN_WS_URL` (default `ws://127.0.0.1:9944`)
 
+Migration and capability negotiation env vars:
+- `MIGRATION_STAGE` (default `full_cutover`)
+- `LEGACY_WRITE_COMPATIBILITY_ENABLED` (default `false`)
+- `MIGRATION_COMPAT_WINDOW_END_UTC` (optional RFC3339 timestamp string)
+
 Backward-compatible DID model additions in `v1`:
 - `POST /v1/dids` accepts optional fields:
   - `controllers`
@@ -48,6 +54,40 @@ Chain mode write behavior:
 - `POST /v1/dids`, `PATCH /v1/dids/{did}`, `POST /rotate-key`, `POST /deactivate`, and `POST /recover` are blocked in `RESOLVER_BACKEND=chain`.
 - Those routes return `400` and instruct callers to use tx-intent endpoints.
 - Wallet clients must request a tx intent, sign/submit the extrinsic, then poll tx status.
+
+Capability negotiation contract (`GET /v1/capabilities`):
+
+```json
+{
+  "backend": "chain",
+  "capabilityVersion": "2026-02-16",
+  "writeFlow": {
+    "mode": "wallet_tx_intent_only",
+    "txIntentRequired": true,
+    "txIntentEndpoints": [
+      "/v1/tx-intents/dids",
+      "/v1/tx-intents/dids/{did}/update",
+      "/v1/tx-intents/dids/{did}/rotate-key",
+      "/v1/tx-intents/dids/{did}/deactivate",
+      "/v1/tx-intents/dids/{did}/recover"
+    ],
+    "txStatusEndpoint": "/v1/tx-status/{extrinsicHash}",
+    "directMutationEndpoints": [
+      "/v1/dids",
+      "/v1/dids/{did}",
+      "/v1/dids/{did}/rotate-key",
+      "/v1/dids/{did}/deactivate",
+      "/v1/dids/{did}/recover"
+    ],
+    "directMutationEndpointsEnabled": false
+  },
+  "migration": {
+    "stage": "full_cutover",
+    "legacyWriteCompatibilityEnabled": false,
+    "compatibilityWindowEndUtc": null
+  }
+}
+```
 
 Tx-intent response contract (`POST /v1/tx-intents/...`):
 
@@ -279,6 +319,7 @@ Finality-gated OIDC behavior:
 
 - `GET /healthz`
 - `GET /readyz`
+- `GET /v1/capabilities`
 - `GET /v1/dids/{did}`
 - `GET /v1/identifiers/{did}`
 - `GET /v1/dereference?didUrl={did-url}`
@@ -298,6 +339,26 @@ Finality-gated OIDC behavior:
 - `GET /v1/vc/status/{credential_id}`
 - `POST /graphql`
 - `GET /graphql/playground`
+
+Gateway capability negotiation contract (`GET /v1/capabilities`):
+
+```json
+{
+  "capabilityVersion": "2026-02-16",
+  "resolver": {
+    "backend": "chain",
+    "writeFlow": {
+      "mode": "wallet_tx_intent_only"
+    }
+  },
+  "gateway": {
+    "migrationStage": "full_cutover",
+    "legacyWriteCompatibilityEnabled": false,
+    "compatibilityWindowEndUtc": null,
+    "capabilitiesEndpoint": "/v1/capabilities"
+  }
+}
+```
 
 ### DID Resolution Envelope Contract (`#21`)
 
