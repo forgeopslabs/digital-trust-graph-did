@@ -34,12 +34,18 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] BYOI cutover guard passes (`./scripts/interop/assert_no_server_signer.sh`).
 - [ ] Migration plan reviewed (`docs/runbooks/byoi-cutover-and-migration.md`).
 
+4. Go-live sign-off gate
+- [ ] Release sign-off file created from `docs/releases/go-live-signoff.template.json`.
+- [ ] Sign-off file stored under `docs/releases/evidence/<release-id>/go-live-signoff.json`.
+- [ ] Checklist validator passes: `./scripts/release/validate_go_live_signoff.sh docs/releases/evidence/<release-id>/go-live-signoff.json`.
+- [ ] Rehearsal runbook followed: `docs/runbooks/go-live-cutover-rehearsal.md`.
+
 ## Release Execution
 
 1. Tag and artifacts
 - [ ] Create release tag and changelog entry.
 - [ ] Publish artifact references and commit SHA.
-- [ ] Trigger `.github/workflows/release-promotion.yml` with release image tag.
+- [ ] Trigger `.github/workflows/release-promotion.yml` with release image tag and `go_live_signoff_path`.
 - [ ] Promotion approvals configured for `staging`, `preprod`, and `production`.
 
 2. Service rollout order

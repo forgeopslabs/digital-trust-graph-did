@@ -1,0 +1,76 @@
+{
+  "schemaVersion": "1.0.0",
+  "release": {
+    "id": "2026-02-16-rc1",
+    "imageTag": "v0.0.0-rc1",
+    "commitSha": "0000000000000000000000000000000000000000",
+    "preparedAtUtc": "2026-02-16T00:00:00Z",
+    "preparedBy": "release-manager@example.com"
+  },
+  "owners": {
+    "releaseManager": {
+      "name": "",
+      "status": "pending",
+      "signedAtUtc": ""
+    },
+    "security": {
+      "name": "",
+      "status": "pending",
+      "signedAtUtc": ""
+    },
+    "sre": {
+      "name": "",
+      "status": "pending",
+      "signedAtUtc": ""
+    },
+    "product": {
+      "name": "",
+      "status": "pending",
+      "signedAtUtc": ""
+    }
+  },
+  "rehearsal": {
+    "executed": false,
+    "executedAtUtc": "",
+    "workflowRunUrl": "",
+    "stagingDeployment": "red",
+    "preprodDeployment": "red",
+    "rollbackSimulation": "red",
+    "notes": ""
+  },
+  "smokeChecks": {
+    "resolverReadyz": "red",
+    "oidcReadyz": "red",
+    "vcReadyz": "red",
+    "gatewayReadyz": "red",
+    "didResolve": "red",
+    "didAuth": "red",
+    "tokenExchange": "red",
+    "vcIssueVerifyRevoke": "red"
+  },
+  "ciGates": {
+    "rustQuality": "red",
+    "securityRegression": "red",
+    "didMethodContract": "red",
+    "typescriptSdkCheck": "red",
+    "polkadotChainE2E": "red",
+    "byoiSignerDecommissionGuard": "red"
+  },
+  "blockingCriteria": [
+    "Any non-green CI gate",
+    "Any non-green smoke check",
+    "Rollback rehearsal not executed successfully",
+    "Any required owner sign-off missing"
+  ],
+  "escalation": {
+    "primaryOnCall": "",
+    "secondaryOnCall": "",
+    "securityOnCall": "",
+    "slackChannel": "#release-war-room",
+    "incidentRunbook": "docs/runbooks/security-incident-response.md"
+  },
+  "evidence": {
+    "folder": "docs/releases/evidence/2026-02-16-rc1",
+    "artifacts": []
+  }
+}

@@ -121,6 +121,19 @@ jobs:
       - name: Build SDK
         run: pnpm --dir sdk/typescript run build
 
+  release-gate-tooling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate go-live signoff test suite
+        run: |
+          chmod +x scripts/release/validate_go_live_signoff.sh
+          chmod +x scripts/release/tests/validate_go_live_signoff_test.sh
+          ./scripts/release/tests/validate_go_live_signoff_test.sh
+
   polkadot-chain-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 120
