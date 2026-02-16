@@ -52,6 +52,9 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Emergency key compromise playbook reviewed (`docs/runbooks/emergency-key-compromise-response.md`).
 - [ ] Latest secret rotation/emergency drill artifact from `.github/workflows/secret-rotation-drill.yml` is attached.
 - [ ] Data governance policies reviewed (`docs/governance/data-classification-and-retention.md` and `docs/runbooks/data-deletion-and-legal-hold.md`).
+- [ ] Compliance evidence index refreshed for audit window (`docs/compliance/evidence-index.latest.json`).
+- [ ] Quarterly access/change review record present with approvals (`docs/compliance/reviews/`).
+- [ ] Residual control gaps tracked with owner and due date (`docs/compliance/control-gaps-tracker.2026Q1.json`).
 
 4. Go-live sign-off gate
 - [ ] Release sign-off file created from `docs/releases/go-live-signoff.template.json`.

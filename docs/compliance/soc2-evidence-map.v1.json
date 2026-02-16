@@ -1,0 +1,145 @@
+{
+  "framework": "SOC2",
+  "version": "1.0.0",
+  "controls": [
+    {
+      "id": "CC6.1",
+      "objective": "Logical access is reviewed and approved.",
+      "owner": "platform-security",
+      "requiredEvidence": [
+        {
+          "id": "quarterly_access_change_review",
+          "type": "file",
+          "path": "docs/compliance/reviews/2026Q1-access-change-review.md",
+          "capturedAt": "2026-02-16T08:00:00Z",
+          "description": "Quarterly access and change-management review with approver sign-off."
+        },
+        {
+          "id": "release_promotion_approvals",
+          "type": "workflow_run",
+          "workflowFile": "release-promotion.yml",
+          "description": "Environment approval chain evidence from release promotions."
+        }
+      ]
+    },
+    {
+      "id": "CC6.6",
+      "objective": "Changes are approved and traceable.",
+      "owner": "platform-engineering",
+      "requiredEvidence": [
+        {
+          "id": "ci_quality_gate",
+          "type": "workflow_run",
+          "workflowFile": "ci.yml",
+          "description": "Branch protection and CI quality gate execution."
+        },
+        {
+          "id": "release_checklist",
+          "type": "file",
+          "path": "docs/runbooks/release-checklist.md",
+          "capturedAt": "2026-02-16T09:00:00Z",
+          "description": "Release governance checklist with approval requirements."
+        }
+      ]
+    },
+    {
+      "id": "CC7.2",
+      "objective": "Vulnerabilities and security posture are continuously monitored.",
+      "owner": "security-team",
+      "requiredEvidence": [
+        {
+          "id": "security_supply_chain_scan",
+          "type": "workflow_run",
+          "workflowFile": "security-supply-chain.yml",
+          "description": "Scheduled SCA and SBOM workflow evidence."
+        },
+        {
+          "id": "pentest_tracker",
+          "type": "file",
+          "path": "docs/security/pentest-remediation-tracker.2026Q1.json",
+          "capturedAt": "2026-02-14T10:00:00Z",
+          "description": "External penetration test findings and remediation tracker."
+        }
+      ]
+    },
+    {
+      "id": "CC7.3",
+      "objective": "Incident response and recovery readiness are exercised.",
+      "owner": "sre-oncall",
+      "requiredEvidence": [
+        {
+          "id": "dr_restore_drill",
+          "type": "workflow_run",
+          "workflowFile": "dr-restore-drill.yml",
+          "description": "Disaster recovery restore drill workflow execution."
+        },
+        {
+          "id": "incident_tabletop",
+          "type": "file",
+          "path": "docs/runbooks/incident-tabletop-2026Q1.md",
+          "capturedAt": "2026-02-14T09:30:00Z",
+          "description": "Quarterly incident tabletop evidence."
+        }
+      ]
+    },
+    {
+      "id": "CC8.1",
+      "objective": "Change control evidence demonstrates reliable deployment quality.",
+      "owner": "platform-engineering",
+      "requiredEvidence": [
+        {
+          "id": "reliability_gate_runs",
+          "type": "workflow_run",
+          "workflowFile": "reliability-gates.yml",
+          "description": "Soak/chaos/regression/canary gates recorded for release readiness."
+        },
+        {
+          "id": "interop_compatibility",
+          "type": "workflow_run",
+          "workflowFile": "w3c-interop-compatibility.yml",
+          "description": "Compatibility report pipeline with external RP/wallet matrix outcomes."
+        }
+      ]
+    },
+    {
+      "id": "CC8.2",
+      "objective": "Secure build pipeline controls are enforced and auditable.",
+      "owner": "security-team",
+      "requiredEvidence": [
+        {
+          "id": "secret_rotation_drill",
+          "type": "workflow_run",
+          "workflowFile": "secret-rotation-drill.yml",
+          "description": "Secret lifecycle drill outputs with audit log coverage checks."
+        },
+        {
+          "id": "secret_audit_log_sample",
+          "type": "file",
+          "path": "docs/security/audit-log-samples/secret-audit-log.sample.json",
+          "capturedAt": "2026-02-14T11:00:00Z",
+          "description": "Audit-log coverage sample for secret management controls."
+        }
+      ]
+    },
+    {
+      "id": "A1.2",
+      "objective": "Availability controls include tested restoration procedures.",
+      "owner": "sre-oncall",
+      "requiredEvidence": [
+        {
+          "id": "backup_dr_runbook",
+          "type": "file",
+          "path": "docs/runbooks/backup-and-disaster-recovery.md",
+          "capturedAt": "2026-02-14T12:00:00Z",
+          "description": "Backup and DR operating procedures."
+        },
+        {
+          "id": "dr_restore_workflow",
+          "type": "workflow_run",
+          "workflowFile": "dr-restore-drill.yml",
+          "description": "Latest successful restore drill workflow execution."
+        }
+      ]
+    }
+  ]
+}

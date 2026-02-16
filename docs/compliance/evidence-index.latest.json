@@ -1,0 +1,211 @@
+{
+  "framework": "SOC2",
+  "version": "1.0.0",
+  "generatedAt": "2026-02-16T16:29:35Z",
+  "auditWindow": {
+    "start": "2026-01-01",
+    "end": "2026-03-31"
+  },
+  "sourceMap": "docs/compliance/soc2-evidence-map.v1.json",
+  "overallStatus": "pass",
+  "controls": [
+    {
+      "id": "CC6.1",
+      "objective": "Logical access is reviewed and approved.",
+      "owner": "platform-security",
+      "status": "pass",
+      "evidence": [
+        {
+          "id": "quarterly_access_change_review",
+          "type": "file",
+          "description": "Quarterly access and change-management review with approver sign-off.",
+          "source": "docs/compliance/reviews/2026Q1-access-change-review.md",
+          "capturedAt": "2026-02-16T08:00:00Z",
+          "status": "pass",
+          "reason": ""
+        },
+        {
+          "id": "release_promotion_approvals",
+          "type": "workflow_run",
+          "description": "Environment approval chain evidence from release promotions.",
+          "source": "release-promotion.yml",
+          "sourceUrl": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120001",
+          "capturedAt": "2026-02-15T12:10:00Z",
+          "conclusion": "success",
+          "status": "pass",
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "id": "CC6.6",
+      "objective": "Changes are approved and traceable.",
+      "owner": "platform-engineering",
+      "status": "pass",
+      "evidence": [
+        {
+          "id": "ci_quality_gate",
+          "type": "workflow_run",
+          "description": "Branch protection and CI quality gate execution.",
+          "source": "ci.yml",
+          "sourceUrl": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120002",
+          "capturedAt": "2026-02-16T09:15:00Z",
+          "conclusion": "success",
+          "status": "pass",
+          "reason": ""
+        },
+        {
+          "id": "release_checklist",
+          "type": "file",
+          "description": "Release governance checklist with approval requirements.",
+          "source": "docs/runbooks/release-checklist.md",
+          "capturedAt": "2026-02-16T09:00:00Z",
+          "status": "pass",
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "id": "CC7.2",
+      "objective": "Vulnerabilities and security posture are continuously monitored.",
+      "owner": "security-team",
+      "status": "pass",
+      "evidence": [
+        {
+          "id": "security_supply_chain_scan",
+          "type": "workflow_run",
+          "description": "Scheduled SCA and SBOM workflow evidence.",
+          "source": "security-supply-chain.yml",
+          "sourceUrl": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120003",
+          "capturedAt": "2026-02-14T08:40:00Z",
+          "conclusion": "success",
+          "status": "pass",
+          "reason": ""
+        },
+        {
+          "id": "pentest_tracker",
+          "type": "file",
+          "description": "External penetration test findings and remediation tracker.",
+          "source": "docs/security/pentest-remediation-tracker.2026Q1.json",
+          "capturedAt": "2026-02-14T10:00:00Z",
+          "status": "pass",
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "id": "CC7.3",
+      "objective": "Incident response and recovery readiness are exercised.",
+      "owner": "sre-oncall",
+      "status": "pass",
+      "evidence": [
+        {
+          "id": "dr_restore_drill",
+          "type": "workflow_run",
+          "description": "Disaster recovery restore drill workflow execution.",
+          "source": "dr-restore-drill.yml",
+          "sourceUrl": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120004",
+          "capturedAt": "2026-02-10T04:05:00Z",
+          "conclusion": "success",
+          "status": "pass",
+          "reason": ""
+        },
+        {
+          "id": "incident_tabletop",
+          "type": "file",
+          "description": "Quarterly incident tabletop evidence.",
+          "source": "docs/runbooks/incident-tabletop-2026Q1.md",
+          "capturedAt": "2026-02-14T09:30:00Z",
+          "status": "pass",
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "id": "CC8.1",
+      "objective": "Change control evidence demonstrates reliable deployment quality.",
+      "owner": "platform-engineering",
+      "status": "pass",
+      "evidence": [
+        {
+          "id": "reliability_gate_runs",
+          "type": "workflow_run",
+          "description": "Soak/chaos/regression/canary gates recorded for release readiness.",
+          "source": "reliability-gates.yml",
+          "sourceUrl": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120005",
+          "capturedAt": "2026-02-16T03:00:00Z",
+          "conclusion": "success",
+          "status": "pass",
+          "reason": ""
+        },
+        {
+          "id": "interop_compatibility",
+          "type": "workflow_run",
+          "description": "Compatibility report pipeline with external RP/wallet matrix outcomes.",
+          "source": "w3c-interop-compatibility.yml",
+          "sourceUrl": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120006",
+          "capturedAt": "2026-02-13T01:00:00Z",
+          "conclusion": "success",
+          "status": "pass",
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "id": "CC8.2",
+      "objective": "Secure build pipeline controls are enforced and auditable.",
+      "owner": "security-team",
+      "status": "pass",
+      "evidence": [
+        {
+          "id": "secret_rotation_drill",
+          "type": "workflow_run",
+          "description": "Secret lifecycle drill outputs with audit log coverage checks.",
+          "source": "secret-rotation-drill.yml",
+          "sourceUrl": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120007",
+          "capturedAt": "2026-02-01T06:00:00Z",
+          "conclusion": "success",
+          "status": "pass",
+          "reason": ""
+        },
+        {
+          "id": "secret_audit_log_sample",
+          "type": "file",
+          "description": "Audit-log coverage sample for secret management controls.",
+          "source": "docs/security/audit-log-samples/secret-audit-log.sample.json",
+          "capturedAt": "2026-02-14T11:00:00Z",
+          "status": "pass",
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "id": "A1.2",
+      "objective": "Availability controls include tested restoration procedures.",
+      "owner": "sre-oncall",
+      "status": "pass",
+      "evidence": [
+        {
+          "id": "backup_dr_runbook",
+          "type": "file",
+          "description": "Backup and DR operating procedures.",
+          "source": "docs/runbooks/backup-and-disaster-recovery.md",
+          "capturedAt": "2026-02-14T12:00:00Z",
+          "status": "pass",
+          "reason": ""
+        },
+        {
+          "id": "dr_restore_workflow",
+          "type": "workflow_run",
+          "description": "Latest successful restore drill workflow execution.",
+          "source": "dr-restore-drill.yml",
+          "sourceUrl": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120004",
+          "capturedAt": "2026-02-10T04:05:00Z",
+          "conclusion": "success",
+          "status": "pass",
+          "reason": ""
+        }
+      ]
+    }
+  ]
+}

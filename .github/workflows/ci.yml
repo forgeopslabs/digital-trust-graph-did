@@ -230,6 +230,26 @@ jobs:
           ./scripts/reliability/tests/validate_release_reliability_gate_test.sh
           ./scripts/reliability/tests/validate_reliability_governance_test.sh
 
+  compliance-evidence-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate compliance evidence automation and package
+        run: |
+          chmod +x scripts/compliance/generate_evidence_index.sh
+          chmod +x scripts/compliance/validate_evidence_package.sh
+          chmod +x scripts/compliance/tests/generate_evidence_index_test.sh
+          chmod +x scripts/compliance/tests/validate_evidence_package_test.sh
+          ./scripts/compliance/tests/generate_evidence_index_test.sh
+          ./scripts/compliance/tests/validate_evidence_package_test.sh
+          ./scripts/compliance/validate_evidence_package.sh \
+            docs/compliance/evidence-index.latest.json \
+            docs/compliance/control-gaps-tracker.2026Q1.json \
+            docs/compliance/reviews/2026Q1-access-change-review.md
+
   security-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 30

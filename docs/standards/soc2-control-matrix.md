@@ -13,6 +13,15 @@ This matrix maps implemented controls to SOC2 Trust Services Criteria (security-
 | CC8.2 | Secure build pipeline | SBOM generation + provenance attestation | `artifacts/security/sbom.spdx.json` + attest artifact |
 | A1.2 (availability) | Recovery capability validated | scheduled restore drill workflow | `dr-restore-drill-artifacts` |
 
+Evidence package sources:
+
+- Control map: `docs/compliance/soc2-evidence-map.v1.json`
+- Latest index: `docs/compliance/evidence-index.latest.json`
+- Latest summary: `docs/compliance/evidence-index.latest.md`
+
 ## Gap Tracking
 
-Document open control gaps with owner and target date in milestone issues.
+Document open control gaps with owner and target date in:
+
+- `docs/compliance/control-gaps-tracker.2026Q1.json`
+- linked remediation issues for each open control gap

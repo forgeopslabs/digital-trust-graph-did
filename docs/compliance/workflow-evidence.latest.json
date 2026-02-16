@@ -1,0 +1,54 @@
+{
+  "generatedAt": "2026-02-16T10:00:00Z",
+  "workflows": [
+    {
+      "workflowFile": "release-promotion.yml",
+      "runId": 120001,
+      "conclusion": "success",
+      "createdAt": "2026-02-15T12:10:00Z",
+      "url": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120001"
+    },
+    {
+      "workflowFile": "ci.yml",
+      "runId": 120002,
+      "conclusion": "success",
+      "createdAt": "2026-02-16T09:15:00Z",
+      "url": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120002"
+    },
+    {
+      "workflowFile": "security-supply-chain.yml",
+      "runId": 120003,
+      "conclusion": "success",
+      "createdAt": "2026-02-14T08:40:00Z",
+      "url": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120003"
+    },
+    {
+      "workflowFile": "dr-restore-drill.yml",
+      "runId": 120004,
+      "conclusion": "success",
+      "createdAt": "2026-02-10T04:05:00Z",
+      "url": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120004"
+    },
+    {
+      "workflowFile": "reliability-gates.yml",
+      "runId": 120005,
+      "conclusion": "success",
+      "createdAt": "2026-02-16T03:00:00Z",
+      "url": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120005"
+    },
+    {
+      "workflowFile": "w3c-interop-compatibility.yml",
+      "runId": 120006,
+      "conclusion": "success",
+      "createdAt": "2026-02-13T01:00:00Z",
+      "url": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120006"
+    },
+    {
+      "workflowFile": "secret-rotation-drill.yml",
+      "runId": 120007,
+      "conclusion": "success",
+      "createdAt": "2026-02-01T06:00:00Z",
+      "url": "https://github.com/keaz/digital-trust-graph-did/actions/runs/120007"
+    }
+  ]
+}

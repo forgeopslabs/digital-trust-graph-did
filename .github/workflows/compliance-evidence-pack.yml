@@ -1,0 +1,58 @@
+name: Compliance Evidence Pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      audit_period_start:
+        description: Audit period start date (YYYY-MM-DD)
+        required: false
+        default: "2026-01-01"
+        type: string
+      audit_period_end:
+        description: Audit period end date (YYYY-MM-DD)
+        required: false
+        default: "2026-03-31"
+        type: string
+  schedule:
+    - cron: "0 7 1 */3 *"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  generate-evidence-pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AUDIT_PERIOD_START: ${{ github.event.inputs.audit_period_start || '2026-01-01' }}
+      AUDIT_PERIOD_END: ${{ github.event.inputs.audit_period_end || '2026-03-31' }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate compliance evidence index
+        run: |
+          chmod +x scripts/compliance/generate_evidence_index.sh
+          mkdir -p artifacts/compliance
+          ./scripts/compliance/generate_evidence_index.sh \
+            docs/compliance/soc2-evidence-map.v1.json \
+            artifacts/compliance/evidence-index-${AUDIT_PERIOD_START}_${AUDIT_PERIOD_END}.json \
+            artifacts/compliance/evidence-index-${AUDIT_PERIOD_START}_${AUDIT_PERIOD_END}.md
+
+      - name: Validate compliance package completeness
+        run: |
+          chmod +x scripts/compliance/validate_evidence_package.sh
+          ./scripts/compliance/validate_evidence_package.sh \
+            artifacts/compliance/evidence-index-${AUDIT_PERIOD_START}_${AUDIT_PERIOD_END}.json \
+            docs/compliance/control-gaps-tracker.2026Q1.json \
+            docs/compliance/reviews/2026Q1-access-change-review.md
+
+      - name: Upload evidence pack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: compliance-evidence-pack-${{ env.AUDIT_PERIOD_START }}-${{ env.AUDIT_PERIOD_END }}
+          path: artifacts/compliance
+          retention-days: 365

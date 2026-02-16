@@ -31,6 +31,7 @@ Additional checks:
 - load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
 - reliability qualification workflow (`.github/workflows/reliability-gates.yml`) runs staged soak/chaos/regression/canary checks every 12h with 30-day artifact retention and auto-opens remediation issues when a scheduled/dispatch run fails.
 - weekly reliability report workflow (`.github/workflows/reliability-weekly-report.yml`) publishes trend + open-regression evidence with retained artifacts.
+- compliance evidence workflow (`.github/workflows/compliance-evidence-pack.yml`) generates quarterly SOC2 evidence pack artifacts with 365-day retention.
 - DR restore drill workflow (`.github/workflows/dr-restore-drill.yml`) provides weekly recovery evidence.
 - Secret rotation/emergency drill workflow (`.github/workflows/secret-rotation-drill.yml`) provides monthly key lifecycle evidence.
 - supply-chain workflow (`.github/workflows/security-supply-chain.yml`) provides SCA, SBOM, and attestation artifacts.
@@ -53,6 +54,7 @@ Configure these checks as required status checks on `main`/`master`:
 - `pentest-remediation-policy`
 - `data-governance-policy`
 - `reliability-governance-policy`
+- `compliance-evidence-policy`
 - `typescript-sdk-check`
 - `polkadot-chain-e2e`
 

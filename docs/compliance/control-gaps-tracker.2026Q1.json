@@ -1,0 +1,15 @@
+{
+  "auditPeriod": "2026-Q1",
+  "generatedAt": "2026-02-16T10:30:00Z",
+  "items": [
+    {
+      "id": "gap-2026q1-pkce-strict-rp",
+      "controlId": "CC8.1",
+      "description": "Strict external RP PKCE (S256) interoperability is not yet available.",
+      "owner": "auth-team",
+      "dueDate": "2026-04-30",
+      "status": "open",
+      "trackingIssue": "#72"
+    }
+  ]
+}
