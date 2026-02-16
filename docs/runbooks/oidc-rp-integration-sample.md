@@ -2,6 +2,15 @@
 
 This runbook demonstrates a full relying-party code flow backed by DID proof verification.
 
+## Dual-Stack Migration Scope
+
+During migration, both flow families remain supported:
+
+- Legacy DID-auth flow (`/authorize`, `/did/challenge`, `/did/verify`, `/token`)
+- OIDC4VP + OIDC4VCI flow (`/oidc4vp/*`, `/oidc4vci/*`, `/token` pre-authorized grant)
+
+Use OIDC4VP/OIDC4VCI as the primary path for new integrations, and keep legacy DID-auth only for backward compatibility windows.
+
 ## Prerequisites
 
 ### Local Service Startup (recommended for auth flow verification)
@@ -40,6 +49,21 @@ curl -sS http://127.0.0.1:8081/readyz | jq .
 curl -sS http://127.0.0.1:8082/readyz | jq .
 curl -sS http://127.0.0.1:8080/readyz | jq .
 ```
+
+### Optional Browser Sample (RP + Wallet Emulator)
+
+To execute both OIDC4VP/OIDC4VCI and legacy DID-auth from a local UI:
+
+```bash
+pnpm --dir apps/sample-rp-wallet start
+```
+
+Open `http://127.0.0.1:3000` and run:
+- `Setup DID`
+- `OIDC4VP + OIDC4VCI` (primary)
+- `Legacy DID-auth` (compatibility check)
+
+Detailed sample runbook: `docs/runbooks/sample-rp-wallet-app.md`.
 
 Chain-mode note:
 - If you run resolver in chain mode (`RESOLVER_BACKEND=chain`), ensure a healthy local chain backend and advancing finalized head before running `/challenge`.
@@ -291,6 +315,22 @@ Expected:
 - `anchor.anchorId == <credential jti>`
 - `anchor.owner == <subject did>`
 - `anchor.contentHashHex` matches SHA-256 of credential compact JWT bytes
+
+### OIDC4 Artifact Validation Checklist
+
+Treat the flow as successful only when all checks pass:
+
+- OIDC4VP:
+  - request-object response contains `requestObjectId` and `transactionId`.
+  - request-object validation returns `valid: true`.
+  - direct-post response returns `accepted: true`.
+- OIDC4VCI:
+  - credential-offer response contains `offerId` and `preAuthorizedCode`.
+  - pre-authorized token exchange returns `accessToken` and `cNonce`.
+  - credential issuance returns compact JWT in `credential`.
+- Anchoring:
+  - extracted credential `jti` resolves at `/v1/anchors/{jti}`.
+  - anchor `owner` equals subject DID used for issuance.
 
 ## Manual API Flow (curl + OpenSSL)
 

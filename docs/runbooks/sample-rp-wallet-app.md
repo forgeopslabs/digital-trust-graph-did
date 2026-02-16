@@ -1,0 +1,125 @@
+# Sample RP Wallet App (Dual-Stack)
+
+This runbook covers `apps/sample-rp-wallet`, a local RP/wallet emulator for:
+
+- OIDC4VP verifier flow (`request-object` -> `validate` -> `direct-post`)
+- OIDC4VCI issuer flow (`credential-offer` -> `token` -> `credentials`)
+- Legacy DID-auth (`challenge` -> `verify` -> `token`) for migration compatibility
+
+## Prerequisites
+
+1. Start services (runtime resolver recommended for local auth loops):
+
+```bash
+RESOLVER_BACKEND=runtime cargo run -p resolver-service
+```
+
+```bash
+RESOLVER_BASE_URL=http://127.0.0.1:8081 \
+OIDC_AUTH_STATE_BACKEND=memory \
+cargo run -p oidc-bridge-service
+```
+
+```bash
+RESOLVER_BASE_URL=http://127.0.0.1:8081 \
+OIDC_BASE_URL=http://127.0.0.1:8082 \
+VC_BASE_URL=http://127.0.0.1:8083 \
+cargo run -p api-gateway
+```
+
+2. Generate local Ed25519 key used for DID registration and proof signing:
+
+```bash
+mkdir -p .local/keys/alice
+openssl genpkey -algorithm Ed25519 -out .local/keys/alice/did_ed25519_private.pem
+```
+
+3. Ensure Node.js 20+ and `pnpm` are available.
+
+## Run App
+
+```bash
+pnpm --dir apps/sample-rp-wallet start
+```
+
+Open:
+
+```text
+http://127.0.0.1:3000
+```
+
+Optional local helper tests:
+
+```bash
+pnpm --dir apps/sample-rp-wallet test
+```
+
+## UI Actions
+
+1. `Setup DID`
+- Resolves `did` from resolver.
+- If missing, creates DID with verification method `<did>#key-1` using local public key.
+- Expected result: `status` is `created` or `exists`.
+
+2. `OIDC4VP + OIDC4VCI`
+- Fetches OIDC4VP metadata (`/v1/auth/oidc4vp/metadata`).
+- Creates and validates request-object.
+- Submits direct-post VP response.
+- Fetches OIDC4VCI metadata (`/v1/auth/oidc4vci/metadata`).
+- Creates credential offer and retrieves offer document.
+- Exchanges pre-authorized code at `/v1/auth/token`.
+- Signs OIDC4VCI proof JWT with local Ed25519 key and calls `/v1/auth/oidc4vci/credentials`.
+- Extracts credential `jti` and queries resolver anchor `/v1/anchors/{jti}`.
+
+Expected output artifacts:
+- `requestObject.requestObjectId`
+- `requestObjectValidation.valid = true`
+- `directPost.accepted = true`
+- `credentialOffer.offerId`
+- `token.accessToken` and `token.cNonce`
+- `credentialIssue.credential` (compact JWT)
+- `credentialId` (from JWT `jti`)
+- `anchorLookup.found = true` in healthy flow
+
+3. `Legacy DID-auth`
+- Executes existing `/authorize` + `/challenge` + `/verify` + `/token` flow.
+- Use this during migration when RP clients still rely on legacy DID-auth.
+
+## Environment Variables
+
+- `SAMPLE_APP_HOST` (default `127.0.0.1`)
+- `SAMPLE_APP_PORT` (default `3000`)
+- `GATEWAY_BASE_URL` (default `http://127.0.0.1:8080`)
+- `RESOLVER_BASE_URL` (default `http://127.0.0.1:8081`)
+- `OIDC_ISSUER` (default `http://127.0.0.1:8082`) used as OIDC4VCI proof JWT `aud`
+- `DID` (default `did:dtg:dev:alice`)
+- `VERIFICATION_METHOD_ID` (default `<DID>#key-1`)
+- `CLIENT_ID` (default `wallet-ui`)
+- `DOMAIN` (default `wallet.local`)
+- `REDIRECT_URI` (default `http://<host>:<port>/callback`)
+- `SCOPE` (default `openid did_auth`)
+- `CREDENTIAL_CONFIGURATION_ID` (default `IdentityCredential`)
+- `SIGNING_KEY_PATH` (default `.local/keys/alice/did_ed25519_private.pem`)
+
+Example override:
+
+```bash
+SAMPLE_APP_PORT=3010 \
+DID=did:dtg:dev:bob \
+VERIFICATION_METHOD_ID=did:dtg:dev:bob#key-1 \
+SIGNING_KEY_PATH=.local/keys/bob/did_ed25519_private.pem \
+pnpm --dir apps/sample-rp-wallet start
+```
+
+## Troubleshooting
+
+- `proof.jwt audience does not match issuer`
+  - Set `OIDC_ISSUER` to the OIDC bridge issuer URL (usually `http://127.0.0.1:8082` locally).
+- `proof.jwt nonce does not match c_nonce`
+  - Ensure credential issuance uses the latest `cNonce` returned by `/v1/auth/token`.
+- `verification method not found for did`
+  - Ensure DID is registered with the same `VERIFICATION_METHOD_ID` configured in app.
+- `anchorLookup.found = false`
+  - Check resolver `/readyz`; in chain mode ensure finality advances and anchor signer is configured.
+- 5xx from `/v1/auth/*`
+  - Verify resolver and OIDC bridge are both healthy and reachable from gateway.
