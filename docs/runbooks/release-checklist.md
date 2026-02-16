@@ -24,6 +24,7 @@ This checklist covers runtime-compatible service releases and operational readin
 3. Security and performance
 - [ ] `security-regression` suite passes.
 - [ ] `security-supply-chain` workflow passes (SCA + SBOM + attestation).
+- [ ] `secret-hygiene` workflow check passes (plaintext secret guardrail + rotation automation tests).
 - [ ] `reliability-gates` workflow passes (soak, chaos, regression, canary policy).
 - [ ] `k8s-security-hardening` workflow check passes.
 - [ ] `w3c-interop-compatibility` workflow passes and report published.
@@ -38,6 +39,9 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Production manifests use shared HA backends (`OIDC_AUTH_STATE_BACKEND=redis`, `ABUSE_LIMIT_BACKEND=redis`).
 - [ ] Runtime secrets include `oidcAuthStateRedisUrl` and `abuseRedisUrl`.
 - [ ] Kubernetes hardening controls reviewed (`docs/runbooks/kubernetes-runtime-hardening.md`).
+- [ ] Secret rotation runbook reviewed (`docs/runbooks/secret-rotation-and-audit-controls.md`).
+- [ ] Emergency key compromise playbook reviewed (`docs/runbooks/emergency-key-compromise-response.md`).
+- [ ] Latest secret rotation/emergency drill artifact from `.github/workflows/secret-rotation-drill.yml` is attached.
 
 4. Go-live sign-off gate
 - [ ] Release sign-off file created from `docs/releases/go-live-signoff.template.json`.

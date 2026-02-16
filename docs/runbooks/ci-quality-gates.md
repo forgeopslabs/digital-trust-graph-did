@@ -20,12 +20,14 @@ Additional checks:
 - HA state backend suite (`ha-state-backend-redis`): Redis-backed replica correctness and fail-closed outage tests for OIDC auth-state and gateway abuse controls.
 - Kubernetes backend policy check (`k8s-prod-backend-policy`): production overlay must use Redis backends and must not include sqlite backend paths.
 - Kubernetes hardening policy check (`k8s-security-hardening`): validates rendered manifests against runtime hardening and admission-control requirements, and verifies insecure fixture rejection.
+- secret hygiene check (`secret-hygiene`): validates key-rotation automation scripts, audit-log coverage checks, and plaintext secret scanning.
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
 - Polkadot chain E2E smoke (`polkadot-chain-e2e`): pinned runtime Wasm build + chain-mode DID lifecycle/auth smoke with artifacts.
 - BYOI signer decommission guard (`scripts/interop/assert_no_server_signer.sh`) ensures no runtime config path references `CHAIN_SIGNER_URI`.
 - load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
 - reliability qualification workflow (`.github/workflows/reliability-gates.yml`) runs soak, chaos, and regression checks.
 - DR restore drill workflow (`.github/workflows/dr-restore-drill.yml`) provides weekly recovery evidence.
+- Secret rotation/emergency drill workflow (`.github/workflows/secret-rotation-drill.yml`) provides monthly key lifecycle evidence.
 - supply-chain workflow (`.github/workflows/security-supply-chain.yml`) provides SCA, SBOM, and attestation artifacts.
 - DID compatibility workflow (`.github/workflows/w3c-interop-compatibility.yml`) publishes interoperability reports.
 
@@ -40,6 +42,7 @@ Configure these checks as required status checks on `main`/`master`:
 - `ha-state-backend-redis`
 - `k8s-prod-backend-policy`
 - `k8s-security-hardening`
+- `secret-hygiene`
 - `typescript-sdk-check`
 - `polkadot-chain-e2e`
 

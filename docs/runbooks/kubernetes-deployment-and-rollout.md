@@ -54,6 +54,7 @@ This runbook defines production deployment controls for Digital Trust Graph serv
 
 - Runtime secrets are injected via `ExternalSecret` named `dtg-runtime-secrets`.
 - Secret source is `ClusterSecretStore/dtg-secrets-manager`.
+- Access to secret store must use workload identity with short-lived credentials (no long-lived static cloud keys in pods).
 - OIDC signing key (`oidcSigningKeyMultibase`) must exist before deployment.
 
 ## mTLS and Network Policy Validation

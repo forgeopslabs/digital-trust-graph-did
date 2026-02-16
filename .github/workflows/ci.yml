@@ -145,6 +145,26 @@ jobs:
           chmod +x scripts/ops/tests/validate_k8s_hardening_test.sh
           ./scripts/ops/tests/validate_k8s_hardening_test.sh
 
+  secret-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate secret automation scripts
+        run: |
+          chmod +x scripts/security/prepare_oidc_signing_key_rotation.sh
+          chmod +x scripts/security/plan_service_credential_rotation.sh
+          chmod +x scripts/security/run_emergency_key_compromise_drill.sh
+          chmod +x scripts/security/verify_secret_audit_log_coverage.sh
+          chmod +x scripts/security/scan_plaintext_secrets.sh
+          chmod +x scripts/security/tests/security_automation_test.sh
+          ./scripts/security/tests/security_automation_test.sh
+
+      - name: Scan repository for plaintext secrets
+        run: ./scripts/security/scan_plaintext_secrets.sh .
+
   security-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 30
