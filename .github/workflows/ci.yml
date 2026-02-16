@@ -178,6 +178,19 @@ jobs:
           chmod +x scripts/ops/tests/validate_alerting_stack_test.sh
           ./scripts/ops/tests/validate_alerting_stack_test.sh
 
+  pentest-remediation-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate pen-test remediation tracker policy
+        run: |
+          chmod +x scripts/security/validate_pentest_tracker.sh
+          chmod +x scripts/security/tests/validate_pentest_tracker_test.sh
+          ./scripts/security/tests/validate_pentest_tracker_test.sh
+
   security-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 30
