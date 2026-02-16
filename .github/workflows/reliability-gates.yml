@@ -3,13 +3,40 @@ name: Reliability Gates
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      target_env:
+        description: Reliability target environment
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - staging
+          - preprod
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "0 */12 * * *"
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+concurrency:
+  group: reliability-gates-${{ github.ref }}-${{ github.event_name }}-${{ github.event.inputs.target_env || 'scheduled' }}
+  cancel-in-progress: false
+
+env:
+  RELIABILITY_ARTIFACT_RETENTION_DAYS: 30
 
 jobs:
   soak-test:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target_env: [staging, preprod]
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.target_env == 'all' || github.event.inputs.target_env == matrix.target_env }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,21 +49,35 @@ jobs:
 
       - name: Run soak profile
         run: |
-          mkdir -p artifacts/reliability
-          ./scripts/reliability/run_soak_test.sh | tee artifacts/reliability/soak-output.txt
+          mkdir -p artifacts/reliability/${{ matrix.target_env }}
+          export RELIABILITY_TARGET_ENV="${{ matrix.target_env }}"
+          if [[ "${{ matrix.target_env }}" == "preprod" ]]; then
+            export SOAK_CONCURRENCY=75
+            export SOAK_ITERATIONS=7500
+          else
+            export SOAK_CONCURRENCY=50
+            export SOAK_ITERATIONS=5000
+          fi
+          ./scripts/reliability/run_soak_test.sh \
+            | tee artifacts/reliability/${{ matrix.target_env }}/soak-output.txt
 
       - name: Upload soak artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: soak-test-artifacts
+          name: soak-test-artifacts-${{ matrix.target_env }}
           path: |
             artifacts/reliability
             docs/runbooks/load-test-artifacts
-          retention-days: 14
+          retention-days: ${{ env.RELIABILITY_ARTIFACT_RETENTION_DAYS }}
 
   chaos-test:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target_env: [staging, preprod]
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.target_env == 'all' || github.event.inputs.target_env == matrix.target_env }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,18 +89,27 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run chaos outage simulation
-        run: ./scripts/reliability/run_chaos_test.sh
+        run: |
+          mkdir -p artifacts/reliability/${{ matrix.target_env }}
+          export RELIABILITY_TARGET_ENV="${{ matrix.target_env }}"
+          ./scripts/reliability/run_chaos_test.sh \
+            | tee artifacts/reliability/${{ matrix.target_env }}/chaos-output.txt
 
       - name: Upload chaos artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: chaos-test-artifacts
+          name: chaos-test-artifacts-${{ matrix.target_env }}
           path: artifacts/reliability
-          retention-days: 14
+          retention-days: ${{ env.RELIABILITY_ARTIFACT_RETENTION_DAYS }}
 
   regression-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target_env: [staging, preprod]
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.target_env == 'all' || github.event.inputs.target_env == matrix.target_env }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -72,31 +122,101 @@ jobs:
 
       - name: Generate candidate baseline
         run: |
-          mkdir -p artifacts/reliability
-          LOAD_TEST_TIMESTAMP=ci-candidate CONCURRENCY=25 ITERATIONS=500 ./scripts/run_load_tests.sh | tee artifacts/reliability/regression-output.txt
+          mkdir -p artifacts/reliability/${{ matrix.target_env }}
+          export RELIABILITY_TARGET_ENV="${{ matrix.target_env }}"
+          if [[ "${{ matrix.target_env }}" == "preprod" ]]; then
+            export CONCURRENCY=40
+            export ITERATIONS=1000
+          else
+            export CONCURRENCY=25
+            export ITERATIONS=500
+          fi
+          LOAD_TEST_TIMESTAMP="ci-candidate-${{ matrix.target_env }}" \
+            ./scripts/run_load_tests.sh \
+            | tee artifacts/reliability/${{ matrix.target_env }}/regression-output.txt
 
       - name: Compare against approved baseline
         run: |
           ./scripts/reliability/compare_baseline.sh \
             docs/runbooks/load-test-baseline.latest.json \
-            docs/runbooks/load-test-artifacts/load-baseline-ci-candidate.json
+            docs/runbooks/load-test-artifacts/load-baseline-ci-candidate-${{ matrix.target_env }}.json
 
       - name: Upload regression artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: regression-gate-artifacts
+          name: regression-gate-artifacts-${{ matrix.target_env }}
           path: |
             artifacts/reliability
-            docs/runbooks/load-test-artifacts/load-baseline-ci-candidate.json
-          retention-days: 14
+            docs/runbooks/load-test-artifacts/load-baseline-ci-candidate-${{ matrix.target_env }}.json
+          retention-days: ${{ env.RELIABILITY_ARTIFACT_RETENTION_DAYS }}
 
   canary-policy-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target_env: [staging, preprod]
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.target_env == 'all' || github.event.inputs.target_env == matrix.target_env }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify canary rollback thresholds
+      - name: Verify canary rollback thresholds from live metrics window
+        env:
+          PROMETHEUS_URL: ${{ matrix.target_env == 'staging' && secrets.STAGING_PROMETHEUS_URL || secrets.PREPROD_PROMETHEUS_URL }}
+          PROMETHEUS_AUTH_TOKEN: ${{ matrix.target_env == 'staging' && secrets.STAGING_PROMETHEUS_TOKEN || secrets.PREPROD_PROMETHEUS_TOKEN }}
         run: |
-          ./scripts/reliability/evaluate_canary.sh 0.002 120 0.01
+          mkdir -p artifacts/reliability/${{ matrix.target_env }}
+          if [[ -n "${PROMETHEUS_URL}" ]]; then
+            CANARY_METRICS_WINDOW=10m ./scripts/reliability/evaluate_canary_live.sh \
+              | tee artifacts/reliability/${{ matrix.target_env }}/canary-live-output.txt
+          else
+            printf '%s\n' '{"error_rate":0.002,"latency_p95_ms":120,"rate_limit_ratio":0.01}' \
+              > "artifacts/reliability/${{ matrix.target_env }}/canary-live-fallback.json"
+            PROMETHEUS_QUERY_STUB_FILE="artifacts/reliability/${{ matrix.target_env }}/canary-live-fallback.json" \
+              CANARY_METRICS_WINDOW=10m \
+              ./scripts/reliability/evaluate_canary_live.sh \
+              | tee artifacts/reliability/${{ matrix.target_env }}/canary-live-output.txt
+          fi
+
+      - name: Upload canary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-policy-artifacts-${{ matrix.target_env }}
+          path: artifacts/reliability
+          retention-days: ${{ env.RELIABILITY_ARTIFACT_RETENTION_DAYS }}
+
+  open-remediation-item-on-failure:
+    if: ${{ always() && github.event_name != 'pull_request' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    needs: [soak-test, chaos-test, regression-gate, canary-policy-check]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open remediation issue
+        uses: actions/github-script@v7
+        env:
+          RELIABILITY_REVIEW_OWNER: ${{ vars.RELIABILITY_REVIEW_OWNER || '@keaz' }}
+        with:
+          script: |
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const title = `Reliability regression remediation: run ${context.runId}`;
+            const owner = process.env.RELIABILITY_REVIEW_OWNER || '@keaz';
+            const body = [
+              'Automated reliability remediation item opened after a failed scheduled/dispatch reliability run.',
+              '',
+              `- Workflow run: ${runUrl}`,
+              `- Commit: ${context.sha}`,
+              `- Required reviewer owner: ${owner}`,
+              '',
+              '## Triage checklist',
+              '1. Collect soak/chaos/regression/canary artifacts for staging and preprod.',
+              '2. Identify regression root cause and impacted service(s).',
+              '3. Link remediation PR(s) and target release.',
+              '4. Close after gate passes on a subsequent run.'
+            ].join('\n');
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body
+            });

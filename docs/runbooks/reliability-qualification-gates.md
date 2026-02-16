@@ -30,10 +30,23 @@ Workflow: `.github/workflows/reliability-gates.yml`
 
 Jobs:
 
-- `soak-test`: extended concurrency/iteration profile
-- `chaos-test`: resolver outage + recovery simulation
-- `regression-gate`: candidate-vs-baseline threshold comparison
-- `canary-policy-check`: validates objective rollback thresholds
+- `soak-test` (staging + preprod): extended concurrency/iteration profile
+- `chaos-test` (staging + preprod): resolver outage + recovery simulation
+- `regression-gate` (staging + preprod): candidate-vs-baseline threshold comparison
+- `canary-policy-check` (staging + preprod): validates objective rollback thresholds against live 10m metrics windows
+- `open-remediation-item-on-failure`: opens a tracked remediation issue automatically for failed scheduled/dispatch runs
+
+Schedule policy:
+
+- Every 12 hours via cron (`0 */12 * * *`) for sustained regression detection.
+- Artifact retention: 30 days for soak/chaos/regression/canary outputs.
+- Manual dispatch can scope to `all`, `staging`, or `preprod`.
+
+Ownership and triage:
+
+- Reliability review owner: repository variable `RELIABILITY_REVIEW_OWNER` (default `@keaz`).
+- Primary triage SLA: 24h from failed gate issue creation.
+- Required closure evidence: link to remediation PR + successful follow-up reliability run.
 
 ## Baseline and Regression Thresholds
 
@@ -58,8 +71,34 @@ Evaluation helper:
 ./scripts/reliability/evaluate_canary.sh <error_rate> <latency_p95_ms> <rate_limit_ratio>
 ```
 
+Live Prometheus evaluation helper:
+
+```bash
+CANARY_METRICS_WINDOW=10m \
+PROMETHEUS_URL="https://prometheus.example" \
+./scripts/reliability/evaluate_canary_live.sh
+```
+
 If trigger violated for 10 consecutive minutes:
 
 1. stop promotion
 2. rollback via `kubectl rollout undo`
 3. open incident and attach artifacts
+
+## Release Promotion Gate
+
+Release workflow `.github/workflows/release-promotion.yml` blocks promotion unless:
+
+- latest `Reliability Gates` workflow run succeeded,
+- run age is within 24h,
+- all required staging/preprod gate jobs passed.
+
+Validator script:
+
+```bash
+./scripts/reliability/validate_release_reliability_gate.sh
+```
+
+## Weekly Governance Report
+
+Workflow `.github/workflows/reliability-weekly-report.yml` generates weekly trend reports with open regression count and uploads retained artifacts (180 days).

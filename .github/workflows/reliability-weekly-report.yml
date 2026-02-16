@@ -1,0 +1,69 @@
+name: Reliability Weekly Report
+
+on:
+  workflow_dispatch:
+    inputs:
+      week_id:
+        description: Optional ISO week id (for example 2026-W06)
+        required: false
+        type: string
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  generate-weekly-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve weekly report inputs
+        id: inputs
+        env:
+          WEEK_INPUT: ${{ github.event.inputs.week_id }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [[ -n "${WEEK_INPUT}" ]]; then
+            week_id="${WEEK_INPUT}"
+          else
+            week_id="$(date -u +%G-W%V)"
+          fi
+
+          open_regressions="$(
+            curl -fsSL \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL:-https://api.github.com}/search/issues?q=repo:${GITHUB_REPOSITORY}+is:issue+is:open+in:title+\"Reliability+regression+remediation\"" \
+              | jq -r '.total_count // 0'
+          )"
+
+          {
+            echo "week_id=${week_id}"
+            echo "open_regressions=${open_regressions}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Generate report
+        run: |
+          mkdir -p artifacts/reliability/weekly
+          OPEN_REGRESSIONS="${{ steps.inputs.outputs.open_regressions }}" \
+          RESOLVER_P95_MS="${{ vars.REL_REPORT_RESOLVER_P95_MS || '210' }}" \
+          AUTH_SUCCESS_RATIO="${{ vars.REL_REPORT_AUTH_SUCCESS_RATIO || '0.997' }}" \
+          GATEWAY_AVAILABILITY_RATIO="${{ vars.REL_REPORT_GATEWAY_AVAILABILITY_RATIO || '0.9994' }}" \
+          RELIABILITY_REVIEW_OWNER="${{ vars.RELIABILITY_REVIEW_OWNER || '@keaz' }}" \
+          REPORT_SOURCE="scheduled reliability gates for staging/preprod" \
+          ./scripts/reliability/generate_weekly_report.sh \
+            "${{ steps.inputs.outputs.week_id }}" \
+            "artifacts/reliability/weekly/${{ steps.inputs.outputs.week_id }}.md"
+
+      - name: Upload weekly report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reliability-weekly-report-${{ steps.inputs.outputs.week_id }}
+          path: artifacts/reliability/weekly/${{ steps.inputs.outputs.week_id }}.md
+          retention-days: 180

@@ -26,6 +26,8 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] `security-supply-chain` workflow passes (SCA + SBOM + attestation).
 - [ ] `secret-hygiene` workflow check passes (plaintext secret guardrail + rotation automation tests).
 - [ ] `reliability-gates` workflow passes (soak, chaos, regression, canary policy).
+- [ ] `reliability-governance-policy` CI check passes.
+- [ ] Latest weekly reliability report exists (`docs/runbooks/reliability-weekly/`) and covers at least 4 consecutive cycles.
 - [ ] `k8s-security-hardening` workflow check passes.
 - [ ] `w3c-interop-compatibility` workflow passes and report published.
 - [ ] Latest load baseline captured (`docs/runbooks/load-test-baseline.latest.json`).
@@ -61,6 +63,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Create release tag and changelog entry.
 - [ ] Publish artifact references and commit SHA.
 - [ ] Trigger `.github/workflows/release-promotion.yml` with release image tag and `go_live_signoff_path`.
+- [ ] Verify release workflow reliability gate (`validate-reliability-gates`) passed.
 - [ ] Promotion approvals configured for `staging`, `preprod`, and `production`.
 
 2. Service rollout order

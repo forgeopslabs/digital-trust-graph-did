@@ -15,6 +15,7 @@ Store at minimum:
    - `ci.yml` run URL
    - `release-promotion.yml` run URL
    - `reliability-gates.yml` run URL
+   - `reliability-weekly-report.yml` run URL
 3. Service health/readiness and smoke evidence:
    - `healthz`/`readyz` outputs
    - DID resolve/auth/token/VC smoke outputs

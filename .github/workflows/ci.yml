@@ -208,6 +208,28 @@ jobs:
           ./scripts/security/tests/check_log_redaction_test.sh
           ./scripts/governance/tests/simulate_retention_cleanup_test.sh
 
+  reliability-governance-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate reliability governance automation
+        run: |
+          chmod +x scripts/reliability/evaluate_canary_live.sh
+          chmod +x scripts/reliability/generate_weekly_report.sh
+          chmod +x scripts/reliability/validate_release_reliability_gate.sh
+          chmod +x scripts/reliability/validate_reliability_governance.sh
+          chmod +x scripts/reliability/tests/evaluate_canary_live_test.sh
+          chmod +x scripts/reliability/tests/generate_weekly_report_test.sh
+          chmod +x scripts/reliability/tests/validate_release_reliability_gate_test.sh
+          chmod +x scripts/reliability/tests/validate_reliability_governance_test.sh
+          ./scripts/reliability/tests/evaluate_canary_live_test.sh
+          ./scripts/reliability/tests/generate_weekly_report_test.sh
+          ./scripts/reliability/tests/validate_release_reliability_gate_test.sh
+          ./scripts/reliability/tests/validate_reliability_governance_test.sh
+
   security-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 30

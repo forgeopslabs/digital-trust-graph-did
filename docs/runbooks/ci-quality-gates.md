@@ -28,7 +28,8 @@ Additional checks:
 - Polkadot chain E2E smoke (`polkadot-chain-e2e`): pinned runtime Wasm build + chain-mode DID lifecycle/auth smoke with artifacts.
 - BYOI signer decommission guard (`scripts/interop/assert_no_server_signer.sh`) ensures no runtime config path references `CHAIN_SIGNER_URI`.
 - load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
-- reliability qualification workflow (`.github/workflows/reliability-gates.yml`) runs soak, chaos, and regression checks.
+- reliability qualification workflow (`.github/workflows/reliability-gates.yml`) runs staged soak/chaos/regression/canary checks every 12h with 30-day artifact retention and auto-opens remediation issues when a scheduled/dispatch run fails.
+- weekly reliability report workflow (`.github/workflows/reliability-weekly-report.yml`) publishes trend + open-regression evidence with retained artifacts.
 - DR restore drill workflow (`.github/workflows/dr-restore-drill.yml`) provides weekly recovery evidence.
 - Secret rotation/emergency drill workflow (`.github/workflows/secret-rotation-drill.yml`) provides monthly key lifecycle evidence.
 - supply-chain workflow (`.github/workflows/security-supply-chain.yml`) provides SCA, SBOM, and attestation artifacts.
@@ -49,6 +50,7 @@ Configure these checks as required status checks on `main`/`master`:
 - `observability-alerting`
 - `pentest-remediation-policy`
 - `data-governance-policy`
+- `reliability-governance-policy`
 - `typescript-sdk-check`
 - `polkadot-chain-e2e`
 
