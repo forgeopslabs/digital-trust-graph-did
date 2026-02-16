@@ -131,18 +131,20 @@ Expected output includes:
 
 ## Flow Summary
 
-1. `GET /authorize` initializes OIDC code flow context and DID-auth request parameters.
-2. `POST /did/challenge` issues nonce-bound challenge message.
-3. Wallet signs challenge message and submits `POST /did/verify`.
-4. Service resolves DID key from resolver and validates signature.
-5. Service issues short-lived authorization code.
-6. RP calls `GET /authorize?...&code=...` to obtain redirect URL payload.
-7. RP exchanges code at `POST /token` (client and redirect URI binding enforced).
+1. RP generates PKCE `code_verifier` and `code_challenge` (`S256`).
+2. `GET /authorize` initializes OIDC code flow context and DID-auth request parameters.
+3. `POST /did/challenge` issues nonce-bound challenge message.
+4. Wallet signs challenge message and submits `POST /did/verify`.
+5. Service resolves DID key from resolver and validates signature.
+6. Service issues short-lived authorization code bound to PKCE challenge.
+7. RP calls `GET /authorize?...&code=...` to obtain redirect URL payload.
+8. RP exchanges code at `POST /token` with `code_verifier` (client, redirect URI, and PKCE binding enforced).
 
 ## Failure Checks
 
 - Invalid or expired authorization code must fail at `/token`.
 - Mismatched `client_id` or `redirect_uri` at `/token` must fail.
+- Missing or mismatched `code_verifier` for PKCE-bound codes must fail at `/token`.
 - Replay or DID mismatch at `/did/verify` must fail.
 
 ## OIDC4VCI Issuer Metadata And Credential Offer
@@ -409,7 +411,23 @@ curl -sS "${BASE_RESOLVER}/v1/dids" \
   )" | jq .
 ```
 
-### 4. Start authorization bootstrap
+### 4. Generate PKCE (S256) values
+
+```bash
+CODE_VERIFIER="$(
+  printf '%s%s' "$(uuidgen | tr '[:upper:]' '[:lower:]')" "$(uuidgen | tr '[:upper:]' '[:lower:]')" \
+    | tr -d '-'
+)"
+CODE_CHALLENGE="$(
+  printf '%s' "${CODE_VERIFIER}" \
+    | openssl dgst -sha256 -binary \
+    | openssl base64 -A \
+    | tr '+/' '-_' \
+    | tr -d '='
+)"
+```
+
+### 5. Start authorization bootstrap
 
 Important: `/authorize` is `GET` with query parameters (`client_id`, `redirect_uri`, etc.). Do not send JSON body for this endpoint.
 
@@ -422,10 +440,12 @@ curl -sS -G "${BASE_AUTH}/authorize" \
   --data-urlencode "nonce=${NONCE}" \
   --data-urlencode "domain=${DOMAIN}" \
   --data-urlencode "did=${DID}" \
-  --data-urlencode "state=${STATE}" | jq .
+  --data-urlencode "state=${STATE}" \
+  --data-urlencode "code_challenge=${CODE_CHALLENGE}" \
+  --data-urlencode "code_challenge_method=S256" | jq .
 ```
 
-### 5. Request DID challenge
+### 6. Request DID challenge
 
 ```bash
 CHALLENGE_RESPONSE="$(
@@ -441,6 +461,8 @@ CHALLENGE_RESPONSE="$(
         --arg scope "${SCOPE}" \
         --arg state "${STATE}" \
         --arg nonce "${NONCE}" \
+        --arg codeChallenge "${CODE_CHALLENGE}" \
+        --arg codeChallengeMethod "S256" \
         '{
           did: $did,
           clientId: $clientId,
@@ -449,7 +471,9 @@ CHALLENGE_RESPONSE="$(
           redirectUri: $redirectUri,
           scope: $scope,
           state: $state,
-          nonce: $nonce
+          nonce: $nonce,
+          codeChallenge: $codeChallenge,
+          codeChallengeMethod: $codeChallengeMethod
         }'
     )"
 )"
@@ -459,7 +483,7 @@ CHALLENGE_ID="$(printf '%s' "${CHALLENGE_RESPONSE}" | jq -r '.challengeId')"
 CHALLENGE_MESSAGE="$(printf '%s' "${CHALLENGE_RESPONSE}" | jq -r '.message')"
 ```
 
-### 6. Sign challenge with DID private key
+### 7. Sign challenge with DID private key
 
 ```bash
 printf '%s' "${CHALLENGE_MESSAGE}" > "${KEY_DIR}/challenge.txt"
@@ -471,7 +495,7 @@ openssl pkeyutl -sign -rawin \
 SIGNATURE_BASE64="$(base64 < "${KEY_DIR}/challenge.sig" | tr -d '\n')"
 ```
 
-### 7. Verify challenge and obtain authorization code
+### 8. Verify challenge and obtain authorization code
 
 ```bash
 VERIFY_RESPONSE="$(
@@ -501,7 +525,7 @@ if [ -z "${AUTHORIZATION_CODE}" ] || [ "${AUTHORIZATION_CODE}" = "null" ]; then
 fi
 ```
 
-### 8. Get redirect semantics from `/authorize` with code
+### 9. Get redirect semantics from `/authorize` with code
 
 ```bash
 curl -i -sS -G "${BASE_AUTH}/authorize" \
@@ -513,13 +537,15 @@ curl -i -sS -G "${BASE_AUTH}/authorize" \
   --data-urlencode "domain=${DOMAIN}" \
   --data-urlencode "did=${DID}" \
   --data-urlencode "state=${STATE}" \
+  --data-urlencode "code_challenge=${CODE_CHALLENGE}" \
+  --data-urlencode "code_challenge_method=S256" \
   --data-urlencode "code=${AUTHORIZATION_CODE}"
 ```
 
 Expected: `307 Temporary Redirect` with a `Location` containing `code` and `state`.
 `/authorize?code=...` does not consume the code; `/token` consumes it.
 
-### 9. Exchange authorization code for tokens
+### 10. Exchange authorization code for tokens
 
 OIDC-standard form request:
 
@@ -529,7 +555,8 @@ curl -sS "${BASE_AUTH}/token" \
   --data-urlencode "grant_type=authorization_code" \
   --data-urlencode "code=${AUTHORIZATION_CODE}" \
   --data-urlencode "client_id=${CLIENT_ID}" \
-  --data-urlencode "redirect_uri=${REDIRECT_URI}" | jq .
+  --data-urlencode "redirect_uri=${REDIRECT_URI}" \
+  --data-urlencode "code_verifier=${CODE_VERIFIER}" | jq .
 ```
 
 Alternative JSON request (also supported):
@@ -543,16 +570,18 @@ curl -sS "${BASE_AUTH}/token" \
       --arg code "${AUTHORIZATION_CODE}" \
       --arg clientId "${CLIENT_ID}" \
       --arg redirectUri "${REDIRECT_URI}" \
+      --arg codeVerifier "${CODE_VERIFIER}" \
       '{
         grantType: $grantType,
         code: $code,
         clientId: $clientId,
-        redirectUri: $redirectUri
+        redirectUri: $redirectUri,
+        codeVerifier: $codeVerifier
       }'
   )" | jq .
 ```
 
-### 10. Optional signing-key rotation windows
+### 11. Optional signing-key rotation windows
 
 The OIDC bridge supports activation windows per signing key:
 
@@ -564,7 +593,7 @@ The OIDC bridge supports activation windows per signing key:
 Each value accepts either unix epoch seconds or RFC3339.
 Published JWKS can include overlapping keys while token signing automatically selects the currently active key.
 
-### 11. External RP/wallet interoperability notes
+### 12. External RP/wallet interoperability notes
 
 Validated external toolchains:
 
@@ -573,7 +602,7 @@ Validated external toolchains:
 
 Known edge cases:
 
-- PKCE strict clients (for example Node `openid-client` default profile) currently fail because PKCE `S256` is not yet supported end-to-end. Track remediation in `#72` (owner: `auth-team`, target: `v1.4.0`).
+- PKCE strict clients (for example Node `openid-client` default profile) require `code_challenge`/`code_verifier` in this flow; omit neither value.
 - Keep `/authorize` on query parameters; body-form encoding on GET can break strict client adapters.
 - Preserve challenge message newlines exactly before signing; modified whitespace changes signature verification outcome.
 
@@ -589,6 +618,7 @@ Known edge cases:
 - `resolver request failed: error sending request ... /v1/dids/{did}` from `/challenge`: OIDC could not complete resolver lookup in time. Check resolver health and lookup latency (`curl -w '%{time_total}' .../v1/dids/{did}`), or use resolver runtime mode locally.
 - `resolver returned non-success status: 500 Internal Server Error` from `/challenge`: call resolver directly (`curl -i http://127.0.0.1:8081/v1/dids/{did}`) to inspect root cause.
 - `RPC error ... UnknownBlock: State already discarded`: chain node is pruning historical state needed for event replay. Restart local chain with archive pruning.
+- `code_verifier is required for this authorization code` or `code_verifier does not match code_challenge`: ensure the same PKCE verifier/challenge pair is reused across `/authorize`, `/challenge`, and `/token`.
 - `RPC error ... Priority is too low (1014)`: tx-pool priority/nonce contention for signer account. Ensure a single resolver writer, use a fresh DID, and retry.
 - `invalid authorization code` at `/token`: code is missing, expired, already used, or lost after OIDC restart. Check `authorizationCode` from `/verify`, exchange immediately, and prefer `OIDC_AUTH_STATE_BACKEND=sqlite`.
 - Key safety: never commit `did_ed25519_private.pem`; use HSM/KMS or wallet secure enclave for production custody.

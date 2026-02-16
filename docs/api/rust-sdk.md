@@ -72,6 +72,9 @@ PROOF_JWT='<wallet-proof-jwt>' cargo run -p did-sdk-rust --example oidc4vp_oidc4
   - `request_challenge`
   - `verify_challenge`
   - `exchange_token`
+- For external OIDC RP profiles on authorization-code flow, use PKCE `S256` fields in typed requests:
+  - `ChallengeRequest { code_challenge, code_challenge_method: Some("S256".to_string()), ... }`
+  - `TokenRequest { code_verifier, ... }`
 - During migration, keep RP integrations on DID-auth if needed, while onboarding wallets/RPs to OIDC4VP + OIDC4VCI with:
   - `oidc4vp_*` methods for verifier interactions.
   - `oidc4vci_*` methods for issuer/credential interactions.

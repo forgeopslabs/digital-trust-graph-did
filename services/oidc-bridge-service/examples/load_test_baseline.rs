@@ -301,6 +301,8 @@ async fn run_single_auth_attempt(
         state: None,
         scope: Some("openid did_auth".to_string()),
         nonce: None,
+        code_challenge: None,
+        code_challenge_method: None,
     };
 
     let challenge_response = match client

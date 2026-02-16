@@ -339,3 +339,78 @@ test("oidc4vciIssueCredential propagates upstream errors", async () => {
     }
   );
 });
+
+test("legacy authorize/token forwards PKCE fields", async () => {
+  const requests = [];
+  const sdk = new DidSdk({
+    baseUrl: "http://127.0.0.1:8080",
+    fetchFn: async (input, init = {}) => {
+      const url = new URL(String(input));
+      const bodyText = init.body === undefined ? undefined : String(init.body);
+      requests.push({
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams.entries()),
+        method: init.method ?? "GET",
+        bodyText
+      });
+
+      if (url.pathname === "/v1/auth/authorize") {
+        return new Response(JSON.stringify({ status: "challenge_required" }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      if (url.pathname === "/v1/auth/token") {
+        return new Response(
+          JSON.stringify({
+            accessToken: "access-1",
+            idToken: "id-1",
+            tokenType: "Bearer",
+            expiresIn: 900
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      return new Response(JSON.stringify({ code: "404", message: "not found" }), {
+        status: 404,
+        headers: { "content-type": "application/json" }
+      });
+    }
+  });
+
+  await sdk.authorize({
+    clientId: "wallet-ui",
+    redirectUri: "http://localhost:3000/callback",
+    did: "did:dtg:dev:alice",
+    domain: "wallet.local",
+    scope: "openid did_auth",
+    state: "state-1",
+    nonce: "nonce-1",
+    codeChallenge: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    codeChallengeMethod: "S256"
+  });
+
+  await sdk.exchangeToken({
+    grantType: "authorization_code",
+    code: "auth-code-1",
+    clientId: "wallet-ui",
+    redirectUri: "http://localhost:3000/callback",
+    codeVerifier: "pkce-verifier-1234567890123456789012345678901234567890123"
+  });
+
+  const authorizeRequest = requests.find((entry) => entry.path === "/v1/auth/authorize");
+  assert.equal(authorizeRequest.query.code_challenge, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+  assert.equal(authorizeRequest.query.code_challenge_method, "S256");
+
+  const tokenRequest = requests.find((entry) => entry.path === "/v1/auth/token");
+  assert.ok(tokenRequest.bodyText);
+  const tokenPayload = JSON.parse(tokenRequest.bodyText);
+  assert.equal(
+    tokenPayload.codeVerifier,
+    "pkce-verifier-1234567890123456789012345678901234567890123"
+  );
+});

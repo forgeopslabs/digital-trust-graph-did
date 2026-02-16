@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey, randomUUID, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, randomUUID, sign } from "node:crypto";
 import http from "node:http";
 import { readFile } from "node:fs/promises";
 import {
@@ -72,6 +72,14 @@ function signChallengeMessageBase64(message, privateKeyPem) {
   return signatureBytes.toString("base64");
 }
 
+function createPkceVerifier() {
+  return `${randomUUID().replace(/-/g, "")}${randomUUID().replace(/-/g, "")}`;
+}
+
+function derivePkceS256Challenge(codeVerifier) {
+  return createHash("sha256").update(codeVerifier, "utf8").digest("base64url");
+}
+
 async function requestJson(url, options = {}) {
   const response = await fetch(url, options);
   const contentType = response.headers.get("content-type") ?? "";
@@ -100,6 +108,12 @@ function authorizeUrl(params) {
   url.searchParams.set("nonce", params.nonce);
   url.searchParams.set("domain", params.domain);
   url.searchParams.set("did", params.did);
+  if (params.codeChallenge !== undefined) {
+    url.searchParams.set("code_challenge", params.codeChallenge);
+  }
+  if (params.codeChallengeMethod !== undefined) {
+    url.searchParams.set("code_challenge_method", params.codeChallengeMethod);
+  }
   if (params.code !== undefined) {
     url.searchParams.set("code", params.code);
   }
@@ -166,6 +180,8 @@ async function runDidLoginFlow() {
   const privateKeyPem = await readPrivateKeyPem();
   const state = randomUUID();
   const nonce = randomUUID();
+  const codeVerifier = createPkceVerifier();
+  const codeChallenge = derivePkceS256Challenge(codeVerifier);
 
   const commonAuthorizeFields = {
     clientId: config.clientId,
@@ -174,7 +190,9 @@ async function runDidLoginFlow() {
     state,
     nonce,
     domain: config.domain,
-    did: config.did
+    did: config.did,
+    codeChallenge,
+    codeChallengeMethod: "S256"
   };
 
   const bootstrapResult = await requestJson(authorizeUrl(commonAuthorizeFields));
@@ -193,7 +211,9 @@ async function runDidLoginFlow() {
       redirectUri: config.redirectUri,
       scope: config.scope,
       state,
-      nonce
+      nonce,
+      codeChallenge,
+      codeChallengeMethod: "S256"
     })
   });
   if (!challengeResult.ok) {
@@ -235,7 +255,8 @@ async function runDidLoginFlow() {
       grantType: "authorization_code",
       code: authorizationCode,
       clientId: config.clientId,
-      redirectUri: config.redirectUri
+      redirectUri: config.redirectUri,
+      codeVerifier
     })
   });
   if (!tokenResult.ok) {

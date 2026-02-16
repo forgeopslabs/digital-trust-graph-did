@@ -120,6 +120,10 @@ Compatibility rules:
   - `requestChallenge`
   - `verifyChallenge`
   - `exchangeToken`
+- For external OIDC RP compatibility, use PKCE `S256` on legacy code flow:
+  - `authorize({ codeChallenge, codeChallengeMethod: "S256", ... })`
+  - `requestChallenge({ codeChallenge, codeChallengeMethod: "S256", ... })`
+  - `exchangeToken({ grantType: "authorization_code", codeVerifier, ... })`
 - Add OIDC4VP for RP verifier paths and OIDC4VCI for issuer/wallet issuance paths incrementally; both stacks can coexist.
 - For OIDC4VCI issuance, call `exchangeToken` first (pre-authorized grant), then pass `token.accessToken` to `oidc4vciIssueCredential`.
 - `oidc4vciIssueCredential` throws `DidSdkError` with code `invalid_access_token` before network calls when token input is blank, so clients can fail fast.

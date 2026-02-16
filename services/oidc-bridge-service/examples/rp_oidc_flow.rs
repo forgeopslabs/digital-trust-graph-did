@@ -3,6 +3,7 @@ use did_api_types::{ChallengeRequest, TokenRequest, VerifyRequest};
 use ed25519_dalek::{Signer, SigningKey};
 use reqwest::{Client, Url, redirect::Policy};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,6 +23,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = "sample-state";
     let scope = "openid did_auth";
     let nonce = "sample-oidc-nonce";
+    let code_verifier = "pkce-verifier-1234567890123456789012345678901234567890123";
+    let code_challenge = build_pkce_s256(code_verifier);
 
     let signing_key = SigningKey::from_bytes(&[7u8; 32]);
     let public_key_multibase = multibase::encode(
@@ -49,6 +52,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("nonce", nonce),
             ("did", did),
             ("domain", domain),
+            ("code_challenge", &code_challenge),
+            ("code_challenge_method", "S256"),
         ],
     )?;
     let authorize_bootstrap: Value = client
@@ -69,6 +74,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state: Some(state.to_string()),
         scope: Some(scope.to_string()),
         nonce: Some(nonce.to_string()),
+        code_challenge: Some(code_challenge.clone()),
+        code_challenge_method: Some("S256".to_string()),
     };
     let challenge_response: Value = client
         .post(format!("{oidc_base_url}/did/challenge"))
@@ -123,6 +130,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("state", state),
             ("scope", scope),
             ("nonce", nonce),
+            ("code_challenge", &code_challenge),
+            ("code_challenge_method", "S256"),
             ("code", &authorization_code),
         ],
     )?;
@@ -144,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tx_code: None,
         client_id: client_id.to_string(),
         redirect_uri: Some(redirect_uri.to_string()),
+        code_verifier: Some(code_verifier.to_string()),
         c_nonce: None,
     };
     let token_response: Value = client
@@ -199,4 +209,9 @@ async fn ensure_sample_did(
 
     let body = response.text().await.unwrap_or_else(|_| "".to_string());
     Err(format!("failed to create sample DID: status={status} body={body}").into())
+}
+
+fn build_pkce_s256(code_verifier: &str) -> String {
+    let digest = Sha256::digest(code_verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }

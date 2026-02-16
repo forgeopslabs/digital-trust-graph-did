@@ -84,6 +84,10 @@ pub struct ChallengeRequest {
     pub state: Option<String>,
     pub scope: Option<String>,
     pub nonce: Option<String>,
+    #[serde(alias = "code_challenge")]
+    pub code_challenge: Option<String>,
+    #[serde(alias = "code_challenge_method")]
+    pub code_challenge_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +129,8 @@ pub struct TokenRequest {
     pub client_id: String,
     #[serde(alias = "redirect_uri")]
     pub redirect_uri: Option<String>,
+    #[serde(alias = "code_verifier")]
+    pub code_verifier: Option<String>,
     #[serde(alias = "c_nonce")]
     pub c_nonce: Option<String>,
 }
@@ -502,6 +508,7 @@ mod tests {
             "code": "abc123",
             "client_id": "wallet-ui",
             "redirect_uri": "http://localhost:3000/callback",
+            "code_verifier": "pkce-verifier-1234567890123456789012345678901234567890123",
             "c_nonce": "nonce-1"
         });
 
@@ -516,6 +523,10 @@ mod tests {
         assert_eq!(
             request.redirect_uri.as_deref(),
             Some("http://localhost:3000/callback")
+        );
+        assert_eq!(
+            request.code_verifier.as_deref(),
+            Some("pkce-verifier-1234567890123456789012345678901234567890123")
         );
         assert_eq!(request.c_nonce.as_deref(), Some("nonce-1"));
     }
@@ -538,6 +549,26 @@ mod tests {
         assert_eq!(request.pre_authorized_code.as_deref(), Some("pre-auth-1"));
         assert_eq!(request.tx_code.as_deref(), Some("123456"));
         assert_eq!(request.code, None);
+        assert_eq!(request.code_verifier, None);
+    }
+
+    #[test]
+    fn challenge_request_accepts_pkce_aliases() {
+        let payload = json!({
+            "did": "did:dtg:dev:alice",
+            "clientId": "wallet-ui",
+            "domain": "wallet.local",
+            "code_challenge": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            "code_challenge_method": "S256"
+        });
+
+        let request: ChallengeRequest =
+            serde_json::from_value(payload).expect("challenge payload with pkce aliases");
+        assert_eq!(
+            request.code_challenge.as_deref(),
+            Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        );
+        assert_eq!(request.code_challenge_method.as_deref(), Some("S256"));
     }
 
     #[test]

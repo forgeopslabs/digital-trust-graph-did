@@ -150,6 +150,8 @@ export interface ChallengeRequest {
   state?: string;
   scope?: string;
   nonce?: string;
+  codeChallenge?: string;
+  codeChallengeMethod?: "S256";
 }
 
 export interface ChallengeResponse {
@@ -180,6 +182,7 @@ export interface TokenRequest {
   txCode?: string;
   clientId: string;
   redirectUri?: string;
+  codeVerifier?: string;
   cNonce?: string;
 }
 
@@ -385,6 +388,8 @@ export interface AuthorizeRequest {
   nonce?: string;
   did?: string;
   domain?: string;
+  codeChallenge?: string;
+  codeChallengeMethod?: "S256";
   code?: string;
 }
 
@@ -1028,6 +1033,12 @@ export class DidSdk {
     }
     if (payload.domain !== undefined) {
       query.domain = payload.domain;
+    }
+    if (payload.codeChallenge !== undefined) {
+      query.code_challenge = payload.codeChallenge;
+    }
+    if (payload.codeChallengeMethod !== undefined) {
+      query.code_challenge_method = payload.codeChallengeMethod;
     }
     if (payload.code !== undefined) {
       query.code = payload.code;

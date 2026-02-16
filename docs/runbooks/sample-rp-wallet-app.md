@@ -82,7 +82,7 @@ Expected output artifacts:
 - `anchorLookup.found = true` in healthy flow
 
 3. `Legacy DID-auth`
-- Executes existing `/authorize` + `/challenge` + `/verify` + `/token` flow.
+- Executes existing `/authorize` + `/challenge` + `/verify` + `/token` flow with PKCE `S256` (`code_challenge`/`code_verifier`) for strict RP compatibility.
 - Use this during migration when RP clients still rely on legacy DID-auth.
 
 ## Environment Variables

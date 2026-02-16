@@ -108,7 +108,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("created offer id={}", offer.offer_id);
 
-    let _offer_document = client.oidc4vci_get_credential_offer(&offer.offer_id).await?;
+    let _offer_document = client
+        .oidc4vci_get_credential_offer(&offer.offer_id)
+        .await?;
 
     let token = client
         .exchange_token(&TokenRequest {
@@ -118,6 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tx_code: None,
             client_id: client_id.clone(),
             redirect_uri: None,
+            code_verifier: None,
             c_nonce: None,
         })
         .await?;

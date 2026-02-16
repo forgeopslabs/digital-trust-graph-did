@@ -5,6 +5,20 @@ import {
 } from "../src/index";
 import type { ChallengeRequest, TokenRequest, VerifyRequest } from "../src/index";
 
+function createPkceVerifier(): string {
+  return `${crypto.randomUUID().replace(/-/g, "")}${crypto.randomUUID().replace(/-/g, "")}`;
+}
+
+async function derivePkceS256Challenge(codeVerifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
+  const bytes = new Uint8Array(digest);
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
 export async function runSpaLoginFlow(params: {
   baseUrl: string;
   did: string;
@@ -15,6 +29,10 @@ export async function runSpaLoginFlow(params: {
   redirectUri: string;
 }): Promise<void> {
   const sdk = new DidSdk({ baseUrl: params.baseUrl });
+  const state = "spa-state";
+  const nonce = crypto.randomUUID();
+  const codeVerifier = createPkceVerifier();
+  const codeChallenge = await derivePkceS256Challenge(codeVerifier);
 
   await sdk.authorize({
     responseType: "code",
@@ -23,8 +41,10 @@ export async function runSpaLoginFlow(params: {
     did: params.did,
     domain: params.domain,
     scope: "openid did_auth",
-    state: "spa-state",
-    nonce: crypto.randomUUID()
+    state,
+    nonce,
+    codeChallenge,
+    codeChallengeMethod: "S256"
   });
 
   const challengeRequest: ChallengeRequest = {
@@ -34,8 +54,10 @@ export async function runSpaLoginFlow(params: {
     audience: params.clientId,
     redirectUri: params.redirectUri,
     scope: "openid did_auth",
-    state: "spa-state",
-    nonce: crypto.randomUUID()
+    state,
+    nonce,
+    codeChallenge,
+    codeChallengeMethod: "S256"
   };
   const challenge = await sdk.requestChallenge(challengeRequest);
 
@@ -59,7 +81,8 @@ export async function runSpaLoginFlow(params: {
     grantType: "authorization_code",
     code: authorizationCode,
     clientId: params.clientId,
-    redirectUri: params.redirectUri
+    redirectUri: params.redirectUri,
+    codeVerifier
   };
   const token = await sdk.exchangeToken(tokenRequest);
   console.log("token response", token);

@@ -52,6 +52,10 @@ struct ChallengeRecord {
     state: Option<String>,
     scope: Option<String>,
     nonce: Option<String>,
+    #[serde(default)]
+    code_challenge: Option<String>,
+    #[serde(default)]
+    code_challenge_method: Option<String>,
     message: String,
     expires_at: chrono::DateTime<Utc>,
     used: bool,
@@ -67,6 +71,10 @@ struct AuthCodeRecord {
     state: Option<String>,
     scope: Option<String>,
     nonce: Option<String>,
+    #[serde(default)]
+    code_challenge: Option<String>,
+    #[serde(default)]
+    code_challenge_method: Option<String>,
     expires_at: chrono::DateTime<Utc>,
     #[serde(default)]
     verification_method_id: Option<String>,
@@ -1816,6 +1824,9 @@ const RESOLVER_ANCHOR_ARTIFACT_VP: u8 = 1;
 const RESOLVER_ANCHOR_STATUS_ACTIVE: u8 = 0;
 const RESOLVER_ANCHOR_STATUS_VERIFIED: u8 = 2;
 const PRE_AUTHORIZED_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
+const PKCE_CODE_CHALLENGE_METHOD_S256: &str = "S256";
+const PKCE_CODE_MIN_LENGTH: usize = 43;
+const PKCE_CODE_MAX_LENGTH: usize = 128;
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
 const DEFAULT_AUTH_CODE_TTL_SECONDS: i64 = 120;
 const DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS: i64 = 300;
@@ -2083,6 +2094,7 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "response_types_supported": ["code"],
         "response_modes_supported": ["query", "fragment", "form_post", "direct_post", "direct_post.jwt"],
         "grant_types_supported": ["authorization_code", PRE_AUTHORIZED_CODE_GRANT_TYPE],
+        "code_challenge_methods_supported": [PKCE_CODE_CHALLENGE_METHOD_S256],
         "subject_types_supported": ["public"],
         "scopes_supported": ["openid", "profile", "did_auth"],
         "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "did", "client_id"],
@@ -2153,6 +2165,7 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
         "credential_offer_endpoint": format!("{}/oidc4vci/credential-offers", state.issuer),
         "credential_configurations_supported": credential_configurations_supported,
         "grant_types_supported": ["authorization_code", PRE_AUTHORIZED_CODE_GRANT_TYPE],
+        "code_challenge_methods_supported": [PKCE_CODE_CHALLENGE_METHOD_S256],
         "pre-authorized_grant_anonymous_access_supported": true,
         "c_nonce_expires_in": state.oidc4vci_c_nonce_ttl_seconds
     }))
@@ -2711,6 +2724,8 @@ struct AuthorizeQuery {
     nonce: Option<String>,
     did: Option<String>,
     domain: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
     code: Option<String>,
 }
 
@@ -2733,6 +2748,10 @@ async fn authorize(
         ));
     }
     validate_redirect_uri(&query.redirect_uri)?;
+    let pkce = normalize_pkce_params(
+        query.code_challenge.as_deref(),
+        query.code_challenge_method.as_deref(),
+    )?;
 
     if let Some(code) = query.code.as_deref() {
         return authorize_with_code(state, &query, code).await;
@@ -2757,7 +2776,9 @@ async fn authorize(
         "redirectUri": query.redirect_uri,
         "state": query.state,
         "scope": query.scope,
-        "nonce": query.nonce
+        "nonce": query.nonce,
+        "codeChallenge": pkce.as_ref().map(|item| item.code_challenge.clone()),
+        "codeChallengeMethod": pkce.as_ref().map(|item| item.code_challenge_method.clone())
     });
 
     Ok(Json(json!({
@@ -2868,6 +2889,66 @@ fn ensure_non_empty(name: &str, value: &str) -> Result<(), ApiError> {
         return Err(ApiError::BadRequest(format!("{name} must not be empty")));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct PkceParams {
+    code_challenge: String,
+    code_challenge_method: String,
+}
+
+fn normalize_pkce_params(
+    code_challenge: Option<&str>,
+    code_challenge_method: Option<&str>,
+) -> Result<Option<PkceParams>, ApiError> {
+    match (code_challenge, code_challenge_method) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(ApiError::BadRequest(
+            "code_challenge is required when code_challenge_method is provided".to_string(),
+        )),
+        (Some(raw_challenge), method) => {
+            let challenge = raw_challenge.trim();
+            if challenge.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "code_challenge must not be empty".to_string(),
+                ));
+            }
+            validate_pkce_value("code_challenge", challenge)?;
+            let resolved_method = method.unwrap_or(PKCE_CODE_CHALLENGE_METHOD_S256).trim();
+            if resolved_method != PKCE_CODE_CHALLENGE_METHOD_S256 {
+                return Err(ApiError::BadRequest(
+                    "unsupported code_challenge_method, expected S256".to_string(),
+                ));
+            }
+            Ok(Some(PkceParams {
+                code_challenge: challenge.to_string(),
+                code_challenge_method: resolved_method.to_string(),
+            }))
+        }
+    }
+}
+
+fn validate_pkce_value(name: &str, value: &str) -> Result<(), ApiError> {
+    let length = value.chars().count();
+    if !(PKCE_CODE_MIN_LENGTH..=PKCE_CODE_MAX_LENGTH).contains(&length) {
+        return Err(ApiError::BadRequest(format!(
+            "{name} length must be between {PKCE_CODE_MIN_LENGTH} and {PKCE_CODE_MAX_LENGTH} characters"
+        )));
+    }
+    if !value.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '-' | '.' | '_' | '~')
+    }) {
+        return Err(ApiError::BadRequest(format!(
+            "{name} contains unsupported characters"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_pkce_s256(code_challenge: &str, code_verifier: &str) -> bool {
+    let digest = Sha256::digest(code_verifier.as_bytes());
+    let derived = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    derived == code_challenge
 }
 
 fn decode_and_verify_jwt(state: &AppState, token: &str) -> Result<serde_json::Value, ApiError> {
@@ -3229,7 +3310,8 @@ async fn process_oidc4vp_submission(
         "enc://oidc4vp/{}/{}",
         binding.request_object_id, binding.transaction_id
     );
-    let content_hash_hex = sha256_hex_chunks(&[binding.vp_token.as_bytes(), &presentation_submission]);
+    let content_hash_hex =
+        sha256_hex_chunks(&[binding.vp_token.as_bytes(), &presentation_submission]);
 
     if let Some(existing_anchor) = fetch_resolver_anchor(state, anchor_id.as_str()).await?
         && anchor_mismatch(&existing_anchor, &anchor_reference, &content_hash_hex)
@@ -3358,34 +3440,36 @@ async fn handle_oidc4vp_direct_post_jwt_response(
     state.maybe_cleanup_expired_auth_state().await?;
     ensure_non_empty("response_jwt", &request.response_jwt)?;
 
-    let claims_value = decode_and_verify_jwt(&state, &request.response_jwt).inspect_err(|error| {
-        warn!(
-            event = "oidc4vp_submission",
-            result = "rejected",
-            mode = "direct_post.jwt",
-            request_object_id = "unknown",
-            transaction_id = "unknown",
-            client_id = "unknown",
-            session_id = "unknown",
-            reason = %api_error_message(error),
-            "oidc4vp direct_post.jwt rejected before claims decode"
-        );
-    })?;
-    let claims: Oidc4VpDirectPostJwtClaims = serde_json::from_value(claims_value).map_err(|_| {
-        let error = ApiError::BadRequest("direct_post.jwt claims are invalid".to_string());
-        warn!(
-            event = "oidc4vp_submission",
-            result = "rejected",
-            mode = "direct_post.jwt",
-            request_object_id = "unknown",
-            transaction_id = "unknown",
-            client_id = "unknown",
-            session_id = "unknown",
-            reason = %api_error_message(&error),
-            "oidc4vp direct_post.jwt claims are invalid"
-        );
-        error
-    })?;
+    let claims_value =
+        decode_and_verify_jwt(&state, &request.response_jwt).inspect_err(|error| {
+            warn!(
+                event = "oidc4vp_submission",
+                result = "rejected",
+                mode = "direct_post.jwt",
+                request_object_id = "unknown",
+                transaction_id = "unknown",
+                client_id = "unknown",
+                session_id = "unknown",
+                reason = %api_error_message(error),
+                "oidc4vp direct_post.jwt rejected before claims decode"
+            );
+        })?;
+    let claims: Oidc4VpDirectPostJwtClaims =
+        serde_json::from_value(claims_value).map_err(|_| {
+            let error = ApiError::BadRequest("direct_post.jwt claims are invalid".to_string());
+            warn!(
+                event = "oidc4vp_submission",
+                result = "rejected",
+                mode = "direct_post.jwt",
+                request_object_id = "unknown",
+                transaction_id = "unknown",
+                client_id = "unknown",
+                session_id = "unknown",
+                reason = %api_error_message(&error),
+                "oidc4vp direct_post.jwt claims are invalid"
+            );
+            error
+        })?;
     if let Some(exp) = claims.exp
         && exp < Utc::now().timestamp()
     {
@@ -3472,6 +3556,10 @@ async fn create_challenge(
     if let Some(redirect_uri) = request.redirect_uri.as_deref() {
         validate_redirect_uri(redirect_uri)?;
     }
+    let pkce = normalize_pkce_params(
+        request.code_challenge.as_deref(),
+        request.code_challenge_method.as_deref(),
+    )?;
 
     if request
         .scope
@@ -3555,6 +3643,8 @@ async fn create_challenge(
         state: request.state.clone(),
         scope: request.scope.clone(),
         nonce: request.nonce.clone(),
+        code_challenge: pkce.as_ref().map(|item| item.code_challenge.clone()),
+        code_challenge_method: pkce.as_ref().map(|item| item.code_challenge_method.clone()),
         message: message.clone(),
         expires_at,
         used: false,
@@ -3734,6 +3824,8 @@ async fn verify_challenge(
                 state: challenge.state.clone(),
                 scope: challenge.scope.clone(),
                 nonce: challenge.nonce.clone(),
+                code_challenge: challenge.code_challenge.clone(),
+                code_challenge_method: challenge.code_challenge_method.clone(),
                 expires_at: auth_code_expires_at,
                 verification_method_id: Some(request.verification_method_id.clone()),
                 did_snapshot: Some(verification_context.did_snapshot.clone()),
@@ -4060,6 +4152,47 @@ async fn token_exchange_authorization_code(
         return Err(ApiError::BadRequest(
             "redirect_uri does not match authorization code".to_string(),
         ));
+    }
+
+    if let Some(code_challenge) = code_record.code_challenge.as_deref() {
+        let code_verifier = request.code_verifier.as_deref().ok_or_else(|| {
+            log_token_decision(
+                "rejected",
+                "pkce_verifier_missing",
+                &request.client_id,
+                Some(&code_record.did),
+            );
+            ApiError::BadRequest(
+                "code_verifier is required for this authorization code".to_string(),
+            )
+        })?;
+        validate_pkce_value("code_verifier", code_verifier)?;
+        let challenge_method = code_record
+            .code_challenge_method
+            .as_deref()
+            .unwrap_or(PKCE_CODE_CHALLENGE_METHOD_S256);
+        if challenge_method != PKCE_CODE_CHALLENGE_METHOD_S256 {
+            log_token_decision(
+                "rejected",
+                "pkce_method_unsupported",
+                &request.client_id,
+                Some(&code_record.did),
+            );
+            return Err(ApiError::BadRequest(
+                "authorization code uses unsupported PKCE method".to_string(),
+            ));
+        }
+        if !verify_pkce_s256(code_challenge, code_verifier) {
+            log_token_decision(
+                "rejected",
+                "pkce_verifier_mismatch",
+                &request.client_id,
+                Some(&code_record.did),
+            );
+            return Err(ApiError::BadRequest(
+                "code_verifier does not match code_challenge".to_string(),
+            ));
+        }
     }
 
     let Some(code_snapshot) = code_record.did_snapshot.clone() else {
@@ -5099,14 +5232,15 @@ mod tests {
 
     use super::*;
     use axum::{
+        body::to_bytes,
         extract::Path,
         http::{HeaderValue, StatusCode},
         routing::get,
     };
     use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
     use openidconnect::{
-        AuthorizationCode, ClientId, IssuerUrl, Nonce, OAuth2TokenResponse, RedirectUrl,
-        TokenResponse,
+        AuthorizationCode, ClientId, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
+        RedirectUrl, TokenResponse,
         core::{CoreClient, CoreProviderMetadata},
         reqwest,
     };
@@ -5140,6 +5274,8 @@ mod tests {
                 nonce: None,
                 did: Some("did:dtg:dev:alice".to_string()),
                 domain: Some("wallet.local".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
                 code: None,
             }),
         )
@@ -5152,6 +5288,74 @@ mod tests {
             }
             _ => panic!("expected bad request"),
         }
+    }
+
+    #[tokio::test]
+    async fn authorize_rejects_unsupported_pkce_method() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
+        let error = authorize(
+            State(state),
+            Query(AuthorizeQuery {
+                response_type: "code".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: "http://localhost:3000/callback".to_string(),
+                state: Some("state-1".to_string()),
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-1".to_string()),
+                did: Some("did:dtg:dev:alice".to_string()),
+                domain: Some("wallet.local".to_string()),
+                code_challenge: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
+                code_challenge_method: Some("plain".to_string()),
+                code: None,
+            }),
+        )
+        .await
+        .expect_err("unsupported pkce method should fail");
+
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("code_challenge_method"), "{message}");
+            }
+            _ => panic!("expected bad request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_bootstrap_includes_pkce_binding_for_challenge() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
+        let response = authorize(
+            State(state),
+            Query(AuthorizeQuery {
+                response_type: "code".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: "http://localhost:3000/callback".to_string(),
+                state: Some("state-1".to_string()),
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-1".to_string()),
+                did: Some("did:dtg:dev:alice".to_string()),
+                domain: Some("wallet.local".to_string()),
+                code_challenge: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
+                code_challenge_method: Some("S256".to_string()),
+                code: None,
+            }),
+        )
+        .await
+        .expect("authorize bootstrap should succeed");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read authorize response body");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&body).expect("parse authorize response json");
+        assert_eq!(
+            payload["didAuthRequest"]["codeChallenge"],
+            json!("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        );
+        assert_eq!(
+            payload["didAuthRequest"]["codeChallengeMethod"],
+            json!("S256")
+        );
     }
 
     #[tokio::test]
@@ -5168,6 +5372,8 @@ mod tests {
                     state: Some("xyz".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
+                    code_challenge: None,
+                    code_challenge_method: None,
                     expires_at: Utc::now() + Duration::seconds(60),
                     verification_method_id: Some("did:dtg:dev:alice#key-1".to_string()),
                     did_snapshot: Some(test_did_snapshot("did:dtg:dev:alice")),
@@ -5187,6 +5393,8 @@ mod tests {
                 nonce: Some("nonce-1".to_string()),
                 did: Some("did:dtg:dev:alice".to_string()),
                 domain: Some("wallet.local".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
                 code: Some(code.to_string()),
             }),
         )
@@ -5254,6 +5462,8 @@ mod tests {
                 state: Some("state-1".to_string()),
                 scope: Some("openid did_auth".to_string()),
                 nonce: Some("nonce-oidc".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -5290,6 +5500,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -5343,6 +5554,8 @@ mod tests {
                 state: None,
                 scope: Some("openid did_auth".to_string()),
                 nonce: Some("nonce-123".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -5423,6 +5636,8 @@ mod tests {
                 state: None,
                 scope: Some("openid did_auth".to_string()),
                 nonce: Some("nonce-controller".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -5502,6 +5717,8 @@ mod tests {
                 state: None,
                 scope: None,
                 nonce: None,
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -5580,6 +5797,8 @@ mod tests {
                 state: None,
                 scope: Some("openid did_auth".to_string()),
                 nonce: Some("nonce-abc".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -5624,6 +5843,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -5679,6 +5899,8 @@ mod tests {
                 state: None,
                 scope: Some("openid did_auth".to_string()),
                 nonce: Some("nonce-controller-token".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -5725,6 +5947,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -5775,6 +5998,8 @@ mod tests {
                 state: None,
                 scope: None,
                 nonce: None,
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -5878,6 +6103,8 @@ mod tests {
                 state: None,
                 scope: None,
                 nonce: None,
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -5912,6 +6139,7 @@ mod tests {
                 tx_code: None,
                 client_id: "untrusted-rp".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -5935,6 +6163,8 @@ mod tests {
                     state: Some("abc".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
+                    code_challenge: None,
+                    code_challenge_method: None,
                     expires_at: Utc::now() - Duration::seconds(1),
                     verification_method_id: Some("did:dtg:dev:expired#key-1".to_string()),
                     did_snapshot: Some(test_did_snapshot("did:dtg:dev:expired")),
@@ -5952,6 +6182,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -5963,6 +6194,103 @@ mod tests {
                 assert!(message.contains("expired"), "{message}");
             }
             _ => panic!("expected bad request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn token_exchange_rejects_missing_code_verifier_for_pkce_code() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
+        state
+            .insert_auth_code_for_test(
+                "pkce-code-missing-verifier",
+                AuthCodeRecord {
+                    did: "did:dtg:dev:pkce".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("state-pkce".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-pkce".to_string()),
+                    code_challenge: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
+                    code_challenge_method: Some(PKCE_CODE_CHALLENGE_METHOD_S256.to_string()),
+                    expires_at: Utc::now() + Duration::seconds(60),
+                    verification_method_id: None,
+                    did_snapshot: None,
+                },
+            )
+            .await
+            .expect("pkce auth code should insert for test");
+
+        let token_error = token_exchange(
+            state,
+            TokenRequest {
+                grant_type: "authorization_code".to_string(),
+                code: Some("pkce-code-missing-verifier".to_string()),
+                pre_authorized_code: None,
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect_err("missing pkce verifier should fail");
+
+        match token_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("code_verifier is required"), "{message}");
+            }
+            _ => panic!("expected bad request for missing code_verifier"),
+        }
+    }
+
+    #[tokio::test]
+    async fn token_exchange_rejects_mismatched_code_verifier_for_pkce_code() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
+        state
+            .insert_auth_code_for_test(
+                "pkce-code-mismatch",
+                AuthCodeRecord {
+                    did: "did:dtg:dev:pkce".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("state-pkce".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-pkce".to_string()),
+                    code_challenge: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
+                    code_challenge_method: Some(PKCE_CODE_CHALLENGE_METHOD_S256.to_string()),
+                    expires_at: Utc::now() + Duration::seconds(60),
+                    verification_method_id: None,
+                    did_snapshot: None,
+                },
+            )
+            .await
+            .expect("pkce auth code should insert for test");
+
+        let token_error = token_exchange(
+            state,
+            TokenRequest {
+                grant_type: "authorization_code".to_string(),
+                code: Some("pkce-code-mismatch".to_string()),
+                pre_authorized_code: None,
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: Some("M25T3fT7M5Q0YFJjrf9vJJ7sqyxT81uJ6hM0Dx8BGns".to_string()),
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect_err("mismatched pkce verifier should fail");
+
+        match token_error {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("does not match code_challenge"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request for mismatched code_verifier"),
         }
     }
 
@@ -6015,6 +6343,8 @@ mod tests {
                 state: None,
                 scope: None,
                 nonce: None,
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -6089,6 +6419,8 @@ mod tests {
                 state: None,
                 scope: None,
                 nonce: None,
+                code_challenge: None,
+                code_challenge_method: None,
             }),
         )
         .await
@@ -6145,6 +6477,8 @@ mod tests {
             state: None,
             scope: None,
             nonce: None,
+            code_challenge: None,
+            code_challenge_method: None,
         };
 
         let first = client
@@ -6174,8 +6508,14 @@ mod tests {
     #[test]
     fn security_oidc4_high_risk_scopes_use_tighter_rate_limit_cap() {
         let limiter = RateLimiter::new(60, 120);
-        assert_eq!(limiter.max_requests_for_scope("oidc4vci_credential_issue"), 60);
-        assert_eq!(limiter.max_requests_for_scope("oidc4vp_direct_post_response"), 60);
+        assert_eq!(
+            limiter.max_requests_for_scope("oidc4vci_credential_issue"),
+            60
+        );
+        assert_eq!(
+            limiter.max_requests_for_scope("oidc4vp_direct_post_response"),
+            60
+        );
         assert_eq!(
             limiter.max_requests_for_scope("oidc4vp_direct_post_jwt_response"),
             60
@@ -6342,6 +6682,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: None,
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -6446,6 +6787,8 @@ mod tests {
                     state: Some("state-1".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-123".to_string()),
+                    code_challenge: None,
+                    code_challenge_method: None,
                     expires_at: Utc::now() + Duration::seconds(60),
                     verification_method_id: Some(verification_method_id.clone()),
                     did_snapshot: Some(DidStateSnapshot {
@@ -6471,6 +6814,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -6567,6 +6911,10 @@ mod tests {
             metadata["jwks_uri"],
             json!("https://issuer.wallet.example/jwks.json")
         );
+        assert_eq!(
+            metadata["code_challenge_methods_supported"],
+            json!([PKCE_CODE_CHALLENGE_METHOD_S256])
+        );
 
         let oidc4vp_metadata = oidc4vp_configuration(State(state.clone())).await.0;
         assert_eq!(
@@ -6597,6 +6945,10 @@ mod tests {
         assert_eq!(
             oidc4vci_metadata["credential_offer_endpoint"],
             json!("https://issuer.wallet.example/oidc4vci/credential-offers")
+        );
+        assert_eq!(
+            oidc4vci_metadata["code_challenge_methods_supported"],
+            json!([PKCE_CODE_CHALLENGE_METHOD_S256])
         );
         assert!(
             oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]
@@ -7176,6 +7528,7 @@ mod tests {
                 tx_code: Some("123456".to_string()),
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: None,
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -7208,6 +7561,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: None,
+                code_verifier: None,
                 c_nonce: Some(first_c_nonce.clone()),
             },
         )
@@ -7239,6 +7593,7 @@ mod tests {
                 tx_code: Some("123456".to_string()),
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: None,
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -7383,6 +7738,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: None,
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -7454,7 +7810,10 @@ mod tests {
             .expect("credential should include jti anchor id");
         let anchor_response = state
             .http
-            .get(format!("{}/v1/anchors/{credential_id}", state.resolver_base_url))
+            .get(format!(
+                "{}/v1/anchors/{credential_id}",
+                state.resolver_base_url
+            ))
             .send()
             .await
             .expect("resolver anchor query");
@@ -7522,6 +7881,7 @@ mod tests {
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
                 redirect_uri: None,
+                code_verifier: None,
                 c_nonce: None,
             },
         )
@@ -7749,6 +8109,7 @@ mod tests {
                 .await
                 .expect("interop test server should run");
         });
+        let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
         let nonce = Nonce::new("interop-nonce".to_string());
         let auth_code = "interop-code".to_string();
         let redirect_uri = "http://localhost:3000/callback".to_string();
@@ -7763,6 +8124,8 @@ mod tests {
                     state: Some("state-1".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some(nonce.secret().to_string()),
+                    code_challenge: Some(pkce_challenge.as_str().to_string()),
+                    code_challenge_method: Some(PKCE_CODE_CHALLENGE_METHOD_S256.to_string()),
                     expires_at: Utc::now() + Duration::seconds(120),
                     verification_method_id: Some(verification_method_id),
                     did_snapshot: Some(DidStateSnapshot {
@@ -7801,6 +8164,7 @@ mod tests {
         let token_response = client
             .exchange_code(AuthorizationCode::new(auth_code))
             .expect("token exchange request should build")
+            .set_pkce_verifier(pkce_verifier)
             .request_async(&http_client)
             .await
             .expect("token exchange should succeed");
@@ -7838,6 +8202,8 @@ mod tests {
                     state: Some("state-1".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
+                    code_challenge: None,
+                    code_challenge_method: None,
                     message: "did-auth\nnonce=nonce-1".to_string(),
                     expires_at: Utc::now() + Duration::seconds(120),
                     used: false,
@@ -7869,6 +8235,8 @@ mod tests {
                     state: Some("state-1".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
+                    code_challenge: None,
+                    code_challenge_method: None,
                     expires_at: Utc::now() + Duration::seconds(120),
                     verification_method_id: Some("did:dtg:dev:shared#key-1".to_string()),
                     did_snapshot: Some(test_did_snapshot("did:dtg:dev:shared")),
@@ -7944,6 +8312,8 @@ mod tests {
                     state: Some("state-1".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
+                    code_challenge: None,
+                    code_challenge_method: None,
                     message: "did-auth\nnonce=nonce-1".to_string(),
                     expires_at: Utc::now() + Duration::seconds(120),
                     used: false,
@@ -7975,6 +8345,8 @@ mod tests {
                     state: Some("state-1".to_string()),
                     scope: Some("openid did_auth".to_string()),
                     nonce: Some("nonce-1".to_string()),
+                    code_challenge: None,
+                    code_challenge_method: None,
                     expires_at: Utc::now() + Duration::seconds(120),
                     verification_method_id: Some("did:dtg:dev:shared-redis#key-1".to_string()),
                     did_snapshot: Some(test_did_snapshot("did:dtg:dev:shared-redis")),

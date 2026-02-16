@@ -283,7 +283,10 @@ impl DidClient {
             Method::POST,
             request,
             &RequestOptions::default(),
-            || self.http.post(self.endpoint("/v1/auth/oidc4vp/request-object")),
+            || {
+                self.http
+                    .post(self.endpoint("/v1/auth/oidc4vp/request-object"))
+            },
         )
         .await
     }
@@ -356,11 +359,13 @@ impl DidClient {
         .await
     }
 
-    pub async fn oidc4vci_get_credential_offer(&self, offer_id: &str) -> Result<Value, DidClientError> {
+    pub async fn oidc4vci_get_credential_offer(
+        &self,
+        offer_id: &str,
+    ) -> Result<Value, DidClientError> {
         self.send_json("oidc4vci_get_credential_offer", true, || {
-            self.http.get(
-                self.endpoint(&format!("/v1/auth/oidc4vci/credential-offers/{offer_id}")),
-            )
+            self.http
+                .get(self.endpoint(&format!("/v1/auth/oidc4vci/credential-offers/{offer_id}")))
         })
         .await
     }
@@ -370,8 +375,12 @@ impl DidClient {
         access_token: &str,
         request: &Oidc4VciCredentialRequest,
     ) -> Result<Oidc4VciCredentialResponse, DidClientError> {
-        self.oidc4vci_issue_credential_with_options(access_token, request, &RequestOptions::default())
-            .await
+        self.oidc4vci_issue_credential_with_options(
+            access_token,
+            request,
+            &RequestOptions::default(),
+        )
+        .await
     }
 
     pub async fn oidc4vci_issue_credential_with_options(
@@ -381,18 +390,14 @@ impl DidClient {
         options: &RequestOptions,
     ) -> Result<Oidc4VciCredentialResponse, DidClientError> {
         let request_options = options.clone();
-        self.send_json(
-            "oidc4vci_issue_credential",
-            options.allow_retries,
-            || {
-                let request = self
-                    .http
-                    .post(self.endpoint("/v1/auth/oidc4vci/credentials"))
-                    .bearer_auth(access_token)
-                    .json(request);
-                apply_request_options(request, &request_options)
-            },
-        )
+        self.send_json("oidc4vci_issue_credential", options.allow_retries, || {
+            let request = self
+                .http
+                .post(self.endpoint("/v1/auth/oidc4vci/credentials"))
+                .bearer_auth(access_token)
+                .json(request);
+            apply_request_options(request, &request_options)
+        })
         .await
     }
 
@@ -628,8 +633,8 @@ mod tests {
 
     use super::*;
     use axum::{
-        http::HeaderMap,
         Json, Router,
+        http::HeaderMap,
         routing::{get, post},
     };
     use serde_json::json;
@@ -767,6 +772,8 @@ mod tests {
                 state: None,
                 scope: None,
                 nonce: None,
+                code_challenge: None,
+                code_challenge_method: None,
             })
             .await
             .expect_err("post should fail");
@@ -826,6 +833,8 @@ mod tests {
                     state: None,
                     scope: None,
                     nonce: None,
+                    code_challenge: None,
+                    code_challenge_method: None,
                 },
                 &RequestOptions::retry_safe("challenge-1"),
             )

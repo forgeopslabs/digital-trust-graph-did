@@ -5,7 +5,7 @@ Local development demo that runs:
 - DID setup (create if missing)
 - OIDC4VP request-object + direct-post submission
 - OIDC4VCI credential-offer + token + credential issuance
-- legacy DID-auth challenge/token flow (for dual-stack migration)
+- legacy DID-auth challenge/token flow with PKCE `S256` (for dual-stack migration)
 
 ## Run
 
