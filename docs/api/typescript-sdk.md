@@ -72,6 +72,11 @@ pnpm --dir sdk/typescript run test
   3. SDK builds signed extrinsic and submits directly to chain RPC (`author_submitExtrinsic`)
   4. SDK polls `/v1/tx-status/{extrinsicHash}` until `submitted`, `inBlock`, or `finalized`
 
+Expected status interpretation:
+- `submitted`: extrinsic hash accepted; continue polling.
+- `inBlock`: included in block; wait for finality.
+- `finalized`: lifecycle mutation is complete and safe for downstream auth/resolution flows.
+
 ## Key Custody Guidance
 
 - Never send wallet private keys or raw seed phrases to backend APIs.

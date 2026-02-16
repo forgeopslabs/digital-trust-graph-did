@@ -61,9 +61,62 @@ Tx-intent response contract (`POST /v1/tx-intents/...`):
   "nonce": 7,
   "genesisHash": "0x...",
   "specVersion": 1,
-  "transactionVersion": 1
+  "transactionVersion": 1,
+  "security": {
+    "intentId": "uuid",
+    "intentDigestSha256": "0x...",
+    "signerPayloadDigestSha256": "0x...",
+    "callDataDigestSha256": "0x...",
+    "issuedAt": "2026-02-16T00:00:00Z",
+    "expiresAt": "2026-02-16T00:02:00Z"
+  }
 }
 ```
+
+Wallet-signed mutation quickstart (create):
+
+```bash
+BASE_GATEWAY="http://127.0.0.1:8080"
+DID="did:dtg:dev:alice"
+SIGNER_ACCOUNT="$(
+  cargo run -q -p did-chain-client --example wallet_tx_intent_submit -- \
+    account --signer-uri //Alice | jq -r '.signerAccount'
+)"
+
+CREATE_INTENT="$(
+  jq -n \
+    --arg did "${DID}" \
+    --arg vm "${DID}#key-1" \
+    --arg signerAccount "${SIGNER_ACCOUNT}" \
+    '{
+      did: $did,
+      controller: $did,
+      verificationMethod: [{
+        id: $vm,
+        controller: $did,
+        keyType: "ed25519",
+        publicKeyMultibase: "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      }],
+      authentication: [$vm],
+      assertionMethod: [$vm],
+      service: [],
+      actor: $did,
+      signerAccount: $signerAccount
+    }'
+)"
+
+curl -sS "${BASE_GATEWAY}/v1/tx-intents/dids" \
+  -H 'content-type: application/json' \
+  --data "${CREATE_INTENT}" > /tmp/intent-create.json
+
+cargo run -q -p did-chain-client --example wallet_tx_intent_submit -- \
+  sign-submit \
+  --ws-url ws://127.0.0.1:9944 \
+  --signer-uri //Alice \
+  --intent-file /tmp/intent-create.json
+```
+
+The submit command returns `receipt.extrinsicHash`; use it with `/v1/tx-status/{extrinsicHash}`.
 
 Tx-status response contract (`GET /v1/tx-status/{extrinsicHash}`):
 - Optional query: `blockHash=0x...` to check a specific block.
@@ -84,6 +137,11 @@ Tx-status response contract (`GET /v1/tx-status/{extrinsicHash}`):
 - `not_found`
 - `in_block`
 - `finalized`
+
+Expected handling:
+- `not_found`: wait and retry (transaction may still be propagating).
+- `in_block`: included but not finalized; continue polling.
+- `finalized`: terminal success for write flow.
 
 ### DID Representation And Content Negotiation (`#20`)
 
