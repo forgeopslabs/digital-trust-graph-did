@@ -22,6 +22,7 @@ Validation:
 Detection:
 - `OidcAuthSuccessRateLow`
 - elevated `/did/verify` failures
+- elevated `/oidc4vp/response/*` or `/oidc4vci/credentials` failures
 
 First actions:
 1. Check auth-state backend health (`authStateBackend`, store errors).
@@ -29,7 +30,7 @@ First actions:
 3. Enable stricter abuse profile if attack traffic suspected.
 
 Validation:
-- challenge -> verify -> token conversion returns to baseline
+- legacy and OIDC4 conversion paths return to baseline (`challenge -> verify -> token`, `request-object -> direct-post`, `offer -> token -> credentials`)
 
 ## Token Signing Failure
 

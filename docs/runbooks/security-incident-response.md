@@ -29,6 +29,8 @@ Applies to:
 Use logs and endpoint behavior to detect:
 
 - repeated `challenge_replayed` or `invalid_signature` in OIDC decisions.
+- repeated OIDC4VP submission rejections (`oidc4vp submission rejected`) with binding/replay reasons.
+- OIDC4VCI credential issuance rejections (`oidc4vci credential issue rejected`) with proof/nonce mismatches.
 - burst `429` responses (`rate_limit_exceeded`) from abuse controls.
 - unauthorized/stale version failures on lifecycle mutation endpoints.
 - unexpected VC revocation/verification mismatches.
@@ -38,11 +40,14 @@ Use logs and endpoint behavior to detect:
 1. Enable stricter temporary rate limits using:
    - `RATE_LIMIT_WINDOW_SECONDS`
    - `RATE_LIMIT_MAX_REQUESTS`
+   - prioritize OIDC4 high-risk scopes (`oidc4vp_direct_post*`, `oidc4vci_credential_issue`) first.
 2. Isolate affected relying party domains/client IDs if abuse is concentrated.
 3. Pause high-risk integrations through gateway policy routing if needed.
 4. Preserve evidence:
    - request IDs
    - relevant auth/lifecycle decision logs
+   - OIDC4 request-object IDs and transaction IDs
+   - credential `jti` / anchor IDs for affected issuance sessions
    - timeline of challenge issuance and verification attempts
 
 ## Key Compromise Playbook
@@ -62,6 +67,7 @@ Use logs and endpoint behavior to detect:
 1. Restore normal rate-limit thresholds after attack traffic stabilizes.
 2. Re-run security regression tests locally/CI (`security-regression` job).
 3. Verify readiness endpoints and successful end-to-end auth flow.
+   - include OIDC4VP and OIDC4VCI path validation, not only legacy DID-auth.
 4. Document root cause, blast radius, and residual risk.
 
 ## Communication Checklist
@@ -77,3 +83,9 @@ Use logs and endpoint behavior to detect:
 - reduce challenge/token TTL where feasible.
 - tune rate limits for high-risk endpoints.
 - add regression tests for any newly discovered attack path.
+
+## OIDC4 References
+
+- `docs/architecture/security-threat-model.md`
+- `docs/runbooks/abuse-mitigation-policy.md`
+- `docs/runbooks/oidc-rp-integration-sample.md`

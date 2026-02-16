@@ -1,10 +1,11 @@
-# Security Threat Model (M3-02)
+# Security Threat Model (M8 OIDC4VP/OIDC4VCI)
 
-This threat model covers authentication and DID lifecycle operations for:
+This threat model covers authentication, DID lifecycle, and credential issuance flows for:
 
 - `services/oidc-bridge-service`
 - `services/resolver-service`
 - `services/vc-service`
+- `services/api-gateway`
 
 It is aligned to:
 
@@ -16,73 +17,73 @@ It is aligned to:
 
 Critical assets:
 
-- DID private keys and recovery commitments.
-- DID-auth challenge lifecycle (`/did/challenge` -> `/did/verify` -> `/token`).
-- DID state transition authority (`create/update/rotate/recover/deactivate`).
-- VC issuance and revocation status integrity.
+- DID verification keys and recovery commitments.
+- Legacy DID-auth artifacts (`challenge`, `authorization code`, `token`).
+- OIDC4VP artifacts (`request_object`, `request_object_id`, `transaction_id`, `vp_token`, `presentation_submission`).
+- OIDC4VCI artifacts (`credential_offer`, `pre-authorized_code`, `access_token`, `c_nonce`, proof JWT, issued credential JWT).
+- VC/VP anchor integrity (`anchorId`, encrypted reference, content hash).
 
 Security objectives:
 
-- Only key holders can authenticate and mutate DID state.
-- Replay and substitution attempts are rejected deterministically.
-- Domain/audience binding is explicit in challenge material.
-- Compromised keys can be rotated/recovered/deactivated with auditable trails.
+- only DID key holders can authenticate and satisfy proof requirements.
+- replay, tampering, and substitution are rejected deterministically.
+- verifier/issuer binding remains explicit (`client_id`, `redirect_uri`, `aud`, `nonce`, `state`, `session_id`).
+- abuse pressure is rate-limited with fail-closed behavior and auditable decisions.
+- credential/verification artifacts remain traceable through logs and anchor records.
 
 ## Trust Boundaries
 
-1. Client boundary: browser/mobile/backend callers to gateway/service endpoints.
-2. Service boundary: gateway <-> resolver/oidc/vc internal hops.
-3. Chain/runtime boundary: resolver runtime-backed state and event sourcing.
-4. Key custody boundary: signer private key material remains client-side.
+1. Client boundary: browsers/mobile wallets/RP backends invoking gateway auth APIs.
+2. Gateway boundary: external ingress to internal OIDC/resolver/VC services.
+3. Service boundary: OIDC bridge dependencies on resolver DID state and anchor APIs.
+4. Runtime boundary: resolver chain/runtime-backed DID state and finalization guarantees.
+5. Key custody boundary: DID signing keys remain client-side; server keys only sign OIDC service tokens.
 
 ## Threat Scenarios and Controls
 
 | Threat Vector | Entry Point | Primary Impact | Controls | Residual Risk |
 | --- | --- | --- | --- | --- |
-| Nonce/challenge replay | `POST /did/verify` | Unauthorized re-use of previous auth proof | Challenge `used` guard, expiry enforcement, replay test coverage (`security_nonce_replay_is_rejected`) | Replay window exists until first successful verify; bounded by one-time-use and TTL |
-| Phishing domain mismatch | `POST /did/challenge`, `GET /authorize` | User signs for attacker-controlled relying party | Domain/audience/client binding inside signed challenge message; redirect URI validation and client consistency checks | Users can still approve malicious domains if wallet UX does not surface domain clearly |
-| Signature substitution | `POST /did/verify` | Attacker replays signature with alternate key context | DID resolver key lookup by `verificationMethodId`, Ed25519 verification, negative security test (`security_signature_substitution_is_rejected`) | Compromise of registered key still enables valid signatures until rotated/deactivated |
-| Key compromise | DID lifecycle + auth | Full impersonation / unauthorized updates | Runtime ownership checks, key rotation/recovery/deactivation flows, incident runbook actions, revocation anchoring for VC | Detection latency before compromise is reported and containment completed |
-| Protocol downgrade | OIDC + JWT VC verification | Acceptance of weaker/legacy verification path | Explicit algorithm restrictions (`EdDSA`), strict grant type checks (`authorization_code`), policy-driven VC validation | Future protocol extensions can reintroduce downgrade paths if not gated by ADR review |
+| DID-auth nonce/challenge replay | `POST /did/verify` | Unauthorized reuse of signed challenge | One-time challenge marker, expiry checks, replay tests (`security_nonce_replay_is_rejected`) | Replay window bounded by challenge TTL before first successful verify |
+| OIDC4VP request-object replay or binding substitution | `POST /oidc4vp/request-object/validate`, `POST /oidc4vp/response/direct-post*` | Verifier accepts VP response for wrong client/session transaction | Signed request object validation, nonce/state/session/transaction binding checks, one-time submission tracking, security tests (`security_oidc4vp_binding_substitution_is_rejected`) | Malicious wallet UX can still trick users to approve attacker-owned contexts |
+| OIDC4VP tampering | `POST /oidc4vp/response/direct-post.jwt` | Forged VP response accepted | JWT signature verification, expiry checks, tamper regression tests | Key theft of trusted signer still allows valid signatures until rotated |
+| OIDC4VCI proof subject substitution | `POST /oidc4vci/credentials` | Credential issuance to attacker identity using another issuance session | Proof JWT checks (`iss`/`sub` vs token subject, `aud` issuer, `nonce` c_nonce), DID-key verification by `kid`, security test (`security_oidc4vci_subject_substitution_is_rejected`) | Stolen subject key can still satisfy proof until compromise is contained |
+| Pre-authorized-code replay / flow abuse | `POST /token` | Token minting abuse, nonce churn, service degradation | One-time offer redemption + c_nonce rotation, replay conflicts, fixed-window abuse controls, OIDC scope-specific limits | Distributed abuse across many identities may still pressure infrastructure |
+| Anchor mismatch injection | Resolver anchor API via OIDC4 submission paths | VC/VP tamper evidence bypass | Existing-anchor parity checks (reference/hash), reject conflict, deterministic bad-request responses | Upstream resolver outage can block issuance/verification (fail closed) |
 
-## Abuse Controls (Rate Limiting)
+## Abuse Controls and Logging
 
-Public endpoint abuse controls are implemented as fixed-window per-identity limits:
+Rate limiting is enforced at gateway and OIDC bridge layers.
 
-- OIDC bridge scopes:
-  - `authorize`
-  - `token_exchange`
-  - `did_challenge`
-  - `did_verify`
-- Resolver scopes:
-  - `did_create`
-  - `did_update`
-  - `did_rotate_key`
-  - `did_deactivate`
-  - `did_recover`
+- Baseline OIDC bridge controls:
+  - `RATE_LIMIT_WINDOW_SECONDS` (default `60`)
+  - `RATE_LIMIT_MAX_REQUESTS` (default `120`)
+- Tightened OIDC4 high-risk scope cap:
+  - `oidc4vp_direct_post_response`
+  - `oidc4vp_direct_post_jwt_response`
+  - `oidc4vci_credential_issue`
+  - effective max is `min(RATE_LIMIT_MAX_REQUESTS, 60)`.
 
-Identity extraction order: `x-forwarded-for`, then `x-real-ip`, then `unknown`.
+Forensics-oriented logs include:
 
-Configuration:
-
-- `RATE_LIMIT_WINDOW_SECONDS`
-- `RATE_LIMIT_MAX_REQUESTS`
-
-429 responses are emitted with structured error payload (`code=429`).
+- `abuse_control_decision` with `scope`, `identity`, `request_id`, `method`, `path`, and effective threshold.
+- `oidc4vp_submission` with acceptance/rejection outcome, mode, request/transaction/session binding identifiers.
+- `oidc4vci_credential_issue` success/rejection with credential configuration and proof context.
 
 ## Security Regression Coverage
 
-Automated regression coverage includes:
+Security regression suite (CI job `security-regression`) includes:
 
-- OIDC signature substitution rejection.
-- OIDC nonce/challenge replay rejection.
-- OIDC rate-limit rejection behavior.
-- Resolver mutation endpoint rate-limit rejection behavior.
-
-CI job: `security-regression` in `.github/workflows/ci.yml`.
+- legacy DID-auth replay/substitution/rate-limit tests (`security_*`).
+- OIDC4VP substitution and rate-limit abuse tests:
+  - `security_oidc4vp_binding_substitution_is_rejected`
+  - `security_oidc4vp_rate_limit_blocks_repeated_request_object_creation`
+- OIDC4VCI subject substitution test:
+  - `security_oidc4vci_subject_substitution_is_rejected`
+- high-risk OIDC scope cap validation:
+  - `security_oidc4_high_risk_scopes_use_tighter_rate_limit_cap`
 
 ## Out of Scope / Follow-Ups
 
-- Multi-region Redis failover automation and game-day cadence tuning.
-- Automated anomaly scoring for auth decision telemetry.
-- Hardware-backed key custody attestation.
+- adaptive anomaly detection (beyond fixed-window controls).
+- wallet attestation/hardware custody guarantees.
+- automated multi-region failover policy tuning under coordinated abuse events.

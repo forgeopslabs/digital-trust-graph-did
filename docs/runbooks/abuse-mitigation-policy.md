@@ -42,6 +42,7 @@ Configuration environment variables:
 - upstream service defaults:
   - `RATE_LIMIT_WINDOW_SECONDS` (default `60`)
   - `RATE_LIMIT_MAX_REQUESTS` (default `120`)
+  - OIDC4 high-risk endpoint cap (effective): `min(RATE_LIMIT_MAX_REQUESTS, 60)`
 
 ### OIDC Bridge Protected Scopes
 
@@ -49,6 +50,19 @@ Configuration environment variables:
 - `POST /token`
 - `POST /did/challenge`
 - `POST /did/verify`
+- `POST /oidc4vp/request-object`
+- `POST /oidc4vp/request-object/validate`
+- `POST /oidc4vp/response/direct-post`
+- `POST /oidc4vp/response/direct-post.jwt`
+- `POST /oidc4vci/credential-offers`
+- `GET /oidc4vci/credential-offers/{offer_id}`
+- `POST /oidc4vci/credentials`
+
+High-risk OIDC4 scopes with tighter cap:
+
+- `oidc4vp_direct_post_response`
+- `oidc4vp_direct_post_jwt_response`
+- `oidc4vci_credential_issue`
 
 ### Resolver Protected Scopes
 
@@ -74,6 +88,8 @@ When blocked, services return:
 3. If needed, reduce `ABUSE_BURST_MAX_REQUESTS` and `ABUSE_SUSTAINED_MAX_REQUESTS`.
 4. Prefer tightening high-risk scopes before broad global restrictions.
 5. Track request IDs and abuse decision logs for forensics.
+
+For OIDC4 incidents, prioritize reducing traffic against high-risk scopes first, then apply global tightening if attack traffic remains distributed.
 
 ## Emergency Rollback
 

@@ -1706,7 +1706,21 @@ impl RateLimiter {
         }
     }
 
-    async fn allow(&self, key: &str) -> bool {
+    fn max_requests_for_scope(&self, scope: &str) -> u32 {
+        if matches!(
+            scope,
+            "oidc4vp_direct_post_response"
+                | "oidc4vp_direct_post_jwt_response"
+                | "oidc4vci_credential_issue"
+        ) {
+            self.max_requests
+                .min(DEFAULT_HIGH_RISK_OIDC_RATE_LIMIT_MAX_REQUESTS)
+        } else {
+            self.max_requests
+        }
+    }
+
+    async fn allow(&self, key: &str, max_requests: u32) -> bool {
         let now = Utc::now();
         let mut entries = self.entries.write().await;
         let entry = entries
@@ -1722,7 +1736,7 @@ impl RateLimiter {
             entry.count = 0;
         }
 
-        if entry.count >= self.max_requests {
+        if entry.count >= max_requests {
             return false;
         }
 
@@ -1811,6 +1825,7 @@ const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
 const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 600;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
+const DEFAULT_HIGH_RISK_OIDC_RATE_LIMIT_MAX_REQUESTS: u32 = 60;
 const DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS: i64 = 30;
 const DEFAULT_REDIS_OPERATION_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_REDIS_OPERATION_RETRIES: usize = 2;
@@ -2009,6 +2024,9 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "authStateCleanupIntervalSeconds": state.auth_state_cleanup_interval_seconds,
         "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
         "rateLimitMaxRequests": state.rate_limiter.max_requests,
+        "rateLimitHighRiskOidcMaxRequests": state
+            .rate_limiter
+            .max_requests_for_scope("oidc4vci_credential_issue"),
         "resolverBaseUrl": state.resolver_base_url
     })))
 }
@@ -2024,19 +2042,30 @@ async fn rate_limit_middleware(
 
     if let Some(scope) = scope {
         let identity = rate_limit_identity(request.headers());
+        let request_id = request
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("missing");
+        let max_requests = state.rate_limiter.max_requests_for_scope(scope);
         let key = format!("{scope}:{identity}");
-        if !state.rate_limiter.allow(&key).await {
+        if !state.rate_limiter.allow(&key, max_requests).await {
             warn!(
                 event = "abuse_control_decision",
                 result = "rejected",
                 reason = "rate_limit_exceeded",
                 scope = scope,
+                request_id = request_id,
                 identity = %identity,
+                method = %method,
+                path = %path,
+                max_requests = max_requests,
+                window_seconds = state.rate_limiter.window_seconds,
                 "request rejected by rate limiter"
             );
             return ApiError::TooManyRequests(format!(
-                "rate limit exceeded for {scope}; retry in {} seconds",
-                state.rate_limiter.window_seconds
+                "rate limit exceeded for {scope} ({max_requests}/{}s); retry in {} seconds",
+                state.rate_limiter.window_seconds, state.rate_limiter.window_seconds
             ))
             .into_response();
         }
@@ -2453,6 +2482,34 @@ async fn verify_oidc4vci_proof_jwt(
 }
 
 async fn issue_oidc4vci_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<Oidc4VciCredentialRequest>,
+) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
+    let credential_configuration_id = request.credential_configuration_id.clone();
+    let credential_configuration_ids = request.credential_configuration_ids.clone();
+    let proof_type = request.proof.proof_type.clone();
+    let deferred = request.deferred;
+    let has_authorization = headers.contains_key(axum::http::header::AUTHORIZATION);
+
+    let result = issue_oidc4vci_credential_internal(State(state), headers, Json(request)).await;
+    if let Err(error) = &result {
+        warn!(
+            event = "oidc4vci_credential_issue",
+            result = "rejected",
+            reason = %api_error_message(error),
+            credential_configuration_id = ?credential_configuration_id,
+            credential_configuration_ids = ?credential_configuration_ids,
+            proof_type = %proof_type,
+            deferred = ?deferred,
+            has_authorization = has_authorization,
+            "oidc4vci credential issue rejected"
+        );
+    }
+    result
+}
+
+async fn issue_oidc4vci_credential_internal(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<Oidc4VciCredentialRequest>,
@@ -3262,8 +3319,36 @@ async fn handle_oidc4vp_direct_post_response(
         vp_token: &request.vp_token,
         presentation_submission: &request.presentation_submission,
     };
-    let response = process_oidc4vp_submission(&state, "direct_post", &binding).await?;
-    Ok(Json(response))
+    let result = process_oidc4vp_submission(&state, "direct_post", &binding).await;
+    match result {
+        Ok(response) => {
+            info!(
+                event = "oidc4vp_submission",
+                result = "accepted",
+                mode = "direct_post",
+                request_object_id = %response.request_object_id,
+                transaction_id = %response.transaction_id,
+                client_id = %request.client_id,
+                session_id = %request.session_id,
+                "oidc4vp submission accepted"
+            );
+            Ok(Json(response))
+        }
+        Err(error) => {
+            warn!(
+                event = "oidc4vp_submission",
+                result = "rejected",
+                mode = "direct_post",
+                request_object_id = %request.request_object_id,
+                transaction_id = %request.transaction_id,
+                client_id = %request.client_id,
+                session_id = %request.session_id,
+                reason = %api_error_message(&error),
+                "oidc4vp submission rejected"
+            );
+            Err(error)
+        }
+    }
 }
 
 async fn handle_oidc4vp_direct_post_jwt_response(
@@ -3273,12 +3358,48 @@ async fn handle_oidc4vp_direct_post_jwt_response(
     state.maybe_cleanup_expired_auth_state().await?;
     ensure_non_empty("response_jwt", &request.response_jwt)?;
 
-    let claims_value = decode_and_verify_jwt(&state, &request.response_jwt)?;
-    let claims: Oidc4VpDirectPostJwtClaims = serde_json::from_value(claims_value)
-        .map_err(|_| ApiError::BadRequest("direct_post.jwt claims are invalid".to_string()))?;
+    let claims_value = decode_and_verify_jwt(&state, &request.response_jwt).inspect_err(|error| {
+        warn!(
+            event = "oidc4vp_submission",
+            result = "rejected",
+            mode = "direct_post.jwt",
+            request_object_id = "unknown",
+            transaction_id = "unknown",
+            client_id = "unknown",
+            session_id = "unknown",
+            reason = %api_error_message(error),
+            "oidc4vp direct_post.jwt rejected before claims decode"
+        );
+    })?;
+    let claims: Oidc4VpDirectPostJwtClaims = serde_json::from_value(claims_value).map_err(|_| {
+        let error = ApiError::BadRequest("direct_post.jwt claims are invalid".to_string());
+        warn!(
+            event = "oidc4vp_submission",
+            result = "rejected",
+            mode = "direct_post.jwt",
+            request_object_id = "unknown",
+            transaction_id = "unknown",
+            client_id = "unknown",
+            session_id = "unknown",
+            reason = %api_error_message(&error),
+            "oidc4vp direct_post.jwt claims are invalid"
+        );
+        error
+    })?;
     if let Some(exp) = claims.exp
         && exp < Utc::now().timestamp()
     {
+        warn!(
+            event = "oidc4vp_submission",
+            result = "rejected",
+            mode = "direct_post.jwt",
+            request_object_id = %claims.request_object_id,
+            transaction_id = %claims.transaction_id,
+            client_id = %claims.client_id,
+            session_id = %claims.session_id,
+            reason = "direct_post.jwt has expired",
+            "oidc4vp direct_post.jwt has expired"
+        );
         return Err(ApiError::BadRequest(
             "direct_post.jwt has expired".to_string(),
         ));
@@ -3295,8 +3416,36 @@ async fn handle_oidc4vp_direct_post_jwt_response(
         vp_token: &claims.vp_token,
         presentation_submission: &claims.presentation_submission,
     };
-    let response = process_oidc4vp_submission(&state, "direct_post.jwt", &binding).await?;
-    Ok(Json(response))
+    let result = process_oidc4vp_submission(&state, "direct_post.jwt", &binding).await;
+    match result {
+        Ok(response) => {
+            info!(
+                event = "oidc4vp_submission",
+                result = "accepted",
+                mode = "direct_post.jwt",
+                request_object_id = %response.request_object_id,
+                transaction_id = %response.transaction_id,
+                client_id = %claims.client_id,
+                session_id = %claims.session_id,
+                "oidc4vp submission accepted"
+            );
+            Ok(Json(response))
+        }
+        Err(error) => {
+            warn!(
+                event = "oidc4vp_submission",
+                result = "rejected",
+                mode = "direct_post.jwt",
+                request_object_id = %claims.request_object_id,
+                transaction_id = %claims.transaction_id,
+                client_id = %claims.client_id,
+                session_id = %claims.session_id,
+                reason = %api_error_message(&error),
+                "oidc4vp submission rejected"
+            );
+            Err(error)
+        }
+    }
 }
 
 async fn create_challenge(
@@ -4844,6 +4993,18 @@ fn log_token_decision(result: &str, reason: &str, client_id: &str, did: Option<&
     }
 }
 
+fn api_error_message(error: &ApiError) -> &str {
+    match error {
+        ApiError::BadRequest(message)
+        | ApiError::NotFound(message)
+        | ApiError::Conflict(message)
+        | ApiError::TooManyRequests(message)
+        | ApiError::ServiceUnavailable(message)
+        | ApiError::Upstream(message)
+        | ApiError::Internal(message) => message.as_str(),
+    }
+}
+
 fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
     if method == axum::http::Method::GET && path.starts_with("/oidc4vci/credential-offers/") {
         return Some("oidc4vci_credential_offer_get");
@@ -6007,6 +6168,232 @@ mod tests {
         assert_eq!(body.code, "429");
 
         handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[test]
+    fn security_oidc4_high_risk_scopes_use_tighter_rate_limit_cap() {
+        let limiter = RateLimiter::new(60, 120);
+        assert_eq!(limiter.max_requests_for_scope("oidc4vci_credential_issue"), 60);
+        assert_eq!(limiter.max_requests_for_scope("oidc4vp_direct_post_response"), 60);
+        assert_eq!(
+            limiter.max_requests_for_scope("oidc4vp_direct_post_jwt_response"),
+            60
+        );
+        assert_eq!(limiter.max_requests_for_scope("did_challenge"), 120);
+    }
+
+    #[tokio::test]
+    async fn security_oidc4vp_rate_limit_blocks_repeated_request_object_creation() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            1,
+        );
+        let (base_url, handle) = spawn_test_server(build_app(state)).await;
+        let client = Client::new();
+        let payload = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-rl".to_string(),
+            state: "state-rl".to_string(),
+            session_id: "session-rl".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-rate-limit",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+
+        let first = client
+            .post(format!("{base_url}/oidc4vp/request-object"))
+            .header("x-forwarded-for", "198.51.100.7")
+            .json(&payload)
+            .send()
+            .await
+            .expect("first request-object request");
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = client
+            .post(format!("{base_url}/oidc4vp/request-object"))
+            .header("x-forwarded-for", "198.51.100.7")
+            .json(&payload)
+            .send()
+            .await
+            .expect("second request-object request");
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: ErrorResponse = second.json().await.expect("rate limit body");
+        assert_eq!(body.code, "429");
+        assert!(body.message.contains("oidc4vp_request_object_create"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn security_oidc4vp_binding_substitution_is_rejected() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-sub".to_string(),
+            state: "state-sub".to_string(),
+            session_id: "session-sub".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-substitution",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+
+        let substitution = handle_oidc4vp_direct_post_response(
+            State(state),
+            Json(Oidc4VpDirectPostResponseRequest {
+                request_object_id: created.request_object_id,
+                client_id: "attacker-ui".to_string(),
+                redirect_uri: create_request.redirect_uri,
+                nonce: create_request.nonce,
+                state: create_request.state,
+                session_id: create_request.session_id,
+                transaction_id: created.transaction_id,
+                vp_token: "a.b.c".to_string(),
+                presentation_submission: json!({
+                    "id": "submission-sub",
+                    "descriptor_map": [{
+                        "id": "input-1",
+                        "path": "$.vp_token",
+                        "format": "jwt_vp_json"
+                    }]
+                }),
+            }),
+        )
+        .await
+        .expect_err("binding substitution should fail");
+        match substitution {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("binding"), "{message}");
+            }
+            _ => panic!("expected bad request for binding substitution"),
+        }
+    }
+
+    #[tokio::test]
+    async fn security_oidc4vci_subject_substitution_is_rejected() {
+        let did = "did:dtg:dev:issuer-flow-substitution";
+        let verification_method_id = format!("{did}#key-1");
+        let did_signing_key = SigningKey::from_bytes(&[112u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                did_signing_key.verifying_key().to_bytes(),
+            ),
+            resolver_metadata(1, 230, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let _offer = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: did.to_string(),
+                pre_authorized_code: Some("pre-auth-substitution-1".to_string()),
+                issuer_state: Some("issuer-state-substitution-1".to_string()),
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("offer should be created")
+        .0;
+
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-substitution-1".to_string()),
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("pre-authorized token should be issued");
+        let current_nonce = token.c_nonce.clone().expect("token should carry c_nonce");
+
+        let substituted_proof = sign_compact_jwt_with_did_key(
+            &did_signing_key,
+            &verification_method_id,
+            "openid4vci-proof+jwt",
+            json!({
+                "iss": "did:dtg:dev:attacker",
+                "sub": "did:dtg:dev:attacker",
+                "aud": state.issuer,
+                "nonce": current_nonce,
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp()
+            }),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("authorization header"),
+        );
+        let error = issue_oidc4vci_credential(
+            State(state),
+            headers,
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: substituted_proof,
+                },
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("subject substitution must be rejected");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("issuer does not match token subject"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request for proof subject substitution"),
+        }
+
         resolver_handle.abort();
     }
 
