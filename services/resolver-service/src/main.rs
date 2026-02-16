@@ -22,6 +22,7 @@ use did_resolver::{
 use did_runtime::{DidRuntime, RuntimeErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tower_http::{
     cors::CorsLayer,
@@ -52,6 +53,8 @@ struct AppState {
     backend: ResolverBackend,
     runtime_min_balance: u128,
     rate_limiter: RateLimiter,
+    tx_intent_ttl_seconds: i64,
+    tx_intent_signer_limiter: RateLimiter,
 }
 
 #[derive(Clone, Debug)]
@@ -121,9 +124,23 @@ struct TxStatusQuery {
     block_hash: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TxIntentSecurityMetadata {
+    intent_id: String,
+    intent_digest_sha256: String,
+    signer_payload_digest_sha256: String,
+    call_data_digest_sha256: String,
+    issued_at: chrono::DateTime<Utc>,
+    expires_at: chrono::DateTime<Utc>,
+}
+
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
+const DEFAULT_TX_INTENT_TTL_SECONDS: i64 = 120;
+const DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS: i64 = 60;
+const DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS: u32 = 30;
 const DID_JSON_MEDIA_TYPE: &str = "application/did+json";
 const DID_JSON_LD_MEDIA_TYPE: &str = "application/did+ld+json";
 const DID_LD_PROFILE_MEDIA_TYPE: &str = "application/ld+json";
@@ -190,11 +207,31 @@ async fn main() {
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(DEFAULT_RATE_LIMIT_MAX_REQUESTS)
         .max(1);
+    let tx_intent_ttl_seconds = std::env::var("TX_INTENT_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_TX_INTENT_TTL_SECONDS)
+        .max(1);
+    let tx_intent_signer_window_seconds = std::env::var("TX_INTENT_SIGNER_RATE_LIMIT_WINDOW_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS)
+        .max(1);
+    let tx_intent_signer_max_requests = std::env::var("TX_INTENT_SIGNER_RATE_LIMIT_MAX_REQUESTS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS)
+        .max(1);
 
     let state = AppState {
         backend,
         runtime_min_balance,
         rate_limiter: RateLimiter::new(rate_limit_window_seconds, rate_limit_max_requests),
+        tx_intent_ttl_seconds,
+        tx_intent_signer_limiter: RateLimiter::new(
+            tx_intent_signer_window_seconds,
+            tx_intent_signer_max_requests,
+        ),
     };
     let app = build_app(state.clone());
 
@@ -210,6 +247,9 @@ async fn main() {
         runtime_min_balance = state.runtime_min_balance,
         rate_limit_window_seconds = rate_limit_window_seconds,
         rate_limit_max_requests = rate_limit_max_requests,
+        tx_intent_ttl_seconds = state.tx_intent_ttl_seconds,
+        tx_intent_signer_window_seconds = state.tx_intent_signer_limiter.window_seconds,
+        tx_intent_signer_max_requests = state.tx_intent_signer_limiter.max_requests,
         "starting resolver service"
     );
 
@@ -283,7 +323,10 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
             "status": "ready",
             "backend": "inmemory",
             "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
-            "rateLimitMaxRequests": state.rate_limiter.max_requests
+            "rateLimitMaxRequests": state.rate_limiter.max_requests,
+            "txIntentTtlSeconds": state.tx_intent_ttl_seconds,
+            "txIntentSignerRateLimitWindowSeconds": state.tx_intent_signer_limiter.window_seconds,
+            "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests
         }),
         ResolverBackend::Runtime(engine) => {
             let finalized_block = engine
@@ -295,7 +338,10 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
                 "backend": "runtime",
                 "finalizedBlock": finalized_block,
                 "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
-                "rateLimitMaxRequests": state.rate_limiter.max_requests
+                "rateLimitMaxRequests": state.rate_limiter.max_requests,
+                "txIntentTtlSeconds": state.tx_intent_ttl_seconds,
+                "txIntentSignerRateLimitWindowSeconds": state.tx_intent_signer_limiter.window_seconds,
+                "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests
             })
         }
         ResolverBackend::Chain(engine) => {
@@ -308,7 +354,10 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
                 "backend": "chain",
                 "finalizedBlock": finalized_block,
                 "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
-                "rateLimitMaxRequests": state.rate_limiter.max_requests
+                "rateLimitMaxRequests": state.rate_limiter.max_requests,
+                "txIntentTtlSeconds": state.tx_intent_ttl_seconds,
+                "txIntentSignerRateLimitWindowSeconds": state.tx_intent_signer_limiter.window_seconds,
+                "txIntentSignerRateLimitMaxRequests": state.tx_intent_signer_limiter.max_requests
             })
         }
     };
@@ -976,12 +1025,30 @@ async fn create_did_tx_intent(
     State(state): State<AppState>,
     Json(payload): Json<TxIntentRequest<CreateDidRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    enforce_tx_intent_signer_limit(
+        &state,
+        "did.create",
+        payload.request.did.as_str(),
+        payload.signer_account.as_str(),
+    )
+    .await?;
+
     let chain = require_chain_backend(&state.backend)?;
     let intent = chain
-        .create_did_tx_intent(&payload.signer_account, payload.request)
+        .create_did_tx_intent(payload.signer_account.as_str(), payload.request)
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(json!(intent)))
+    let (response, security) = tx_intent_response(&intent, state.tx_intent_ttl_seconds);
+    log_tx_intent_issued(
+        "did.create",
+        intent.did.as_str(),
+        intent.signer_account.as_str(),
+        intent.nonce,
+        intent.spec_version,
+        intent.transaction_version,
+        &security,
+    );
+    Ok(Json(response))
 }
 
 async fn update_did_tx_intent(
@@ -989,12 +1056,30 @@ async fn update_did_tx_intent(
     Path(did): Path<String>,
     Json(payload): Json<TxIntentRequest<UpdateDidRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    enforce_tx_intent_signer_limit(
+        &state,
+        "did.update",
+        did.as_str(),
+        payload.signer_account.as_str(),
+    )
+    .await?;
+
     let chain = require_chain_backend(&state.backend)?;
     let intent = chain
-        .update_did_tx_intent(&payload.signer_account, &did, payload.request)
+        .update_did_tx_intent(payload.signer_account.as_str(), &did, payload.request)
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(json!(intent)))
+    let (response, security) = tx_intent_response(&intent, state.tx_intent_ttl_seconds);
+    log_tx_intent_issued(
+        "did.update",
+        intent.did.as_str(),
+        intent.signer_account.as_str(),
+        intent.nonce,
+        intent.spec_version,
+        intent.transaction_version,
+        &security,
+    );
+    Ok(Json(response))
 }
 
 async fn rotate_key_tx_intent(
@@ -1002,12 +1087,30 @@ async fn rotate_key_tx_intent(
     Path(did): Path<String>,
     Json(payload): Json<TxIntentRequest<RotateKeyRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    enforce_tx_intent_signer_limit(
+        &state,
+        "did.rotate_keys",
+        did.as_str(),
+        payload.signer_account.as_str(),
+    )
+    .await?;
+
     let chain = require_chain_backend(&state.backend)?;
     let intent = chain
-        .rotate_key_tx_intent(&payload.signer_account, &did, payload.request)
+        .rotate_key_tx_intent(payload.signer_account.as_str(), &did, payload.request)
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(json!(intent)))
+    let (response, security) = tx_intent_response(&intent, state.tx_intent_ttl_seconds);
+    log_tx_intent_issued(
+        "did.rotate_keys",
+        intent.did.as_str(),
+        intent.signer_account.as_str(),
+        intent.nonce,
+        intent.spec_version,
+        intent.transaction_version,
+        &security,
+    );
+    Ok(Json(response))
 }
 
 async fn deactivate_did_tx_intent(
@@ -1015,12 +1118,30 @@ async fn deactivate_did_tx_intent(
     Path(did): Path<String>,
     Json(payload): Json<TxIntentRequest<DeactivateDidRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    enforce_tx_intent_signer_limit(
+        &state,
+        "did.deactivate",
+        did.as_str(),
+        payload.signer_account.as_str(),
+    )
+    .await?;
+
     let chain = require_chain_backend(&state.backend)?;
     let intent = chain
-        .deactivate_did_tx_intent(&payload.signer_account, &did, payload.request)
+        .deactivate_did_tx_intent(payload.signer_account.as_str(), &did, payload.request)
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(json!(intent)))
+    let (response, security) = tx_intent_response(&intent, state.tx_intent_ttl_seconds);
+    log_tx_intent_issued(
+        "did.deactivate",
+        intent.did.as_str(),
+        intent.signer_account.as_str(),
+        intent.nonce,
+        intent.spec_version,
+        intent.transaction_version,
+        &security,
+    );
+    Ok(Json(response))
 }
 
 async fn recover_did_tx_intent(
@@ -1028,12 +1149,30 @@ async fn recover_did_tx_intent(
     Path(did): Path<String>,
     Json(payload): Json<TxIntentRequest<RecoverDidRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    enforce_tx_intent_signer_limit(
+        &state,
+        "did.recover",
+        did.as_str(),
+        payload.signer_account.as_str(),
+    )
+    .await?;
+
     let chain = require_chain_backend(&state.backend)?;
     let intent = chain
-        .recover_did_tx_intent(&payload.signer_account, &did, payload.request)
+        .recover_did_tx_intent(payload.signer_account.as_str(), &did, payload.request)
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(json!(intent)))
+    let (response, security) = tx_intent_response(&intent, state.tx_intent_ttl_seconds);
+    log_tx_intent_issued(
+        "did.recover",
+        intent.did.as_str(),
+        intent.signer_account.as_str(),
+        intent.nonce,
+        intent.spec_version,
+        intent.transaction_version,
+        &security,
+    );
+    Ok(Json(response))
 }
 
 async fn get_tx_status(
@@ -1056,6 +1195,113 @@ fn require_chain_backend(backend: &ResolverBackend) -> Result<&ChainResolverEngi
             "tx intents are supported only when RESOLVER_BACKEND=chain".to_string(),
         )),
     }
+}
+
+async fn enforce_tx_intent_signer_limit(
+    state: &AppState,
+    operation: &str,
+    did: &str,
+    signer_account: &str,
+) -> Result<(), ApiError> {
+    let signer_account = signer_account.trim();
+    if signer_account.is_empty() {
+        return Err(ApiError::BadRequest(
+            "signerAccount is required for tx intent requests".to_string(),
+        ));
+    }
+
+    let key = format!("tx_intent_signer:{}:{}", operation, signer_account.to_ascii_lowercase());
+    if !state.tx_intent_signer_limiter.allow(&key).await {
+        tracing::warn!(
+            event = "abuse_control_decision",
+            result = "rejected",
+            reason = "tx_intent_signer_rate_limit_exceeded",
+            scope = "tx_intent_signer",
+            operation = operation,
+            did = did,
+            signer_account = signer_account,
+            "request rejected by signer-specific tx intent limiter"
+        );
+        return Err(ApiError::TooManyRequests(format!(
+            "rate limit exceeded for tx_intent_signer; retry in {} seconds",
+            state.tx_intent_signer_limiter.window_seconds
+        )));
+    }
+    Ok(())
+}
+
+fn tx_intent_response(
+    intent: &did_chain_client::TxIntent,
+    ttl_seconds: i64,
+) -> (serde_json::Value, TxIntentSecurityMetadata) {
+    let issued_at = Utc::now();
+    let expires_at = issued_at + chrono::Duration::seconds(ttl_seconds.max(1));
+    let intent_digest_sha256 = sha256_hex(&[
+        intent.operation.as_bytes(),
+        intent.did.as_bytes(),
+        intent.signer_account.as_bytes(),
+        intent.signer_payload_hex.as_bytes(),
+        intent.call_data_hex.as_bytes(),
+        &intent.nonce.to_le_bytes(),
+        intent.genesis_hash.as_bytes(),
+        &intent.spec_version.to_le_bytes(),
+        &intent.transaction_version.to_le_bytes(),
+    ]);
+    let signer_payload_digest_sha256 = sha256_hex(&[intent.signer_payload_hex.as_bytes()]);
+    let call_data_digest_sha256 = sha256_hex(&[intent.call_data_hex.as_bytes()]);
+    let intent_id = format!(
+        "txi-{}-{}",
+        issued_at.timestamp_millis(),
+        &intent_digest_sha256[2..10]
+    );
+
+    let security = TxIntentSecurityMetadata {
+        intent_id,
+        intent_digest_sha256,
+        signer_payload_digest_sha256,
+        call_data_digest_sha256,
+        issued_at,
+        expires_at,
+    };
+
+    let mut payload = json!(intent);
+    payload["security"] = json!(security);
+    (payload, security)
+}
+
+fn log_tx_intent_issued(
+    operation: &str,
+    did: &str,
+    signer_account: &str,
+    nonce: u64,
+    spec_version: u32,
+    transaction_version: u32,
+    security: &TxIntentSecurityMetadata,
+) {
+    info!(
+        event = "did_tx_intent_issued",
+        operation = operation,
+        did = did,
+        signer_account = signer_account,
+        nonce = nonce,
+        spec_version = spec_version,
+        transaction_version = transaction_version,
+        intent_id = %security.intent_id,
+        intent_digest_sha256 = %security.intent_digest_sha256,
+        signer_payload_digest_sha256 = %security.signer_payload_digest_sha256,
+        call_data_digest_sha256 = %security.call_data_digest_sha256,
+        intent_issued_at = %security.issued_at.to_rfc3339(),
+        intent_expires_at = %security.expires_at.to_rfc3339(),
+        "wallet tx intent issued"
+    );
+}
+
+fn sha256_hex(chunks: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    format!("0x{}", hex::encode(hasher.finalize()))
 }
 
 fn mutation_response(
@@ -1316,12 +1562,77 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[test]
+    fn tx_intent_response_includes_security_metadata_with_digests() {
+        let intent = did_chain_client::TxIntent {
+            operation: "did.create".to_string(),
+            did: "did:dtg:dev:alice".to_string(),
+            signer_account: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".to_string(),
+            signer_payload_hex: format!("0x{}", "11".repeat(32)),
+            call_data_hex: format!("0x{}", "22".repeat(16)),
+            nonce: 7,
+            genesis_hash: format!("0x{}", "33".repeat(32)),
+            spec_version: 1,
+            transaction_version: 1,
+        };
+
+        let (response, security) = tx_intent_response(&intent, 120);
+        assert_eq!(response["operation"], json!("did.create"));
+        assert_eq!(response["did"], json!("did:dtg:dev:alice"));
+        assert_eq!(response["nonce"], json!(7));
+        assert_eq!(
+            response["security"]["intentDigestSha256"],
+            json!(security.intent_digest_sha256)
+        );
+        assert_eq!(security.intent_digest_sha256.len(), 66);
+        assert_eq!(security.signer_payload_digest_sha256.len(), 66);
+        assert_eq!(security.call_data_digest_sha256.len(), 66);
+        assert!(security.expires_at > security.issued_at);
+    }
+
+    #[tokio::test]
+    async fn tx_intent_signer_limiter_rejects_repeated_requests() {
+        let state = AppState {
+            backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
+            runtime_min_balance: 1_000,
+            rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(60, 1),
+        };
+
+        enforce_tx_intent_signer_limit(
+            &state,
+            "did.create",
+            "did:dtg:dev:alice",
+            "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+        )
+        .await
+        .expect("first request should pass");
+
+        let error = enforce_tx_intent_signer_limit(
+            &state,
+            "did.create",
+            "did:dtg:dev:alice",
+            "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+        )
+        .await
+        .expect_err("second request should be rate limited");
+
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
     #[tokio::test]
     async fn security_rate_limit_blocks_repeated_mutation_requests() {
         let state = AppState {
             backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
             runtime_min_balance: 1_000,
             rate_limiter: RateLimiter::new(60, 1),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                1,
+            ),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -1393,6 +1704,11 @@ mod tests {
             backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
             runtime_min_balance: 1_000,
             rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
+            ),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -1556,6 +1872,11 @@ mod tests {
             backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
             runtime_min_balance: 1_000,
             rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
+            ),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -1600,6 +1921,11 @@ mod tests {
             backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
             runtime_min_balance: 1_000,
             rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
+            ),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -1672,6 +1998,11 @@ mod tests {
             backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
             runtime_min_balance: 1_000,
             rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
+            ),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
@@ -1774,6 +2105,11 @@ mod tests {
             backend: ResolverBackend::InMemory(ResolverEngine::new(InMemoryDidStore::default())),
             runtime_min_balance: 1_000,
             rate_limiter: RateLimiter::new(60, 120),
+            tx_intent_ttl_seconds: DEFAULT_TX_INTENT_TTL_SECONDS,
+            tx_intent_signer_limiter: RateLimiter::new(
+                DEFAULT_TX_INTENT_SIGNER_WINDOW_SECONDS,
+                DEFAULT_TX_INTENT_SIGNER_MAX_REQUESTS,
+            ),
         };
         let (base_url, handle) = spawn_test_server(build_app(state)).await;
         let client = Client::new();
