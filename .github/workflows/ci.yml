@@ -129,6 +129,22 @@ jobs:
             exit 1
           fi
 
+  k8s-security-hardening:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup kustomize
+        uses: imranismail/setup-kustomize@v2
+
+      - name: Validate kubernetes hardening policies
+        run: |
+          chmod +x scripts/ops/validate_k8s_hardening.sh
+          chmod +x scripts/ops/tests/validate_k8s_hardening_test.sh
+          ./scripts/ops/tests/validate_k8s_hardening_test.sh
+
   security-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 30

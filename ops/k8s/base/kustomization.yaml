@@ -9,6 +9,7 @@ resources:
   - oidc-bridge-service.yaml
   - vc-service.yaml
   - network-policies.yaml
+  - admission-policies.yaml
   - mtls-istio.yaml
   - external-secrets.yaml
 labels:

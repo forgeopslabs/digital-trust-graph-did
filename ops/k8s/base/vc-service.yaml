@@ -17,12 +17,25 @@ spec:
       labels:
         app.kubernetes.io/name: vc-service
         app.kubernetes.io/component: vc
+      annotations:
+        security.digital-trust-graph.io/image-provenance: attested
     spec:
       serviceAccountName: vc-service
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: vc-service
           image: ghcr.io/keaz/digital-trust-graph/vc-service:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 8083
               name: http
@@ -36,6 +49,9 @@ spec:
                 configMapKeyRef:
                   name: dtg-runtime-config
                   key: rustLog
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /readyz
@@ -57,6 +73,9 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

@@ -25,6 +25,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] `security-regression` suite passes.
 - [ ] `security-supply-chain` workflow passes (SCA + SBOM + attestation).
 - [ ] `reliability-gates` workflow passes (soak, chaos, regression, canary policy).
+- [ ] `k8s-security-hardening` workflow check passes.
 - [ ] `w3c-interop-compatibility` workflow passes and report published.
 - [ ] Latest load baseline captured (`docs/runbooks/load-test-baseline.latest.json`).
 - [ ] SLO/alerting review completed (`docs/runbooks/slo-and-alerting.md`).
@@ -36,6 +37,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] HA auth/abuse cutover runbook reviewed (`docs/runbooks/ha-auth-abuse-state-cutover.md`).
 - [ ] Production manifests use shared HA backends (`OIDC_AUTH_STATE_BACKEND=redis`, `ABUSE_LIMIT_BACKEND=redis`).
 - [ ] Runtime secrets include `oidcAuthStateRedisUrl` and `abuseRedisUrl`.
+- [ ] Kubernetes hardening controls reviewed (`docs/runbooks/kubernetes-runtime-hardening.md`).
 
 4. Go-live sign-off gate
 - [ ] Release sign-off file created from `docs/releases/go-live-signoff.template.json`.

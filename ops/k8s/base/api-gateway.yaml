@@ -17,12 +17,25 @@ spec:
       labels:
         app.kubernetes.io/name: api-gateway
         app.kubernetes.io/component: edge
+      annotations:
+        security.digital-trust-graph.io/image-provenance: attested
     spec:
       serviceAccountName: api-gateway
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: api-gateway
           image: ghcr.io/keaz/digital-trust-graph/api-gateway:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 8080
               name: http
@@ -55,6 +68,8 @@ spec:
           volumeMounts:
             - name: dtg-state
               mountPath: /var/lib/dtg
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /readyz
@@ -80,6 +95,8 @@ spec:
         - name: dtg-state
           persistentVolumeClaim:
             claimName: dtg-shared-state
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
