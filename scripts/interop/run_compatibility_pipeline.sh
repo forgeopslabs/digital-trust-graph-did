@@ -7,6 +7,7 @@ REPORT_JSON="${OUTPUT_DIR}/did-compatibility-report.json"
 REPORT_MD="${OUTPUT_DIR}/did-compatibility-report.md"
 TRACKER_FILE="${ROOT_DIR}/docs/methods/did-nonconformance-tracker.v1.json"
 PROFILE_FILE="${ROOT_DIR}/docs/methods/did-dtg-conformance-profile.v1.json"
+EXTERNAL_MATRIX_FILE="${ROOT_DIR}/docs/methods/reports/external-interop-matrix.latest.json"
 
 mkdir -p "$OUTPUT_DIR"
 results_tmp="$(mktemp)"
@@ -36,17 +37,38 @@ run_check() {
     '{name: $name, status: $status, logFile: $logFile}' >> "$results_tmp"
 }
 
-run_check resolver_contract_tests cargo test -p resolver-service contract_ --locked
-run_check resolver_representation_tests cargo test -p resolver-service representation_ --locked
-run_check resolver_resolution_envelope_tests cargo test -p resolver-service resolution_envelope_ --locked
-run_check api_gateway_resolution_envelope_tests cargo test -p api-gateway gateway_proxies_identifier_resolution_and_dereference_envelopes --locked
-run_check rust_sdk_interop_tests cargo test -p did-sdk-rust --locked
-run_check typescript_sdk_build pnpm --dir sdk/typescript install --frozen-lockfile
-run_check typescript_sdk_build_compile pnpm --dir sdk/typescript run build
+if [[ -n "${COMPATIBILITY_CHECKS_STUB_FILE:-}" ]]; then
+  while IFS= read -r check; do
+    name="$(jq -r '.name' <<<"${check}")"
+    status="$(jq -r '.status' <<<"${check}")"
+    log_file_name="${name}.log"
+    printf '%s\n' "stubbed ${name}=${status}" > "${OUTPUT_DIR}/${log_file_name}"
+    if [[ "${status}" != "pass" ]]; then
+      overall_status="fail"
+    fi
+    jq -n \
+      --arg name "${name}" \
+      --arg status "${status}" \
+      --arg logFile "${log_file_name}" \
+      '{name: $name, status: $status, logFile: $logFile}' >> "${results_tmp}"
+  done < <(jq -c '.[]' "${COMPATIBILITY_CHECKS_STUB_FILE}")
+else
+  run_check resolver_contract_tests cargo test -p resolver-service contract_ --locked
+  run_check resolver_representation_tests cargo test -p resolver-service representation_ --locked
+  run_check resolver_resolution_envelope_tests cargo test -p resolver-service resolution_envelope_ --locked
+  run_check api_gateway_resolution_envelope_tests cargo test -p api-gateway gateway_proxies_identifier_resolution_and_dereference_envelopes --locked
+  run_check rust_sdk_interop_tests cargo test -p did-sdk-rust --locked
+  run_check typescript_sdk_build pnpm --dir sdk/typescript install --frozen-lockfile
+  run_check typescript_sdk_build_compile pnpm --dir sdk/typescript run build
+  run_check external_interop_matrix_validation \
+    "${ROOT_DIR}/scripts/interop/validate_external_interop_matrix.sh" \
+    "${EXTERNAL_MATRIX_FILE}"
+fi
 
 checks_json="$(jq -s '.' "$results_tmp")"
 non_conformances_json="$(jq '.items' "$TRACKER_FILE")"
 did_core_baseline="$(jq -r '.didCoreBaseline' "$PROFILE_FILE")"
+external_matrix_json="$(jq '.' "$EXTERNAL_MATRIX_FILE")"
 
 jq -n \
   --arg generatedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -56,6 +78,7 @@ jq -n \
   --arg didCoreV11Spec "https://www.w3.org/TR/did-1.1/" \
   --argjson checks "$checks_json" \
   --argjson nonConformances "$non_conformances_json" \
+  --argjson externalInteropMatrix "$external_matrix_json" \
   '{
     generatedAt: $generatedAt,
     commitSha: $commitSha,
@@ -65,7 +88,8 @@ jq -n \
     },
     overallStatus: $overallStatus,
     checks: $checks,
-    nonConformances: $nonConformances
+    nonConformances: $nonConformances,
+    externalInteropMatrix: $externalInteropMatrix
   }' > "$REPORT_JSON"
 
 {
@@ -86,6 +110,13 @@ jq -n \
   echo "| ID | Status | Owner | Target Version |"
   echo "| --- | --- | --- | --- |"
   jq -r '.nonConformances[] | "| \(.id) | \(.status) | \(.owner) | \(.targetVersion) |"' "$REPORT_JSON"
+  echo
+  echo "## External RP / Wallet Matrix"
+  echo
+  echo "| Integration | Type | Result | Blocking | Owner | Target Version | Evidence |"
+  echo "| --- | --- | --- | --- | --- | --- | --- |"
+  jq -r '.externalInteropMatrix.integrations[]
+    | "| \(.name) | \(.type) | \(.result) | \(.blocking // false) | \(.remediation.owner // "n/a") | \(.remediation.targetVersion // "n/a") | `\(.evidence.command // .evidence.runbook // "n/a")` |"' "$REPORT_JSON"
 } > "$REPORT_MD"
 
 if [[ "${PUBLISH_REPORT:-false}" == "true" ]]; then

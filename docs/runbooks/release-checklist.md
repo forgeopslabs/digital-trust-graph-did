@@ -30,6 +30,8 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Latest weekly reliability report exists (`docs/runbooks/reliability-weekly/`) and covers at least 4 consecutive cycles.
 - [ ] `k8s-security-hardening` workflow check passes.
 - [ ] `w3c-interop-compatibility` workflow passes and report published.
+- [ ] External RP/wallet interoperability matrix updated (`docs/methods/reports/external-interop-matrix.latest.json`).
+- [ ] Blocking external interop gaps (if any) include remediation issue, owner, and target version.
 - [ ] Latest load baseline captured (`docs/runbooks/load-test-baseline.latest.json`).
 - [ ] SLO/alerting review completed (`docs/runbooks/slo-and-alerting.md`).
 - [ ] Latest alert tuning report reviewed (`docs/runbooks/alert-tuning-report-2026Q1.md`).

@@ -1,0 +1,56 @@
+{
+  "generatedAt": "2026-02-16T00:00:00Z",
+  "overallStatus": "partial",
+  "integrations": [
+    {
+      "id": "rp.openidconnect-rs",
+      "name": "Rust openidconnect crate",
+      "type": "relying_party",
+      "toolchain": "openidconnect 4.0.1",
+      "scenario": "Authorization code exchange + ID token verification against OIDC bridge",
+      "result": "pass",
+      "blocking": false,
+      "evidence": {
+        "command": "cargo test -p oidc-bridge-service interoperability_openidconnect_rp_can_exchange_and_verify_id_token --locked",
+        "artifact": "artifacts/compatibility/resolver_contract_tests.log"
+      }
+    },
+    {
+      "id": "wallet.openssl-ed25519",
+      "name": "OpenSSL Ed25519 wallet signer",
+      "type": "wallet_tooling",
+      "toolchain": "OpenSSL 3.x + curl + jq",
+      "scenario": "DID auth challenge signing and token exchange with wallet-held Ed25519 key",
+      "result": "pass",
+      "blocking": false,
+      "evidence": {
+        "command": "scripts/interop/run_polkadot_chain_e2e.sh",
+        "artifact": "artifacts/polkadot-e2e/report.json"
+      }
+    },
+    {
+      "id": "rp.openid-client-node",
+      "name": "Node openid-client",
+      "type": "relying_party",
+      "toolchain": "openid-client 6.x",
+      "scenario": "Strict RP defaults with PKCE S256 and authorization-code flow",
+      "result": "fail",
+      "blocking": true,
+      "incompatibilities": [
+        {
+          "code": "pkce_s256_not_supported",
+          "description": "OIDC bridge authorize/token flow does not yet support PKCE challenge/verifier validation for strict external RP defaults."
+        }
+      ],
+      "remediation": {
+        "issue": "#72",
+        "owner": "auth-team",
+        "targetVersion": "v1.4.0"
+      },
+      "evidence": {
+        "runbook": "docs/runbooks/oidc-rp-integration-sample.md",
+        "notes": "Interim workaround requires non-PKCE profile, which is not acceptable for strict external RP defaults."
+      }
+    }
+  ]
+}

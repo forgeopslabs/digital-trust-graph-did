@@ -47,6 +47,7 @@
     "reporting": {
       "workflow": ".github/workflows/w3c-interop-compatibility.yml",
       "latestReportJson": "docs/methods/reports/compatibility-report.latest.json",
+      "externalInteropMatrix": "docs/methods/reports/external-interop-matrix.latest.json",
       "nonConformanceTracker": "docs/methods/did-nonconformance-tracker.v1.json"
     }
   }

@@ -264,6 +264,22 @@ jobs:
       - name: Run did:dtg contract tests
         run: cargo test -p resolver-service contract_ --locked
 
+  external-interop-matrix-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate external interoperability matrix governance
+        run: |
+          chmod +x scripts/interop/run_compatibility_pipeline.sh
+          chmod +x scripts/interop/validate_external_interop_matrix.sh
+          chmod +x scripts/interop/tests/validate_external_interop_matrix_test.sh
+          chmod +x scripts/interop/tests/run_compatibility_pipeline_external_matrix_test.sh
+          ./scripts/interop/tests/validate_external_interop_matrix_test.sh
+          ./scripts/interop/tests/run_compatibility_pipeline_external_matrix_test.sh
+
   typescript-sdk-check:
     runs-on: ubuntu-latest
     timeout-minutes: 15

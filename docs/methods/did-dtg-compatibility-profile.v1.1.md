@@ -20,3 +20,4 @@ This profile documents current compatibility against W3C DID Core v1.0 and track
 - `docs/methods/did-dtg-conformance-profile.v1.json`
 - `docs/methods/did-dtg-conformance-matrix.v1.md`
 - `docs/methods/did-nonconformance-tracker.v1.json`
+- `docs/methods/reports/external-interop-matrix.latest.json`

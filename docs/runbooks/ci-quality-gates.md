@@ -17,6 +17,7 @@ Additional checks:
 - matrix `cargo check -p` for service binaries and Rust SDK
 - security regression suite (`cargo test -p oidc-bridge-service security_`, `cargo test -p resolver-service security_`)
 - did-method contract suite (`cargo test -p resolver-service contract_`)
+- external interop matrix governance (`external-interop-matrix-policy`): validates external RP/wallet matrix structure, pass/fail outcomes, and blocking-gap ownership metadata.
 - HA state backend suite (`ha-state-backend-redis`): Redis-backed replica correctness and fail-closed outage tests for OIDC auth-state and gateway abuse controls.
 - Kubernetes backend policy check (`k8s-prod-backend-policy`): production overlay must use Redis backends and must not include sqlite backend paths.
 - Kubernetes hardening policy check (`k8s-security-hardening`): validates rendered manifests against runtime hardening and admission-control requirements, and verifies insecure fixture rejection.
@@ -43,6 +44,7 @@ Configure these checks as required status checks on `main`/`master`:
 - `rust-package-check`
 - `security-regression`
 - `did-method-contract`
+- `external-interop-matrix-policy`
 - `ha-state-backend-redis`
 - `k8s-prod-backend-policy`
 - `k8s-security-hardening`

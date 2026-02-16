@@ -352,6 +352,19 @@ The OIDC bridge supports activation windows per signing key:
 Each value accepts either unix epoch seconds or RFC3339.
 Published JWKS can include overlapping keys while token signing automatically selects the currently active key.
 
+### 11. External RP/wallet interoperability notes
+
+Validated external toolchains:
+
+- RP: Rust `openidconnect` crate (`interoperability_openidconnect_rp_can_exchange_and_verify_id_token`)
+- Wallet tooling: OpenSSL Ed25519 signer flow (`scripts/interop/run_polkadot_chain_e2e.sh`)
+
+Known edge cases:
+
+- PKCE strict clients (for example Node `openid-client` default profile) currently fail because PKCE `S256` is not yet supported end-to-end. Track remediation in `#72` (owner: `auth-team`, target: `v1.4.0`).
+- Keep `/authorize` on query parameters; body-form encoding on GET can break strict client adapters.
+- Preserve challenge message newlines exactly before signing; modified whitespace changes signature verification outcome.
+
 ### Troubleshooting
 
 - `missing field client_id`: this happens when `/authorize` parameters are sent in request body. Use `GET` + `-G` + `--data-urlencode` query params.
