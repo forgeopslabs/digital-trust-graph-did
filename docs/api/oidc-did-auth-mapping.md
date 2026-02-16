@@ -33,6 +33,9 @@ This document defines how OIDC authorization code flow is mapped to DID-native p
 - Authorization code has TTL and is invalidated after first exchange attempt.
 - Authorization code is bound to `client_id`.
 - Authorization code is bound to `redirect_uri` when challenge request contains redirect URI.
+- DID verification and token exchange are bound to finalized DID snapshot state (`version`, `controller(s)`, `finalizedBlock`).
+- DID key/controller/deactivation races between challenge and verify are rejected as stale.
+- DID key/controller/deactivation races between verify and token exchange are rejected as stale.
 
 ## Telemetry Reason Taxonomy
 
@@ -48,6 +51,7 @@ Auth decision telemetry (`event=did_auth_decision`) reason values include:
 - `invalid_verification_key_material`
 - `invalid_signature_payload`
 - `invalid_signature`
+- `did_state_changed_since_challenge`
 - `verified`
 
 Token decision telemetry (`event=oidc_token_decision`) reason values include:
@@ -55,4 +59,5 @@ Token decision telemetry (`event=oidc_token_decision`) reason values include:
 - `authorization_code_expired`
 - `client_id_mismatch`
 - `redirect_uri_mismatch`
+- `did_state_changed_since_verify`
 - `authorization_code_exchanged`

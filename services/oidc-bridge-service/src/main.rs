@@ -2085,7 +2085,10 @@ async fn fetch_resolved_did(
             did: did.to_string(),
             version: payload.metadata.version,
             controller: payload.document.controller.clone(),
-            controllers: payload.document.controllers.clone(),
+            controllers: normalize_controllers(
+                payload.document.controller.as_deref(),
+                &payload.document.controllers,
+            ),
             deactivated: payload.metadata.deactivated,
             resolved_block,
             finalized_block,
@@ -2099,6 +2102,22 @@ fn did_state_changed(previous: &DidStateSnapshot, current: &DidStateSnapshot) ->
         || previous.deactivated != current.deactivated
         || previous.controller != current.controller
         || previous.controllers != current.controllers
+}
+
+fn normalize_controllers(controller: Option<&str>, controllers: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = controllers
+        .iter()
+        .map(|entry| entry.trim().to_string())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+
+    if let Some(controller) = controller.map(str::trim).filter(|entry| !entry.is_empty()) {
+        normalized.push(controller.to_string());
+    }
+
+    normalized.sort();
+    normalized.dedup();
+    normalized
 }
 
 fn verify_signature(
@@ -2732,9 +2751,7 @@ mod tests {
                     multibase::Base::Base58Btc,
                     signing_key.verifying_key().to_bytes(),
                 ),
-                1,
-                100,
-                false,
+                resolver_metadata(1, 100, false),
             ))
             .await;
 
@@ -2769,9 +2786,7 @@ mod tests {
                 multibase::Base::Base58Btc,
                 rotated_signing_key.verifying_key().to_bytes(),
             ),
-            2,
-            101,
-            false,
+            resolver_metadata(2, 101, false),
         );
 
         let signature = signing_key.sign(challenge_response.message.as_bytes());
@@ -2800,6 +2815,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_challenge_rejects_controller_change_race_after_challenge() {
+        let did = "did:dtg:dev:controller-race";
+        let verification_method_id = format!("{did}#key-1");
+        let signing_key = SigningKey::from_bytes(&[57u8; 32]);
+
+        let (resolver_base_url, resolver_payload_state, resolver_handle) =
+            spawn_stateful_resolver_stub(resolver_payload_with_controller_set(
+                did,
+                &verification_method_id,
+                multibase::encode(
+                    multibase::Base::Base58Btc,
+                    signing_key.verifying_key().to_bytes(),
+                ),
+                resolver_metadata(1, 100, false),
+                Some(did),
+                &[did],
+            ))
+            .await;
+
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
+
+        let challenge_response = create_challenge(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: None,
+                redirect_uri: None,
+                state: None,
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-controller".to_string()),
+            }),
+        )
+        .await
+        .expect("challenge should be created")
+        .0;
+
+        *resolver_payload_state.write().await = resolver_payload_with_controller_set(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                signing_key.verifying_key().to_bytes(),
+            ),
+            resolver_metadata(1, 100, false),
+            Some("did:dtg:dev:guardian"),
+            &[did, "did:dtg:dev:guardian"],
+        );
+
+        let signature = signing_key.sign(challenge_response.message.as_bytes());
+        let signature_base64 =
+            base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+        let verify_error = verify_challenge(
+            State(state),
+            Json(VerifyRequest {
+                challenge_id: challenge_response.challenge_id,
+                did: did.to_string(),
+                signature_base64,
+                verification_method_id,
+            }),
+        )
+        .await
+        .expect_err("controller change race should reject challenge");
+
+        match verify_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("stale"), "{message}");
+            }
+            _ => panic!("expected bad request for stale challenge"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
     async fn verify_challenge_rejects_deactivation_race_after_challenge() {
         let did = "did:dtg:dev:deactivate-race";
         let verification_method_id = format!("{did}#key-1");
@@ -2813,9 +2910,7 @@ mod tests {
                     multibase::Base::Base58Btc,
                     signing_key.verifying_key().to_bytes(),
                 ),
-                1,
-                100,
-                false,
+                resolver_metadata(1, 100, false),
             ))
             .await;
 
@@ -2850,9 +2945,7 @@ mod tests {
                 multibase::Base::Base58Btc,
                 signing_key.verifying_key().to_bytes(),
             ),
-            2,
-            101,
-            true,
+            resolver_metadata(2, 101, true),
         );
 
         let signature = signing_key.sign(challenge_response.message.as_bytes());
@@ -2895,9 +2988,7 @@ mod tests {
                     multibase::Base::Base58Btc,
                     signing_key.verifying_key().to_bytes(),
                 ),
-                1,
-                120,
-                false,
+                resolver_metadata(1, 120, false),
             ))
             .await;
         let state = AppState::new(
@@ -2951,9 +3042,7 @@ mod tests {
                 multibase::Base::Base58Btc,
                 rotated_signing_key.verifying_key().to_bytes(),
             ),
-            2,
-            121,
-            false,
+            resolver_metadata(2, 121, false),
         );
 
         let token_error = token_exchange(
@@ -2979,6 +3068,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_exchange_rejects_stale_code_after_controller_change() {
+        let did = "did:dtg:dev:code-controller-race";
+        let verification_method_id = format!("{did}#key-1");
+        let signing_key = SigningKey::from_bytes(&[58u8; 32]);
+
+        let (resolver_base_url, resolver_payload_state, resolver_handle) =
+            spawn_stateful_resolver_stub(resolver_payload_with_controller_set(
+                did,
+                &verification_method_id,
+                multibase::encode(
+                    multibase::Base::Base58Btc,
+                    signing_key.verifying_key().to_bytes(),
+                ),
+                resolver_metadata(1, 120, false),
+                Some(did),
+                &[did],
+            ))
+            .await;
+
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            120,
+            60,
+            120,
+        );
+
+        let challenge_response = create_challenge(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: None,
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: None,
+                scope: Some("openid did_auth".to_string()),
+                nonce: Some("nonce-controller-token".to_string()),
+            }),
+        )
+        .await
+        .expect("challenge should be created")
+        .0;
+
+        let signature = signing_key.sign(challenge_response.message.as_bytes());
+        let signature_base64 =
+            base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+        let verify_response = verify_challenge(
+            State(state.clone()),
+            Json(VerifyRequest {
+                challenge_id: challenge_response.challenge_id,
+                did: did.to_string(),
+                signature_base64,
+                verification_method_id: verification_method_id.clone(),
+            }),
+        )
+        .await
+        .expect("verification should succeed")
+        .0;
+        let authorization_code = verify_response
+            .authorization_code
+            .expect("authorization code expected");
+
+        *resolver_payload_state.write().await = resolver_payload_with_controller_set(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                signing_key.verifying_key().to_bytes(),
+            ),
+            resolver_metadata(1, 120, false),
+            Some("did:dtg:dev:guardian"),
+            &[did, "did:dtg:dev:guardian"],
+        );
+
+        let token_error = token_exchange(
+            state,
+            TokenRequest {
+                grant_type: "authorization_code".to_string(),
+                code: authorization_code,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+            },
+        )
+        .await
+        .expect_err("token exchange must reject stale authorization code");
+
+        match token_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("stale"), "{message}");
+            }
+            _ => panic!("expected bad request for stale authorization code"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
     async fn verify_challenge_rejects_expired_and_mismatched_did() {
         let did = "did:dtg:dev:bob";
         let verification_method_id = format!("{did}#key-1");
@@ -2990,9 +3177,7 @@ mod tests {
                 multibase::Base::Base58Btc,
                 signing_key.verifying_key().to_bytes(),
             ),
-            1,
-            100,
-            false,
+            resolver_metadata(1, 100, false),
         ))
         .await;
         let state = AppState::new(
@@ -3363,9 +3548,7 @@ mod tests {
                 multibase::Base::Base58Btc,
                 signing_key.verifying_key().to_bytes(),
             ),
-            1,
-            100,
-            false,
+            resolver_metadata(1, 100, false),
         ))
         .await;
         let state = AppState::new(resolver_base_url, 300, 120, 60, 1);
@@ -3418,9 +3601,7 @@ mod tests {
                 multibase::Base::Base58Btc,
                 did_signing_key.verifying_key().to_bytes(),
             ),
-            1,
-            111,
-            false,
+            resolver_metadata(1, 111, false),
         ))
         .await;
 
@@ -3630,9 +3811,7 @@ mod tests {
                 multibase::Base::Base58Btc,
                 did_signing_key.verifying_key().to_bytes(),
             ),
-            1,
-            211,
-            false,
+            resolver_metadata(1, 211, false),
         ))
         .await;
 
@@ -3940,19 +4119,54 @@ mod tests {
         (format!("http://{}", addr), payload, handle)
     }
 
+    #[derive(Clone, Copy)]
+    struct ResolverPayloadMetadata {
+        version: u64,
+        finalized_block: u64,
+        deactivated: bool,
+    }
+
+    fn resolver_metadata(
+        version: u64,
+        finalized_block: u64,
+        deactivated: bool,
+    ) -> ResolverPayloadMetadata {
+        ResolverPayloadMetadata {
+            version,
+            finalized_block,
+            deactivated,
+        }
+    }
+
     fn resolver_payload(
         did: &str,
         verification_method_id: &str,
         public_key_multibase: String,
-        version: u64,
-        finalized_block: u64,
-        deactivated: bool,
+        metadata: ResolverPayloadMetadata,
+    ) -> serde_json::Value {
+        resolver_payload_with_controller_set(
+            did,
+            verification_method_id,
+            public_key_multibase,
+            metadata,
+            Some(did),
+            &[did],
+        )
+    }
+
+    fn resolver_payload_with_controller_set(
+        did: &str,
+        verification_method_id: &str,
+        public_key_multibase: String,
+        metadata: ResolverPayloadMetadata,
+        controller: Option<&str>,
+        controllers: &[&str],
     ) -> serde_json::Value {
         json!({
             "document": {
                 "id": did,
-                "controller": did,
-                "controllers": [did],
+                "controller": controller,
+                "controllers": controllers,
                 "verificationMethod": [{
                     "id": verification_method_id,
                     "keyType": "ed25519",
@@ -3960,10 +4174,10 @@ mod tests {
                 }]
             },
             "metadata": {
-                "deactivated": deactivated,
-                "version": version,
-                "resolvedBlock": finalized_block,
-                "finalizedBlock": finalized_block
+                "deactivated": metadata.deactivated,
+                "version": metadata.version,
+                "resolvedBlock": metadata.finalized_block,
+                "finalizedBlock": metadata.finalized_block
             }
         })
     }
