@@ -7,15 +7,15 @@ This runbook defines backup, restore, and disaster recovery (DR) procedures for 
 | Component | State Type | RPO | RTO | Backup Mechanism |
 | --- | --- | --- | --- | --- |
 | Runtime chain state | critical | 15 minutes | 60 minutes | chain snapshot export + object storage |
-| OIDC auth sqlite state | medium | 5 minutes | 15 minutes | filesystem snapshot + archive |
-| Gateway abuse sqlite state | low | 15 minutes | 30 minutes | filesystem snapshot + archive |
+| OIDC auth shared state (Redis) | medium | 5 minutes | 15 minutes | managed Redis snapshot/PITR export |
+| Gateway abuse shared counters (Redis) | low | 15 minutes | 30 minutes | managed Redis snapshot/PITR export |
 | VC status/revocation state | critical | 15 minutes | 60 minutes | runtime snapshot + verification exports |
 
 ## Stateful Components Inventory
 
 - runtime chain data and checkpoints
-- OIDC auth-state sqlite database (`oidc-auth-state.db`)
-- gateway abuse-limit sqlite database (`gateway-abuse-limit.db`)
+- OIDC auth-state Redis namespace (`oidc-auth-state:*`)
+- gateway abuse-control Redis namespace (`gateway-abuse:*`)
 - configuration and key references required for service startup
 
 ## Backup Procedure
@@ -29,6 +29,7 @@ SOURCE_PATHS="data chain/config" BACKUP_ROOT=./artifacts/dr-backups ./scripts/dr
 
 3. Persist generated backup directory to durable object storage.
 4. Record backup artifact URI in release/change record.
+5. Export managed Redis backup metadata (snapshot/PITR marker) and store with release evidence.
 
 ## Restore Procedure
 

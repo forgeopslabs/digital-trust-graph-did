@@ -83,6 +83,6 @@ CI job: `security-regression` in `.github/workflows/ci.yml`.
 
 ## Out of Scope / Follow-Ups
 
-- Distributed/shared rate limiting backend (current implementation is in-memory per service instance).
+- Multi-region Redis failover automation and game-day cadence tuning.
 - Automated anomaly scoring for auth decision telemetry.
 - Hardware-backed key custody attestation.

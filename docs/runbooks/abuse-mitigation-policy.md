@@ -27,8 +27,12 @@ This policy defines baseline abuse controls for public DID/auth/VC endpoints.
 Configuration environment variables:
 
 - gateway abuse control:
-  - `ABUSE_LIMIT_BACKEND` (`memory` or `sqlite`)
+  - `ABUSE_LIMIT_BACKEND` (`memory`, `sqlite`, or `redis`)
   - `ABUSE_LIMIT_SQLITE_PATH` (when backend is `sqlite`)
+  - `ABUSE_LIMIT_REDIS_URL` (when backend is `redis`)
+  - `ABUSE_LIMIT_REDIS_KEY_PREFIX` (default `gateway-abuse`)
+  - `ABUSE_LIMIT_REDIS_TIMEOUT_MS` (default `2000`)
+  - `ABUSE_LIMIT_REDIS_RETRIES` (default `2`)
   - `ABUSE_BURST_WINDOW_SECONDS` (default `10`)
   - `ABUSE_BURST_MAX_REQUESTS` (default `30`)
   - `ABUSE_SUSTAINED_WINDOW_SECONDS` (default `60`)
@@ -83,5 +87,6 @@ When blocked, services return:
 
 ## Known Limitations
 
-- SQLite backend requires durable shared storage planning for true multi-node production.
+- Redis backend is the production default for multi-node deployments.
+- SQLite backend is for local/non-prod only unless shared-fs constraints are explicitly accepted.
 - Identity quality depends on trusted proxy header handling.

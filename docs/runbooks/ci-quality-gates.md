@@ -17,6 +17,8 @@ Additional checks:
 - matrix `cargo check -p` for service binaries and Rust SDK
 - security regression suite (`cargo test -p oidc-bridge-service security_`, `cargo test -p resolver-service security_`)
 - did-method contract suite (`cargo test -p resolver-service contract_`)
+- HA state backend suite (`ha-state-backend-redis`): Redis-backed replica correctness and fail-closed outage tests for OIDC auth-state and gateway abuse controls.
+- Kubernetes backend policy check (`k8s-prod-backend-policy`): production overlay must use Redis backends and must not include sqlite backend paths.
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
 - Polkadot chain E2E smoke (`polkadot-chain-e2e`): pinned runtime Wasm build + chain-mode DID lifecycle/auth smoke with artifacts.
 - BYOI signer decommission guard (`scripts/interop/assert_no_server_signer.sh`) ensures no runtime config path references `CHAIN_SIGNER_URI`.
@@ -34,6 +36,8 @@ Configure these checks as required status checks on `main`/`master`:
 - `rust-package-check`
 - `security-regression`
 - `did-method-contract`
+- `ha-state-backend-redis`
+- `k8s-prod-backend-policy`
 - `typescript-sdk-check`
 - `polkadot-chain-e2e`
 

@@ -33,7 +33,7 @@ Each service exposes:
 Readiness expectations:
 
 - Resolver service: backend initialized and runtime block state queryable.
-- OIDC bridge service: in-memory challenge/auth-code stores writable.
+- OIDC bridge service: configured auth-state backend writable (`memory`, `sqlite`, or `redis`).
 - API gateway: upstream resolver and OIDC `/healthz` endpoints reachable.
 
 ## Baseline Metrics Definition

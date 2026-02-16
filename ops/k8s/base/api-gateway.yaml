@@ -36,9 +36,12 @@ spec:
             - name: VC_BASE_URL
               value: "http://vc-service:8083"
             - name: ABUSE_LIMIT_BACKEND
-              value: "sqlite"
-            - name: ABUSE_LIMIT_SQLITE_PATH
-              value: "/var/lib/dtg/abuse/gateway-abuse-limit.db"
+              value: "redis"
+            - name: ABUSE_LIMIT_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: dtg-runtime-secrets
+                  key: abuseRedisUrl
             - name: ABUSE_LOCKDOWN_PROFILE
               valueFrom:
                 configMapKeyRef:

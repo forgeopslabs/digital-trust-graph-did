@@ -32,9 +32,12 @@ spec:
             - name: RESOLVER_BASE_URL
               value: "http://resolver-service:8081"
             - name: OIDC_AUTH_STATE_BACKEND
-              value: "sqlite"
-            - name: OIDC_AUTH_STATE_SQLITE_PATH
-              value: "/var/lib/dtg/auth/oidc-auth-state.db"
+              value: "redis"
+            - name: OIDC_AUTH_STATE_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: dtg-runtime-secrets
+                  key: oidcAuthStateRedisUrl
             - name: OIDC_SIGNING_KEY_MULTIBASE
               valueFrom:
                 secretKeyRef:

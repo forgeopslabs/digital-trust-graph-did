@@ -171,9 +171,19 @@ struct SqliteAuthStateStore {
 }
 
 #[derive(Clone, Debug)]
+struct RedisAuthStateStore {
+    client: redis::Client,
+    key_prefix: Arc<String>,
+    op_timeout: StdDuration,
+    max_retries: usize,
+    challenge_marker_ttl_seconds: i64,
+}
+
+#[derive(Clone, Debug)]
 enum AuthStateBackend {
     Memory(InMemoryAuthStateStore),
     Sqlite(SqliteAuthStateStore),
+    Redis(RedisAuthStateStore),
 }
 
 #[derive(Clone)]
@@ -302,6 +312,159 @@ fn timestamp_to_datetime(
     })
 }
 
+impl RedisAuthStateStore {
+    fn new(
+        redis_url: &str,
+        key_prefix: String,
+        timeout_ms: u64,
+        max_retries: usize,
+        challenge_marker_ttl_seconds: i64,
+    ) -> Result<Self, String> {
+        let client = redis::Client::open(redis_url)
+            .map_err(|error| format!("invalid OIDC_AUTH_STATE_REDIS_URL {redis_url}: {error}"))?;
+
+        Ok(Self {
+            client,
+            key_prefix: Arc::new(key_prefix),
+            op_timeout: StdDuration::from_millis(timeout_ms),
+            max_retries,
+            challenge_marker_ttl_seconds,
+        })
+    }
+
+    fn from_env() -> Result<Self, String> {
+        let redis_url = std::env::var("OIDC_AUTH_STATE_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+        let key_prefix = std::env::var("OIDC_AUTH_STATE_REDIS_KEY_PREFIX")
+            .unwrap_or_else(|_| "oidc-auth-state".to_string())
+            .trim()
+            .to_string();
+        let timeout_ms = parse_env_u64_in_range(
+            "OIDC_AUTH_STATE_REDIS_TIMEOUT_MS",
+            DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
+            100,
+            MAX_REDIS_OPERATION_TIMEOUT_MS,
+        );
+        let max_retries = parse_env_usize_in_range(
+            "OIDC_AUTH_STATE_REDIS_MAX_RETRIES",
+            DEFAULT_REDIS_OPERATION_RETRIES,
+            0,
+            MAX_REDIS_OPERATION_RETRIES,
+        );
+        let challenge_marker_ttl_seconds = parse_env_i64_in_range(
+            "OIDC_AUTH_STATE_REDIS_CHALLENGE_MARKER_TTL_SECONDS",
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            1,
+            MAX_CHALLENGE_TTL_SECONDS,
+        );
+
+        Self::new(
+            &redis_url,
+            key_prefix,
+            timeout_ms,
+            max_retries,
+            challenge_marker_ttl_seconds,
+        )
+    }
+
+    fn challenge_key(&self, challenge_id: Uuid) -> String {
+        format!("{}:challenge:{challenge_id}:record", self.key_prefix)
+    }
+
+    fn challenge_used_key(&self, challenge_id: Uuid) -> String {
+        format!("{}:challenge:{challenge_id}:used", self.key_prefix)
+    }
+
+    fn auth_code_key(&self, code: &str) -> String {
+        format!("{}:auth_code:{code}", self.key_prefix)
+    }
+
+    fn auth_code_lock_key(&self, code: &str) -> String {
+        format!("{}:auth_code_lock:{code}", self.key_prefix)
+    }
+
+    async fn connection(
+        &self,
+        operation: &'static str,
+    ) -> Result<redis::aio::MultiplexedConnection, ApiError> {
+        for attempt in 0..=self.max_retries {
+            let connection_attempt = tokio::time::timeout(
+                self.op_timeout,
+                self.client.get_multiplexed_async_connection(),
+            )
+            .await;
+            match connection_attempt {
+                Ok(Ok(connection)) => return Ok(connection),
+                Ok(Err(error)) => {
+                    if attempt < self.max_retries {
+                        warn!(
+                            event = "auth_state_store_retry",
+                            backend = "redis",
+                            operation,
+                            attempt = attempt + 1,
+                            error = %error,
+                            "retrying redis auth-state operation after connection error"
+                        );
+                        continue;
+                    }
+                    return Err(ApiError::ServiceUnavailable(format!(
+                        "auth state store ({operation}) redis connection failed: {error}"
+                    )));
+                }
+                Err(_) => {
+                    if attempt < self.max_retries {
+                        warn!(
+                            event = "auth_state_store_retry",
+                            backend = "redis",
+                            operation,
+                            attempt = attempt + 1,
+                            "retrying redis auth-state operation after timeout"
+                        );
+                        continue;
+                    }
+                    return Err(ApiError::ServiceUnavailable(format!(
+                        "auth state store ({operation}) redis connection timed out after {:?}",
+                        self.op_timeout
+                    )));
+                }
+            }
+        }
+        Err(ApiError::ServiceUnavailable(format!(
+            "auth state store ({operation}) redis connection exhausted retries"
+        )))
+    }
+
+    async fn query<T, F>(&self, operation: &'static str, op: F) -> Result<T, ApiError>
+    where
+        F: for<'a> FnOnce(
+            &'a mut redis::aio::MultiplexedConnection,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = redis::RedisResult<T>> + Send + 'a>,
+        >,
+    {
+        let mut connection = self.connection(operation).await?;
+        let result = tokio::time::timeout(self.op_timeout, op(&mut connection))
+            .await
+            .map_err(|_| {
+                ApiError::ServiceUnavailable(format!(
+                    "auth state store ({operation}) redis operation timed out after {:?}",
+                    self.op_timeout
+                ))
+            })?;
+
+        result.map_err(|error| {
+            ApiError::ServiceUnavailable(format!(
+                "auth state store ({operation}) redis operation failed: {error}"
+            ))
+        })
+    }
+}
+
+fn ttl_seconds_until(expires_at: chrono::DateTime<Utc>) -> u64 {
+    let ttl = (expires_at - Utc::now()).num_seconds().max(1);
+    ttl as u64
+}
+
 impl AuthStateBackend {
     fn memory() -> Self {
         Self::Memory(InMemoryAuthStateStore::default())
@@ -309,6 +472,10 @@ impl AuthStateBackend {
 
     fn sqlite(path: impl Into<PathBuf>) -> Result<Self, String> {
         Ok(Self::Sqlite(SqliteAuthStateStore::new(path)?))
+    }
+
+    fn redis_from_env() -> Result<Self, String> {
+        Ok(Self::Redis(RedisAuthStateStore::from_env()?))
     }
 
     fn from_env() -> Result<Self, String> {
@@ -326,8 +493,9 @@ impl AuthStateBackend {
                     .unwrap_or(default_path);
                 Self::sqlite(path)
             }
+            "redis" => Self::redis_from_env(),
             unknown => Err(format!(
-                "unsupported OIDC_AUTH_STATE_BACKEND value: {unknown} (expected memory or sqlite)"
+                "unsupported OIDC_AUTH_STATE_BACKEND value: {unknown} (expected memory, sqlite, or redis)"
             )),
         }
     }
@@ -336,6 +504,7 @@ impl AuthStateBackend {
         match self {
             Self::Memory(_) => "memory",
             Self::Sqlite(_) => "sqlite",
+            Self::Redis(_) => "redis",
         }
     }
 
@@ -374,6 +543,34 @@ impl AuthStateBackend {
                                 ))
                             })?;
                         Ok(())
+                    })
+                    .await
+            }
+            Self::Redis(store) => {
+                let challenge_key = store.challenge_key(challenge_id);
+                let challenge_used_key = store.challenge_used_key(challenge_id);
+                let ttl_seconds = ttl_seconds_until(record.expires_at);
+                let record_json = serde_json::to_string(&record).map_err(|error| {
+                    ApiError::Internal(format!(
+                        "serialize challenge record for redis failed: {error}"
+                    ))
+                })?;
+                store
+                    .query("challenge_insert", move |connection| {
+                        Box::pin(async move {
+                            let _: () = redis::cmd("SET")
+                                .arg(&challenge_key)
+                                .arg(record_json)
+                                .arg("EX")
+                                .arg(ttl_seconds)
+                                .query_async(connection)
+                                .await?;
+                            let _: usize = redis::cmd("DEL")
+                                .arg(&challenge_used_key)
+                                .query_async(connection)
+                                .await?;
+                            Ok(())
+                        })
                     })
                     .await
             }
@@ -421,6 +618,42 @@ impl AuthStateBackend {
                     })
                     .await
             }
+            Self::Redis(store) => {
+                let challenge_key = store.challenge_key(challenge_id);
+                let challenge_used_key = store.challenge_used_key(challenge_id);
+                let record_json = store
+                    .query("challenge_get_record", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("GET")
+                                .arg(&challenge_key)
+                                .query_async::<Option<String>>(connection)
+                                .await
+                        })
+                    })
+                    .await?;
+
+                let Some(record_json) = record_json else {
+                    return Ok(None);
+                };
+
+                let used = store
+                    .query("challenge_get_used", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("EXISTS")
+                                .arg(&challenge_used_key)
+                                .query_async::<bool>(connection)
+                                .await
+                        })
+                    })
+                    .await?;
+
+                let mut record: ChallengeRecord =
+                    serde_json::from_str(&record_json).map_err(|error| {
+                        ApiError::Internal(format!("parse redis challenge record failed: {error}"))
+                    })?;
+                record.used = used;
+                Ok(Some(record))
+            }
         }
     }
 
@@ -455,6 +688,56 @@ impl AuthStateBackend {
                     })
                     .await
             }
+            Self::Redis(store) => {
+                let challenge_key = store.challenge_key(challenge_id);
+                let challenge_used_key = store.challenge_used_key(challenge_id);
+                let challenge_exists = store
+                    .query("challenge_mark_used_exists", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("EXISTS")
+                                .arg(&challenge_key)
+                                .query_async::<bool>(connection)
+                                .await
+                        })
+                    })
+                    .await?;
+                if !challenge_exists {
+                    return Ok(false);
+                }
+
+                let inserted = store
+                    .query("challenge_mark_used_setnx", {
+                        let challenge_used_key = challenge_used_key.clone();
+                        move |connection| {
+                            Box::pin(async move {
+                                redis::cmd("SETNX")
+                                    .arg(&challenge_used_key)
+                                    .arg("1")
+                                    .query_async::<bool>(connection)
+                                    .await
+                            })
+                        }
+                    })
+                    .await?;
+                if !inserted {
+                    return Ok(false);
+                }
+
+                let marker_ttl = store.challenge_marker_ttl_seconds as u64;
+                store
+                    .query("challenge_mark_used_expire", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("EXPIRE")
+                                .arg(&challenge_used_key)
+                                .arg(marker_ttl)
+                                .query_async::<bool>(connection)
+                                .await
+                        })
+                    })
+                    .await?;
+
+                Ok(true)
+            }
         }
     }
 
@@ -483,6 +766,28 @@ impl AuthStateBackend {
                                 ))
                             })?;
                         Ok(())
+                    })
+                    .await
+            }
+            Self::Redis(store) => {
+                let auth_code_key = store.auth_code_key(&code);
+                let ttl_seconds = ttl_seconds_until(record.expires_at);
+                let record_json = serde_json::to_string(&record).map_err(|error| {
+                    ApiError::Internal(format!(
+                        "serialize auth-code record for redis failed: {error}"
+                    ))
+                })?;
+                store
+                    .query("auth_code_insert", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("SET")
+                                .arg(&auth_code_key)
+                                .arg(record_json)
+                                .arg("EX")
+                                .arg(ttl_seconds)
+                                .query_async::<()>(connection)
+                                .await
+                        })
                     })
                     .await
             }
@@ -527,6 +832,27 @@ impl AuthStateBackend {
                         Ok(Some(record))
                     })
                     .await
+            }
+            Self::Redis(store) => {
+                let auth_code_key = store.auth_code_key(code);
+                let record_json = store
+                    .query("auth_code_get", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("GET")
+                                .arg(&auth_code_key)
+                                .query_async::<Option<String>>(connection)
+                                .await
+                        })
+                    })
+                    .await?;
+                let Some(record_json) = record_json else {
+                    return Ok(None);
+                };
+                let record: AuthCodeRecord =
+                    serde_json::from_str(&record_json).map_err(|error| {
+                        ApiError::Internal(format!("parse redis auth-code record failed: {error}"))
+                    })?;
+                Ok(Some(record))
             }
         }
     }
@@ -595,6 +921,109 @@ impl AuthStateBackend {
                     })
                     .await
             }
+            Self::Redis(store) => {
+                let auth_code_key = store.auth_code_key(code);
+                let lock_key = store.auth_code_lock_key(code);
+                let lock_token = Uuid::new_v4().to_string();
+                let lock_ttl_seconds: u64 = 5;
+
+                let mut acquired = false;
+                for attempt in 0..=store.max_retries {
+                    let lock_acquired = store
+                        .query("auth_code_take_lock", {
+                            let lock_key = lock_key.clone();
+                            let lock_token = lock_token.clone();
+                            move |connection| {
+                                Box::pin(async move {
+                                    redis::cmd("SETNX")
+                                        .arg(&lock_key)
+                                        .arg(&lock_token)
+                                        .query_async::<bool>(connection)
+                                        .await
+                                })
+                            }
+                        })
+                        .await?;
+                    if lock_acquired {
+                        store
+                            .query("auth_code_take_lock_expire", {
+                                let lock_key = lock_key.clone();
+                                move |connection| {
+                                    Box::pin(async move {
+                                        redis::cmd("EXPIRE")
+                                            .arg(&lock_key)
+                                            .arg(lock_ttl_seconds)
+                                            .query_async::<bool>(connection)
+                                            .await
+                                    })
+                                }
+                            })
+                            .await?;
+                        acquired = true;
+                        break;
+                    }
+
+                    if attempt < store.max_retries {
+                        tokio::time::sleep(StdDuration::from_millis(15)).await;
+                    }
+                }
+
+                if !acquired {
+                    return Ok(None);
+                }
+
+                let record_json = store
+                    .query("auth_code_take_get", {
+                        let auth_code_key = auth_code_key.clone();
+                        move |connection| {
+                            Box::pin(async move {
+                                redis::cmd("GET")
+                                    .arg(&auth_code_key)
+                                    .query_async::<Option<String>>(connection)
+                                    .await
+                            })
+                        }
+                    })
+                    .await?;
+
+                let outcome = if let Some(record_json) = record_json {
+                    store
+                        .query("auth_code_take_delete", {
+                            let auth_code_key = auth_code_key.clone();
+                            move |connection| {
+                                Box::pin(async move {
+                                    redis::cmd("DEL")
+                                        .arg(&auth_code_key)
+                                        .query_async::<usize>(connection)
+                                        .await
+                                })
+                            }
+                        })
+                        .await?;
+                    let record: AuthCodeRecord =
+                        serde_json::from_str(&record_json).map_err(|error| {
+                            ApiError::Internal(format!(
+                                "parse redis auth-code record failed: {error}"
+                            ))
+                        })?;
+                    Some(record)
+                } else {
+                    None
+                };
+
+                store
+                    .query("auth_code_take_unlock", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("DEL")
+                                .arg(&lock_key)
+                                .query_async::<usize>(connection)
+                                .await
+                        })
+                    })
+                    .await?;
+
+                Ok(outcome)
+            }
         }
     }
 
@@ -618,6 +1047,20 @@ impl AuthStateBackend {
                         Ok(())
                     })
                     .await
+            }
+            Self::Redis(store) => {
+                let auth_code_key = store.auth_code_key(code);
+                store
+                    .query("auth_code_delete", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("DEL")
+                                .arg(&auth_code_key)
+                                .query_async::<usize>(connection)
+                                .await
+                        })
+                    })
+                    .await?;
+                Ok(())
             }
         }
     }
@@ -651,6 +1094,33 @@ impl AuthStateBackend {
                         Ok((challenge_count as usize, auth_code_count as usize))
                     })
                     .await
+            }
+            Self::Redis(store) => {
+                let challenge_pattern = format!("{}:challenge:*:record", store.key_prefix);
+                let auth_code_pattern = format!("{}:auth_code:*", store.key_prefix);
+                let challenge_count = store
+                    .query("counts_challenges", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("KEYS")
+                                .arg(&challenge_pattern)
+                                .query_async::<Vec<String>>(connection)
+                                .await
+                        })
+                    })
+                    .await?
+                    .len();
+                let auth_code_count = store
+                    .query("counts_auth_codes", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("KEYS")
+                                .arg(&auth_code_pattern)
+                                .query_async::<Vec<String>>(connection)
+                                .await
+                        })
+                    })
+                    .await?
+                    .len();
+                Ok((challenge_count, auth_code_count))
             }
         }
     }
@@ -707,6 +1177,10 @@ impl AuthStateBackend {
                     })
                     .await
             }
+            Self::Redis(_) => {
+                let _ = now;
+                Ok(ExpiredCleanupSummary::default())
+            }
         }
     }
 
@@ -741,6 +1215,51 @@ impl AuthStateBackend {
                                 ))
                             })?;
                         Ok(())
+                    })
+                    .await
+            }
+            Self::Redis(store) => {
+                let challenge_key = store.challenge_key(challenge_id);
+                let challenge_key_for_get = challenge_key.clone();
+                let challenge_json = store
+                    .query("set_challenge_expiry_for_test_get", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("GET")
+                                .arg(&challenge_key_for_get)
+                                .query_async::<Option<String>>(connection)
+                                .await
+                        })
+                    })
+                    .await?;
+                let Some(challenge_json) = challenge_json else {
+                    return Err(ApiError::NotFound("challenge not found".to_string()));
+                };
+
+                let mut challenge: ChallengeRecord = serde_json::from_str(&challenge_json)
+                    .map_err(|error| {
+                        ApiError::Internal(format!(
+                            "parse redis challenge record for test update failed: {error}"
+                        ))
+                    })?;
+                challenge.expires_at = expires_at;
+                let ttl_seconds = ttl_seconds_until(expires_at);
+                let challenge_json = serde_json::to_string(&challenge).map_err(|error| {
+                    ApiError::Internal(format!(
+                        "serialize redis challenge record for test update failed: {error}"
+                    ))
+                })?;
+
+                store
+                    .query("set_challenge_expiry_for_test_set", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("SET")
+                                .arg(&challenge_key)
+                                .arg(challenge_json)
+                                .arg("EX")
+                                .arg(ttl_seconds)
+                                .query_async::<()>(connection)
+                                .await
+                        })
                     })
                     .await
             }
@@ -1043,6 +1562,8 @@ const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 600;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_RATE_LIMIT_MAX_REQUESTS: u32 = 120;
 const DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS: i64 = 30;
+const DEFAULT_REDIS_OPERATION_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_REDIS_OPERATION_RETRIES: usize = 2;
 const MAX_CHALLENGE_TTL_SECONDS: i64 = 900;
 const MAX_AUTH_CODE_TTL_SECONDS: i64 = 600;
 const MAX_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
@@ -1050,6 +1571,8 @@ const MAX_ID_TOKEN_TTL_SECONDS: i64 = 900;
 const MAX_RATE_LIMIT_WINDOW_SECONDS: i64 = 3600;
 const MAX_RATE_LIMIT_MAX_REQUESTS: u32 = 10_000;
 const MAX_AUTH_STATE_CLEANUP_INTERVAL_SECONDS: i64 = 3600;
+const MAX_REDIS_OPERATION_TIMEOUT_MS: u64 = 60_000;
+const MAX_REDIS_OPERATION_RETRIES: usize = 10;
 
 #[tokio::main]
 async fn main() {
@@ -2369,6 +2892,34 @@ fn parse_env_u32_in_range(key: &str, default: u32, min: u32, max: u32) -> u32 {
         Ok(raw_value) => raw_value
             .trim()
             .parse::<u32>()
+            .unwrap_or_else(|_| panic!("{key} must be a valid unsigned integer")),
+        Err(_) => default,
+    };
+    if !(min..=max).contains(&value) {
+        panic!("{key} must be between {min} and {max}");
+    }
+    value
+}
+
+fn parse_env_u64_in_range(key: &str, default: u64, min: u64, max: u64) -> u64 {
+    let value = match std::env::var(key) {
+        Ok(raw_value) => raw_value
+            .trim()
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("{key} must be a valid unsigned integer")),
+        Err(_) => default,
+    };
+    if !(min..=max).contains(&value) {
+        panic!("{key} must be between {min} and {max}");
+    }
+    value
+}
+
+fn parse_env_usize_in_range(key: &str, default: usize, min: usize, max: usize) -> usize {
+    let value = match std::env::var(key) {
+        Ok(raw_value) => raw_value
+            .trim()
+            .parse::<usize>()
             .unwrap_or_else(|_| panic!("{key} must be a valid unsigned integer")),
         Err(_) => default,
     };
@@ -4004,6 +4555,108 @@ mod tests {
         let _ = fs::remove_file(db_path);
     }
 
+    #[tokio::test]
+    async fn redis_auth_state_enforces_one_time_use_across_replicas() {
+        let Some(redis_url) = test_redis_url() else {
+            eprintln!("skipping redis auth-state replica test; TEST_REDIS_URL is not set");
+            return;
+        };
+
+        let prefix = unique_redis_test_prefix("oidc-auth-state");
+        purge_redis_prefix(&redis_url, &prefix).await;
+
+        let backend_a = AuthStateBackend::Redis(
+            RedisAuthStateStore::new(&redis_url, prefix.clone(), 1_000, 1, 300)
+                .expect("redis backend a"),
+        );
+        let backend_b = AuthStateBackend::Redis(
+            RedisAuthStateStore::new(&redis_url, prefix.clone(), 1_000, 1, 300)
+                .expect("redis backend b"),
+        );
+
+        let challenge_id = Uuid::new_v4();
+        backend_a
+            .challenge_insert(
+                challenge_id,
+                ChallengeRecord {
+                    did: "did:dtg:dev:shared-redis".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    domain: "wallet.local".to_string(),
+                    audience: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("state-1".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-1".to_string()),
+                    message: "did-auth\nnonce=nonce-1".to_string(),
+                    expires_at: Utc::now() + Duration::seconds(120),
+                    used: false,
+                    did_snapshot: Some(test_did_snapshot("did:dtg:dev:shared-redis")),
+                },
+            )
+            .await
+            .expect("redis challenge insert");
+
+        let (left, right) = tokio::join!(
+            backend_a.challenge_mark_used(challenge_id),
+            backend_b.challenge_mark_used(challenge_id)
+        );
+        let mut outcomes = vec![
+            left.expect("left challenge_mark_used"),
+            right.expect("right challenge_mark_used"),
+        ];
+        outcomes.sort();
+        assert_eq!(outcomes, vec![false, true]);
+
+        let code = "shared-auth-code-redis".to_string();
+        backend_a
+            .auth_code_insert(
+                code.clone(),
+                AuthCodeRecord {
+                    did: "did:dtg:dev:shared-redis".to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("state-1".to_string()),
+                    scope: Some("openid did_auth".to_string()),
+                    nonce: Some("nonce-1".to_string()),
+                    expires_at: Utc::now() + Duration::seconds(120),
+                    verification_method_id: Some("did:dtg:dev:shared-redis#key-1".to_string()),
+                    did_snapshot: Some(test_did_snapshot("did:dtg:dev:shared-redis")),
+                },
+            )
+            .await
+            .expect("redis auth code insert");
+
+        let (take_left, take_right) = tokio::join!(
+            backend_a.auth_code_take(&code),
+            backend_b.auth_code_take(&code)
+        );
+        let successful_takes = [
+            take_left.expect("left auth_code_take"),
+            take_right.expect("right auth_code_take"),
+        ]
+        .into_iter()
+        .filter(|entry| entry.is_some())
+        .count();
+        assert_eq!(successful_takes, 1);
+
+        purge_redis_prefix(&redis_url, &prefix).await;
+    }
+
+    #[tokio::test]
+    async fn redis_auth_state_store_outage_fails_closed() {
+        let prefix = unique_redis_test_prefix("oidc-auth-outage");
+        let backend = AuthStateBackend::Redis(
+            RedisAuthStateStore::new("redis://127.0.0.1:1/", prefix, 100, 0, 30)
+                .expect("redis backend"),
+        );
+
+        let error = backend
+            .auth_code_get("any")
+            .await
+            .expect_err("redis outage should fail closed");
+        assert!(matches!(error, ApiError::ServiceUnavailable(_)));
+    }
+
     fn test_did_snapshot(did: &str) -> DidStateSnapshot {
         DidStateSnapshot {
             did: did.to_string(),
@@ -4200,5 +4853,37 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("{prefix}-{}.db", Uuid::new_v4()));
         path
+    }
+
+    fn test_redis_url() -> Option<String> {
+        std::env::var("TEST_REDIS_URL").ok()
+    }
+
+    fn unique_redis_test_prefix(prefix: &str) -> String {
+        format!("{prefix}:{}", Uuid::new_v4())
+    }
+
+    async fn purge_redis_prefix(redis_url: &str, key_prefix: &str) {
+        let client = match redis::Client::open(redis_url) {
+            Ok(client) => client,
+            Err(_) => return,
+        };
+        let mut connection = match client.get_multiplexed_async_connection().await {
+            Ok(connection) => connection,
+            Err(_) => return,
+        };
+        let pattern = format!("{key_prefix}:*");
+        let keys = redis::cmd("KEYS")
+            .arg(&pattern)
+            .query_async::<Vec<String>>(&mut connection)
+            .await
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return;
+        }
+        let _ = redis::cmd("DEL")
+            .arg(keys)
+            .query_async::<usize>(&mut connection)
+            .await;
     }
 }

@@ -14,8 +14,8 @@ RESOLVER_BACKEND=runtime cargo run -p resolver-service
 2. Start OIDC bridge with durable auth-state storage:
 ```bash
 RESOLVER_BASE_URL=http://127.0.0.1:8081 \
-OIDC_AUTH_STATE_BACKEND=sqlite \
-OIDC_AUTH_STATE_SQLITE_PATH=.local/oidc-auth-state.db \
+OIDC_AUTH_STATE_BACKEND=redis \
+OIDC_AUTH_STATE_REDIS_URL=redis://127.0.0.1:6379/ \
 cargo run -p oidc-bridge-service
 ```
 
@@ -51,26 +51,34 @@ For horizontal OIDC bridge replicas, use a shared durable auth-state backend.
 
 ```bash
 RESOLVER_BASE_URL=http://127.0.0.1:8081 \
-OIDC_AUTH_STATE_BACKEND=sqlite \
-OIDC_AUTH_STATE_SQLITE_PATH=./data/oidc-auth-state.db \
+OIDC_AUTH_STATE_BACKEND=redis \
+OIDC_AUTH_STATE_REDIS_URL=redis://127.0.0.1:6379/ \
+OIDC_AUTH_STATE_REDIS_KEY_PREFIX=oidc-auth-state \
+OIDC_AUTH_STATE_REDIS_TIMEOUT_MS=2000 \
+OIDC_AUTH_STATE_REDIS_MAX_RETRIES=2 \
 OIDC_AUTH_STATE_CLEANUP_INTERVAL_SECONDS=30 \
 cargo run -p oidc-bridge-service
 ```
 
 - `OIDC_AUTH_STATE_BACKEND`:
   - `memory` (default, single-instance only)
-  - `sqlite` (durable shared store)
+  - `sqlite` (local durable store; non-prod)
+  - `redis` (production/default shared store)
 - `OIDC_AUTH_STATE_SQLITE_PATH`: sqlite file path used when backend is `sqlite`.
+- `OIDC_AUTH_STATE_REDIS_URL`: redis endpoint used when backend is `redis`.
+- `OIDC_AUTH_STATE_REDIS_KEY_PREFIX`: redis key namespace prefix.
+- `OIDC_AUTH_STATE_REDIS_TIMEOUT_MS`: per-operation timeout for redis calls.
+- `OIDC_AUTH_STATE_REDIS_MAX_RETRIES`: redis connect retry attempts.
 - `OIDC_AUTH_STATE_CLEANUP_INTERVAL_SECONDS`: periodic expired-record cleanup cadence.
 
 ### Rollout and Fallback
 
-1. Deploy canary replica with `OIDC_AUTH_STATE_BACKEND=sqlite`.
-2. Confirm `/readyz` reports `"authStateBackend": "sqlite"` and monitor store error rates.
+1. Deploy canary replica with `OIDC_AUTH_STATE_BACKEND=redis`.
+2. Confirm `/readyz` reports `"authStateBackend": "redis"` and monitor store error rates.
 3. Roll remaining replicas.
 4. Roll back by setting `OIDC_AUTH_STATE_BACKEND=memory` and restarting replicas.
 
-Fallback note: switching from `sqlite` to `memory` drops in-flight auth sessions on restart.
+Fallback note: switching from shared backend (`redis`) to `memory` drops in-flight auth sessions on restart.
 
 ### Store Outage Behavior
 

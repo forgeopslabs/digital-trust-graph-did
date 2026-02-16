@@ -53,9 +53,13 @@ const DEFAULT_ABUSE_BURST_MAX_REQUESTS: u32 = 30;
 const DEFAULT_ABUSE_SUSTAINED_WINDOW_SECONDS: i64 = 60;
 const DEFAULT_ABUSE_SUSTAINED_MAX_REQUESTS: u32 = 120;
 const DEFAULT_ABUSE_CLEANUP_INTERVAL_SECONDS: i64 = 30;
+const DEFAULT_ABUSE_REDIS_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_ABUSE_REDIS_RETRIES: usize = 2;
 const MAX_ABUSE_WINDOW_SECONDS: i64 = 3_600;
 const MAX_ABUSE_MAX_REQUESTS: u32 = 100_000;
 const MAX_ABUSE_CLEANUP_INTERVAL_SECONDS: i64 = 3_600;
+const MAX_ABUSE_REDIS_TIMEOUT_MS: u64 = 60_000;
+const MAX_ABUSE_REDIS_RETRIES: usize = 10;
 const DEFAULT_MIGRATION_STAGE: &str = "full_cutover";
 
 #[derive(Clone, Copy, Debug)]
@@ -239,9 +243,141 @@ impl SqliteAbuseStore {
 }
 
 #[derive(Clone, Debug)]
+struct RedisAbuseStore {
+    client: redis::Client,
+    key_prefix: Arc<String>,
+    op_timeout: Duration,
+    max_retries: usize,
+}
+
+impl RedisAbuseStore {
+    fn new(
+        redis_url: &str,
+        key_prefix: String,
+        timeout_ms: u64,
+        max_retries: usize,
+    ) -> Result<Self, String> {
+        let client = redis::Client::open(redis_url)
+            .map_err(|error| format!("invalid ABUSE_LIMIT_REDIS_URL {redis_url}: {error}"))?;
+        Ok(Self {
+            client,
+            key_prefix: Arc::new(key_prefix),
+            op_timeout: Duration::from_millis(timeout_ms),
+            max_retries,
+        })
+    }
+
+    fn from_env() -> Result<Self, String> {
+        let redis_url = std::env::var("ABUSE_LIMIT_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+        let key_prefix = std::env::var("ABUSE_LIMIT_REDIS_KEY_PREFIX")
+            .unwrap_or_else(|_| "gateway-abuse".to_string())
+            .trim()
+            .to_string();
+        let timeout_ms = parse_env_u64_in_range(
+            "ABUSE_LIMIT_REDIS_TIMEOUT_MS",
+            DEFAULT_ABUSE_REDIS_TIMEOUT_MS,
+            100,
+            MAX_ABUSE_REDIS_TIMEOUT_MS,
+        );
+        let max_retries = parse_env_usize_in_range(
+            "ABUSE_LIMIT_REDIS_RETRIES",
+            DEFAULT_ABUSE_REDIS_RETRIES,
+            0,
+            MAX_ABUSE_REDIS_RETRIES,
+        );
+
+        Self::new(&redis_url, key_prefix, timeout_ms, max_retries)
+    }
+
+    fn counter_key(&self, key: &str, window_seconds: i64, bucket_start: i64) -> String {
+        format!(
+            "{}:counter:{}:{}:{}",
+            self.key_prefix, key, window_seconds, bucket_start
+        )
+    }
+
+    async fn connection(
+        &self,
+        operation: &'static str,
+    ) -> Result<redis::aio::MultiplexedConnection, ApiError> {
+        for attempt in 0..=self.max_retries {
+            let connection_attempt = tokio::time::timeout(
+                self.op_timeout,
+                self.client.get_multiplexed_async_connection(),
+            )
+            .await;
+            match connection_attempt {
+                Ok(Ok(connection)) => return Ok(connection),
+                Ok(Err(error)) => {
+                    if attempt < self.max_retries {
+                        warn!(
+                            event = "abuse_store_retry",
+                            backend = "redis",
+                            operation,
+                            attempt = attempt + 1,
+                            error = %error,
+                            "retrying redis abuse-store operation after connection error"
+                        );
+                        continue;
+                    }
+                    return Err(ApiError::ServiceUnavailable(format!(
+                        "abuse store ({operation}) redis connection failed: {error}"
+                    )));
+                }
+                Err(_) => {
+                    if attempt < self.max_retries {
+                        warn!(
+                            event = "abuse_store_retry",
+                            backend = "redis",
+                            operation,
+                            attempt = attempt + 1,
+                            "retrying redis abuse-store operation after timeout"
+                        );
+                        continue;
+                    }
+                    return Err(ApiError::ServiceUnavailable(format!(
+                        "abuse store ({operation}) redis connection timed out after {:?}",
+                        self.op_timeout
+                    )));
+                }
+            }
+        }
+        Err(ApiError::ServiceUnavailable(format!(
+            "abuse store ({operation}) redis connection exhausted retries"
+        )))
+    }
+
+    async fn query<T, F>(&self, operation: &'static str, op: F) -> Result<T, ApiError>
+    where
+        F: for<'a> FnOnce(
+            &'a mut redis::aio::MultiplexedConnection,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = redis::RedisResult<T>> + Send + 'a>,
+        >,
+    {
+        let mut connection = self.connection(operation).await?;
+        let result = tokio::time::timeout(self.op_timeout, op(&mut connection))
+            .await
+            .map_err(|_| {
+                ApiError::ServiceUnavailable(format!(
+                    "abuse store ({operation}) redis operation timed out after {:?}",
+                    self.op_timeout
+                ))
+            })?;
+        result.map_err(|error| {
+            ApiError::ServiceUnavailable(format!(
+                "abuse store ({operation}) redis operation failed: {error}"
+            ))
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 enum AbuseStoreBackend {
     Memory(InMemoryAbuseStore),
     Sqlite(SqliteAbuseStore),
+    Redis(RedisAbuseStore),
 }
 
 impl AbuseStoreBackend {
@@ -259,8 +395,9 @@ impl AbuseStoreBackend {
                     .unwrap_or_else(|_| PathBuf::from("./data/gateway-abuse-limit.db"));
                 Ok(Self::Sqlite(SqliteAbuseStore::new(path)?))
             }
+            "redis" => Ok(Self::Redis(RedisAbuseStore::from_env()?)),
             unknown => Err(format!(
-                "ABUSE_LIMIT_BACKEND must be one of memory|sqlite (received {unknown})"
+                "ABUSE_LIMIT_BACKEND must be one of memory|sqlite|redis (received {unknown})"
             )),
         }
     }
@@ -269,6 +406,7 @@ impl AbuseStoreBackend {
         match self {
             Self::Memory(_) => "memory",
             Self::Sqlite(_) => "sqlite",
+            Self::Redis(_) => "redis",
         }
     }
 
@@ -335,6 +473,39 @@ impl AbuseStoreBackend {
                     })
                     .await
             }
+            Self::Redis(store) => {
+                let counter_key = store.counter_key(key, window_seconds, bucket_start);
+                let retention_seconds = window_seconds.saturating_mul(3).max(1);
+                let count = store
+                    .query("increment_and_get", {
+                        let counter_key = counter_key.clone();
+                        move |connection| {
+                            Box::pin(async move {
+                                redis::cmd("INCR")
+                                    .arg(&counter_key)
+                                    .query_async::<u32>(connection)
+                                    .await
+                            })
+                        }
+                    })
+                    .await?;
+
+                if count == 1 {
+                    store
+                        .query("increment_and_get_expire", move |connection| {
+                            Box::pin(async move {
+                                redis::cmd("EXPIRE")
+                                    .arg(&counter_key)
+                                    .arg(retention_seconds)
+                                    .query_async::<bool>(connection)
+                                    .await
+                            })
+                        })
+                        .await?;
+                }
+
+                Ok(count)
+            }
         }
     }
 
@@ -371,6 +542,10 @@ impl AbuseStoreBackend {
                     })
                     .await
             }
+            Self::Redis(_) => {
+                let _ = (now_epoch_seconds, retention_seconds);
+                Ok(0)
+            }
         }
     }
 
@@ -394,6 +569,21 @@ impl AbuseStoreBackend {
                         Ok(count as usize)
                     })
                     .await
+            }
+            Self::Redis(store) => {
+                let pattern = format!("{}:counter:*", store.key_prefix);
+                let count = store
+                    .query("counts", move |connection| {
+                        Box::pin(async move {
+                            redis::cmd("KEYS")
+                                .arg(&pattern)
+                                .query_async::<Vec<String>>(connection)
+                                .await
+                        })
+                    })
+                    .await?
+                    .len();
+                Ok(count)
             }
         }
     }
@@ -570,6 +760,34 @@ fn parse_env_u32_in_range(key: &str, default: u32, min: u32, max: u32) -> u32 {
         Ok(raw) => raw
             .trim()
             .parse::<u32>()
+            .unwrap_or_else(|_| panic!("{key} must be a valid unsigned integer")),
+        Err(_) => default,
+    };
+    if !(min..=max).contains(&value) {
+        panic!("{key} must be between {min} and {max}");
+    }
+    value
+}
+
+fn parse_env_u64_in_range(key: &str, default: u64, min: u64, max: u64) -> u64 {
+    let value = match std::env::var(key) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("{key} must be a valid unsigned integer")),
+        Err(_) => default,
+    };
+    if !(min..=max).contains(&value) {
+        panic!("{key} must be between {min} and {max}");
+    }
+    value
+}
+
+fn parse_env_usize_in_range(key: &str, default: usize, min: usize, max: usize) -> usize {
+    let value = match std::env::var(key) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
             .unwrap_or_else(|_| panic!("{key} must be a valid unsigned integer")),
         Err(_) => default,
     };
@@ -853,12 +1071,9 @@ async fn proxy_capabilities(
         )));
     }
 
-    let resolver_payload: Value = response
-        .json()
-        .await
-        .map_err(|error| {
-            ApiError::Upstream(format!("invalid resolver capabilities payload: {error}"))
-        })?;
+    let resolver_payload: Value = response.json().await.map_err(|error| {
+        ApiError::Upstream(format!("invalid resolver capabilities payload: {error}"))
+    })?;
 
     Ok(Json(gateway_capabilities_payload(resolver_payload)))
 }
@@ -957,12 +1172,7 @@ async fn proxy_create_did_tx_intent(
         .map(ToOwned::to_owned);
     state
         .abuse_limiter
-        .enforce(
-            "gateway_did_create_intent",
-            &headers,
-            None,
-            did.as_deref(),
-        )
+        .enforce("gateway_did_create_intent", &headers, None, did.as_deref())
         .await?;
 
     let endpoint = format!("{}/v1/tx-intents/dids", state.resolver_base_url);
@@ -983,7 +1193,10 @@ async fn proxy_update_did_tx_intent(
         .enforce("gateway_did_update_intent", &headers, None, Some(&did))
         .await?;
 
-    let endpoint = format!("{}/v1/tx-intents/dids/{did}/update", state.resolver_base_url);
+    let endpoint = format!(
+        "{}/v1/tx-intents/dids/{did}/update",
+        state.resolver_base_url
+    );
     proxy_upstream(&state, "resolver", headers, || {
         state.http.post(&endpoint).json(&payload)
     })
@@ -1043,7 +1256,10 @@ async fn proxy_recover_did_tx_intent(
         .enforce("gateway_did_recover_intent", &headers, None, Some(&did))
         .await?;
 
-    let endpoint = format!("{}/v1/tx-intents/dids/{did}/recover", state.resolver_base_url);
+    let endpoint = format!(
+        "{}/v1/tx-intents/dids/{did}/recover",
+        state.resolver_base_url
+    );
     proxy_upstream(&state, "resolver", headers, || {
         state.http.post(&endpoint).json(&payload)
     })
@@ -1066,7 +1282,10 @@ async fn proxy_tx_status(
             state.resolver_base_url, extrinsic_hash, query
         )
     } else {
-        format!("{}/v1/tx-status/{}", state.resolver_base_url, extrinsic_hash)
+        format!(
+            "{}/v1/tx-status/{}",
+            state.resolver_base_url, extrinsic_hash
+        )
     };
     proxy_upstream(&state, "resolver", headers, || state.http.get(&endpoint)).await
 }
@@ -1959,6 +2178,111 @@ mod tests {
         let _ = fs::remove_file(db_path);
     }
 
+    #[tokio::test]
+    async fn redis_abuse_limits_are_consistent_across_replicas() {
+        let Some(redis_url) = test_redis_url() else {
+            eprintln!("skipping redis abuse replica test; TEST_REDIS_URL is not set");
+            return;
+        };
+        let prefix = unique_redis_test_prefix("gateway-abuse-limit");
+        purge_redis_prefix(&redis_url, &prefix).await;
+
+        let limiter_a = AbuseLimiter {
+            backend: AbuseStoreBackend::Redis(
+                RedisAbuseStore::new(&redis_url, prefix.clone(), 1_000, 1)
+                    .expect("redis backend a"),
+            ),
+            policy: AbusePolicy {
+                burst_window_seconds: 60,
+                burst_max_requests: 1,
+                sustained_window_seconds: 60,
+                sustained_max_requests: 1,
+            },
+            profile: AbuseProfile::Normal,
+            cleanup_interval_seconds: 60,
+            last_cleanup_at: Arc::new(RwLock::new(unix_now_seconds())),
+        };
+        let limiter_b = AbuseLimiter {
+            backend: AbuseStoreBackend::Redis(
+                RedisAbuseStore::new(&redis_url, prefix.clone(), 1_000, 1)
+                    .expect("redis backend b"),
+            ),
+            policy: AbusePolicy {
+                burst_window_seconds: 60,
+                burst_max_requests: 1,
+                sustained_window_seconds: 60,
+                sustained_max_requests: 1,
+            },
+            profile: AbuseProfile::Normal,
+            cleanup_interval_seconds: 60,
+            last_cleanup_at: Arc::new(RwLock::new(unix_now_seconds())),
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.99"));
+
+        limiter_a
+            .enforce(
+                "gateway_authorize",
+                &headers,
+                Some("wallet-ui"),
+                Some("did:dtg:dev:alice"),
+            )
+            .await
+            .expect("first request should pass");
+
+        let second = limiter_b
+            .enforce(
+                "gateway_authorize",
+                &headers,
+                Some("wallet-ui"),
+                Some("did:dtg:dev:alice"),
+            )
+            .await
+            .expect_err("second request should be rejected across redis-backed replica");
+        assert!(matches!(second, ApiError::TooManyRequests(_)));
+
+        purge_redis_prefix(&redis_url, &prefix).await;
+    }
+
+    #[tokio::test]
+    async fn redis_abuse_store_outage_fails_closed() {
+        let limiter = AbuseLimiter {
+            backend: AbuseStoreBackend::Redis(
+                RedisAbuseStore::new(
+                    "redis://127.0.0.1:1/",
+                    unique_redis_test_prefix("gateway-abuse-outage"),
+                    100,
+                    0,
+                )
+                .expect("redis backend"),
+            ),
+            policy: AbusePolicy {
+                burst_window_seconds: 60,
+                burst_max_requests: 1,
+                sustained_window_seconds: 60,
+                sustained_max_requests: 1,
+            },
+            profile: AbuseProfile::Normal,
+            cleanup_interval_seconds: 60,
+            last_cleanup_at: Arc::new(RwLock::new(unix_now_seconds())),
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.11"));
+
+        let error = limiter
+            .enforce(
+                "gateway_authorize",
+                &headers,
+                Some("wallet-ui"),
+                Some("did:dtg:dev:alice"),
+            )
+            .await
+            .expect_err("redis outage should fail closed");
+        assert!(matches!(error, ApiError::ServiceUnavailable(_)));
+    }
+
     async fn spawn_gateway(
         resolver_base_url: String,
         oidc_base_url: String,
@@ -2096,5 +2420,41 @@ mod tests {
             let _ = fs::create_dir_all(parent);
         }
         path
+    }
+
+    fn test_redis_url() -> Option<String> {
+        std::env::var("TEST_REDIS_URL").ok()
+    }
+
+    fn unique_redis_test_prefix(prefix: &str) -> String {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        format!("{prefix}:{nonce}:{}", std::process::id())
+    }
+
+    async fn purge_redis_prefix(redis_url: &str, key_prefix: &str) {
+        let client = match redis::Client::open(redis_url) {
+            Ok(client) => client,
+            Err(_) => return,
+        };
+        let mut connection = match client.get_multiplexed_async_connection().await {
+            Ok(connection) => connection,
+            Err(_) => return,
+        };
+        let pattern = format!("{key_prefix}:*");
+        let keys = redis::cmd("KEYS")
+            .arg(&pattern)
+            .query_async::<Vec<String>>(&mut connection)
+            .await
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return;
+        }
+        let _ = redis::cmd("DEL")
+            .arg(keys)
+            .query_async::<usize>(&mut connection)
+            .await;
     }
 }

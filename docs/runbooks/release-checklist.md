@@ -33,6 +33,9 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Pen-test tracker reviewed (`docs/security/pentest-remediation-tracker.md`).
 - [ ] BYOI cutover guard passes (`./scripts/interop/assert_no_server_signer.sh`).
 - [ ] Migration plan reviewed (`docs/runbooks/byoi-cutover-and-migration.md`).
+- [ ] HA auth/abuse cutover runbook reviewed (`docs/runbooks/ha-auth-abuse-state-cutover.md`).
+- [ ] Production manifests use shared HA backends (`OIDC_AUTH_STATE_BACKEND=redis`, `ABUSE_LIMIT_BACKEND=redis`).
+- [ ] Runtime secrets include `oidcAuthStateRedisUrl` and `abuseRedisUrl`.
 
 4. Go-live sign-off gate
 - [ ] Release sign-off file created from `docs/releases/go-live-signoff.template.json`.
