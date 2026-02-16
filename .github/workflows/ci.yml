@@ -191,6 +191,23 @@ jobs:
           chmod +x scripts/security/tests/validate_pentest_tracker_test.sh
           ./scripts/security/tests/validate_pentest_tracker_test.sh
 
+  data-governance-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate log redaction and retention procedures
+        run: |
+          chmod +x scripts/security/check_log_redaction.sh
+          chmod +x scripts/security/tests/check_log_redaction_test.sh
+          chmod +x scripts/governance/simulate_retention_cleanup.sh
+          chmod +x scripts/governance/tests/simulate_retention_cleanup_test.sh
+          ./scripts/security/check_log_redaction.sh services
+          ./scripts/security/tests/check_log_redaction_test.sh
+          ./scripts/governance/tests/simulate_retention_cleanup_test.sh
+
   security-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 30

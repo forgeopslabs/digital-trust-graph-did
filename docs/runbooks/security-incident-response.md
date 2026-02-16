@@ -6,6 +6,8 @@ For collator/node availability incidents and runtime metadata mismatches, use:
 - `docs/runbooks/polkadot-runtime-upgrade-and-operator-response.md`
 For class-specific first-response playbooks, use:
 - `docs/runbooks/incident-response-playbooks.md`
+For legal-hold and deletion controls, use:
+- `docs/runbooks/data-deletion-and-legal-hold.md`
 
 ## Scope
 

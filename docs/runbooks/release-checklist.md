@@ -37,6 +37,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Pen-test tracker reviewed (`docs/security/pentest-remediation-tracker.md`).
 - [ ] Pen-test campaign review attached (`docs/security/pentest-report-review-2026Q1.md`).
 - [ ] `pentest-remediation-policy` CI check passes.
+- [ ] `data-governance-policy` CI check passes.
 - [ ] BYOI cutover guard passes (`./scripts/interop/assert_no_server_signer.sh`).
 - [ ] Migration plan reviewed (`docs/runbooks/byoi-cutover-and-migration.md`).
 - [ ] HA auth/abuse cutover runbook reviewed (`docs/runbooks/ha-auth-abuse-state-cutover.md`).
@@ -46,6 +47,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Secret rotation runbook reviewed (`docs/runbooks/secret-rotation-and-audit-controls.md`).
 - [ ] Emergency key compromise playbook reviewed (`docs/runbooks/emergency-key-compromise-response.md`).
 - [ ] Latest secret rotation/emergency drill artifact from `.github/workflows/secret-rotation-drill.yml` is attached.
+- [ ] Data governance policies reviewed (`docs/governance/data-classification-and-retention.md` and `docs/runbooks/data-deletion-and-legal-hold.md`).
 
 4. Go-live sign-off gate
 - [ ] Release sign-off file created from `docs/releases/go-live-signoff.template.json`.

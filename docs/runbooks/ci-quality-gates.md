@@ -23,6 +23,7 @@ Additional checks:
 - secret hygiene check (`secret-hygiene`): validates key-rotation automation scripts, audit-log coverage checks, and plaintext secret scanning.
 - observability alerting check (`observability-alerting`): validates alert rules and on-call routing policy with rejection tests.
 - pentest remediation policy check (`pentest-remediation-policy`): validates external pen-test tracker closure/risk-acceptance requirements.
+- data governance policy check (`data-governance-policy`): validates log redaction guardrails and retention/legal-hold procedure tests.
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
 - Polkadot chain E2E smoke (`polkadot-chain-e2e`): pinned runtime Wasm build + chain-mode DID lifecycle/auth smoke with artifacts.
 - BYOI signer decommission guard (`scripts/interop/assert_no_server_signer.sh`) ensures no runtime config path references `CHAIN_SIGNER_URI`.
@@ -47,6 +48,7 @@ Configure these checks as required status checks on `main`/`master`:
 - `secret-hygiene`
 - `observability-alerting`
 - `pentest-remediation-policy`
+- `data-governance-policy`
 - `typescript-sdk-check`
 - `polkadot-chain-e2e`
 
