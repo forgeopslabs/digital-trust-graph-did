@@ -280,6 +280,42 @@ pub struct Oidc4VciCredentialOfferResponse {
     pub expires_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciCredentialProof {
+    #[serde(alias = "proof_type")]
+    pub proof_type: String,
+    pub jwt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciCredentialRequest {
+    pub format: String,
+    #[serde(alias = "credential_configuration_id")]
+    pub credential_configuration_id: Option<String>,
+    #[serde(alias = "credential_configuration_ids")]
+    pub credential_configuration_ids: Option<Vec<String>>,
+    pub proof: Oidc4VciCredentialProof,
+    #[serde(alias = "credential_subject")]
+    pub credential_subject: Option<Value>,
+    pub deferred: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciCredentialResponse {
+    pub format: String,
+    pub credential: Option<String>,
+    pub deferred: bool,
+    pub transaction_id: Option<String>,
+    pub acceptance_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c_nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c_nonce_expires_in: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VcIssueRequest {
@@ -616,5 +652,38 @@ mod tests {
             })
         );
         assert_eq!(request.expires_in_seconds, Some(300));
+    }
+
+    #[test]
+    fn oidc4vci_credential_request_accepts_oidc_snake_case_aliases() {
+        let payload = json!({
+            "format": "vc+sd-jwt",
+            "credential_configuration_id": "IdentityCredential",
+            "credential_configuration_ids": ["IdentityCredential"],
+            "proof": {
+                "proof_type": "jwt",
+                "jwt": "a.b.c"
+            },
+            "credential_subject": {
+                "givenName": "Alice"
+            },
+            "deferred": false
+        });
+
+        let request: Oidc4VciCredentialRequest =
+            serde_json::from_value(payload).expect("oidc4vci credential request");
+        assert_eq!(request.format, "vc+sd-jwt");
+        assert_eq!(
+            request.credential_configuration_id.as_deref(),
+            Some("IdentityCredential")
+        );
+        assert_eq!(
+            request.credential_configuration_ids,
+            Some(vec!["IdentityCredential".to_string()])
+        );
+        assert_eq!(request.proof.proof_type, "jwt");
+        assert_eq!(request.proof.jwt, "a.b.c");
+        assert_eq!(request.deferred, Some(false));
+        assert!(request.credential_subject.is_some());
     }
 }

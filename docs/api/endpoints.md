@@ -267,6 +267,7 @@ curl -i -sS \
 - `POST /oidc4vp/response/direct-post.jwt`
 - `POST /oidc4vci/credential-offers`
 - `GET /oidc4vci/credential-offers/{offer_id}`
+- `POST /oidc4vci/credentials`
 
 `GET /authorize` query fields:
 - `response_type` (must be `code`)
@@ -309,6 +310,10 @@ Wire-format notes:
   - `/.well-known/openid-credential-issuer` and `/.well-known/openid-configuration/oidc4vci` publish issuer metadata (`credential_endpoint`, `credential_offer_endpoint`, `credential_configurations_supported`).
   - `/oidc4vci/credential-offers` creates pre-authorized credential offers bound to issuer-supported credential configuration IDs.
   - `/oidc4vci/credential-offers/{offer_id}` serves the offer document for URI-based wallet retrieval.
+  - `/oidc4vci/credentials` validates proof JWT (`aud`, `iss`, `nonce`, signature), enforces `access_token` scope + session binding, rotates `c_nonce`, and issues `vc+sd-jwt` credential payload.
+  - Phase-1 policy is explicit and deterministic:
+    - deferred issuance (`deferred=true`) is rejected (`400`)
+    - multi-credential batch (`credential_configuration_ids` length > 1) is rejected (`400`)
   - Unsupported credential configuration IDs are rejected deterministically (HTTP `400`), unknown offers return HTTP `404`, and expired offers return HTTP `400`.
 
 `POST /did/challenge` request fields:
@@ -408,6 +413,24 @@ Finality-gated OIDC behavior:
 `GET /oidc4vci/credential-offers/{offer_id}` response:
 - returns `credential_offer` document payload used by wallet retrieval.
 
+`POST /oidc4vci/credentials` request fields:
+- `Authorization: Bearer <access_token>` header (required)
+- `format` (must be `vc+sd-jwt`)
+- `credentialConfigurationId` or `credential_configuration_id`
+- `credentialConfigurationIds` or `credential_configuration_ids` (optional; must resolve to a single ID in phase 1)
+- `proof`:
+  - `proofType` or `proof_type` (must be `jwt`)
+  - `jwt` (proof JWT signed by subject DID verification method)
+- `credentialSubject` or `credential_subject` (optional object; default is `{ "id": "<did>" }`)
+- `deferred` (optional; `true` rejected in phase 1)
+
+`POST /oidc4vci/credentials` response fields:
+- `format`
+- `credential` (signed `vc+sd-jwt` compact JWT)
+- `deferred` (`false` in phase 1)
+- `cNonce` / `c_nonce`
+- `cNonceExpiresIn` / `c_nonce_expires_in`
+
 ## API Gateway (`:8080`)
 
 - `GET /healthz`
@@ -430,6 +453,7 @@ Finality-gated OIDC behavior:
 - `GET /v1/auth/oidc4vci/metadata`
 - `POST /v1/auth/oidc4vci/credential-offers`
 - `GET /v1/auth/oidc4vci/credential-offers/{offer_id}`
+- `POST /v1/auth/oidc4vci/credentials`
 - `POST /v1/auth/oidc4vp/request-object`
 - `POST /v1/auth/oidc4vp/request-object/validate`
 - `POST /v1/auth/oidc4vp/response/direct-post`

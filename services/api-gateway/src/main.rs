@@ -15,16 +15,17 @@ use axum::{
     extract::{Path, State},
     http::{
         HeaderMap, HeaderName, Request, StatusCode, Uri,
-        header::{ACCEPT, CONTENT_TYPE, LOCATION},
+        header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION},
     },
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use did_api_types::{
     ChallengeRequest, ErrorResponse, Oidc4VciCreateCredentialOfferRequest,
-    Oidc4VpDirectPostJwtResponseRequest, Oidc4VpDirectPostResponseRequest,
-    Oidc4VpRequestObjectRequest, Oidc4VpValidateRequestObjectRequest, TokenRequest, VcIssueRequest,
-    VcRevokeRequest, VcVerifyRequest, VerifyRequest,
+    Oidc4VciCredentialRequest, Oidc4VpDirectPostJwtResponseRequest,
+    Oidc4VpDirectPostResponseRequest, Oidc4VpRequestObjectRequest,
+    Oidc4VpValidateRequestObjectRequest, TokenRequest, VcIssueRequest, VcRevokeRequest,
+    VcVerifyRequest, VerifyRequest,
 };
 use reqwest::{Client, redirect::Policy};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -1005,6 +1006,10 @@ fn build_app(state: AppState) -> Router {
             get(proxy_oidc4vci_get_credential_offer),
         )
         .route(
+            "/v1/auth/oidc4vci/credentials",
+            post(proxy_oidc4vci_issue_credential),
+        )
+        .route(
             "/v1/auth/oidc4vp/request-object",
             post(proxy_oidc4vp_request_object),
         )
@@ -1497,6 +1502,23 @@ async fn proxy_oidc4vci_get_credential_offer(
     proxy_upstream(&state, "oidc", headers, || state.http.get(&endpoint)).await
 }
 
+async fn proxy_oidc4vci_issue_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Oidc4VciCredentialRequest>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_oidc4vci_credential_issue", &headers, None, None)
+        .await?;
+
+    let endpoint = format!("{}/oidc4vci/credentials", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
 async fn proxy_oidc4vp_request_object(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1671,10 +1693,14 @@ where
 {
     let request_id = request_id_from_headers(&headers);
     let accept_header = headers.get(ACCEPT).cloned();
+    let authorization_header = headers.get(AUTHORIZATION).cloned();
     let response = send_with_retry(state, service_name, || {
         let mut builder = with_request_id(make_request(), request_id.as_deref());
         if let Some(accept) = accept_header.clone() {
             builder = builder.header(ACCEPT, accept);
+        }
+        if let Some(authorization) = authorization_header.clone() {
+            builder = builder.header(AUTHORIZATION, authorization);
         }
         builder
     })
@@ -2347,6 +2373,33 @@ mod tests {
             json!("pre-offer-code-1")
         );
 
+        let credential_issue_response = client
+            .post(format!("{gateway_url}/v1/auth/oidc4vci/credentials"))
+            .header("authorization", "Bearer access-token-1")
+            .json(&json!({
+                "format": "vc+sd-jwt",
+                "credentialConfigurationId": "IdentityCredential",
+                "proof": {
+                    "proofType": "jwt",
+                    "jwt": "a.b.c"
+                },
+                "credentialSubject": {
+                    "givenName": "Alice"
+                }
+            }))
+            .send()
+            .await
+            .expect("issue credential response");
+        assert_eq!(credential_issue_response.status(), StatusCode::OK);
+        let credential_issue_payload: Value = credential_issue_response
+            .json()
+            .await
+            .expect("issue credential payload");
+        assert_eq!(credential_issue_payload["format"], json!("vc+sd-jwt"));
+        assert_eq!(credential_issue_payload["deferred"], json!(false));
+        assert_eq!(credential_issue_payload["credential"], json!("stub-sd-jwt"));
+        assert_eq!(credential_issue_payload["cNonce"], json!("nonce-next-1"));
+
         let create_payload = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
             redirect_uri: "http://localhost:3000/callback".to_string(),
@@ -2815,6 +2868,35 @@ mod tests {
                             "credential_subject": {
                                 "id": "did:dtg:dev:alice"
                             }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vci/credentials",
+                post(|headers: HeaderMap| async move {
+                    if headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer access-token-1")
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "error": "invalid_token"
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "format": "vc+sd-jwt",
+                            "credential": "stub-sd-jwt",
+                            "deferred": false,
+                            "transactionId": null,
+                            "acceptanceToken": null,
+                            "cNonce": "nonce-next-1",
+                            "cNonceExpiresIn": 120
                         })),
                     )
                 }),

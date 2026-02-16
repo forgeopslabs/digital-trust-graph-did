@@ -20,11 +20,11 @@ use base64::Engine;
 use chrono::{Duration, Utc};
 use did_api_types::{
     ChallengeRequest, ChallengeResponse, ErrorResponse, Oidc4VciCreateCredentialOfferRequest,
-    Oidc4VciCredentialOfferResponse, Oidc4VciTxCode, Oidc4VpDirectPostJwtResponseRequest,
-    Oidc4VpDirectPostResponseRequest, Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest,
-    Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
-    Oidc4VpValidateRequestObjectResponse, TokenRequest, TokenResponse, VerifyRequest,
-    VerifyResponse,
+    Oidc4VciCredentialOfferResponse, Oidc4VciCredentialRequest, Oidc4VciCredentialResponse,
+    Oidc4VciTxCode, Oidc4VpDirectPostJwtResponseRequest, Oidc4VpDirectPostResponseRequest,
+    Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest, Oidc4VpRequestObjectResponse,
+    Oidc4VpValidateRequestObjectRequest, Oidc4VpValidateRequestObjectResponse, TokenRequest,
+    TokenResponse, VerifyRequest, VerifyResponse,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use reqwest::Client;
@@ -1907,6 +1907,7 @@ fn build_app(state: AppState) -> Router {
             "/oidc4vci/credential-offers/{offer_id}",
             get(get_oidc4vci_credential_offer),
         )
+        .route("/oidc4vci/credentials", post(issue_oidc4vci_credential))
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
         .layer(SetRequestIdLayer::new(request_id_header(), MakeRequestUuid))
@@ -2238,6 +2239,339 @@ async fn get_oidc4vci_credential_offer(
     Ok(Json(build_oidc4vci_credential_offer_payload(
         &state, &record,
     )))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct AccessTokenValidationClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+    jti: String,
+    client_id: String,
+    scope: Option<String>,
+    token_use: String,
+    issuance_session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct Oidc4VciProofJwtClaims {
+    iss: String,
+    aud: String,
+    nonce: String,
+    #[serde(default)]
+    exp: Option<i64>,
+    #[serde(default)]
+    sub: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+struct Oidc4VciCredentialJwtClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    iat: i64,
+    exp: i64,
+    jti: String,
+    vct: String,
+    cnf: serde_json::Value,
+    credential_subject: serde_json::Value,
+    sd_alg: String,
+}
+
+fn select_oidc4vci_credential_configuration_id(
+    request: &Oidc4VciCredentialRequest,
+) -> Result<String, ApiError> {
+    let from_batch = request.credential_configuration_ids.as_ref().map(|ids| {
+        ids.iter()
+            .filter(|id| !id.trim().is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+
+    if let Some(batch_ids) = &from_batch
+        && batch_ids.len() > 1
+    {
+        return Err(ApiError::BadRequest(
+            "batch issuance with multiple credential_configuration_ids is not enabled in phase1"
+                .to_string(),
+        ));
+    }
+
+    let single_id = request
+        .credential_configuration_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let batch_single = from_batch
+        .as_ref()
+        .and_then(|ids| ids.first())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+
+    match (single_id, batch_single) {
+        (Some(single), Some(batch)) if single != batch => Err(ApiError::BadRequest(
+            "credential_configuration_id does not match credential_configuration_ids[0]"
+                .to_string(),
+        )),
+        (Some(single), _) => Ok(single.to_string()),
+        (None, Some(batch)) => Ok(batch.to_string()),
+        (None, None) => Err(ApiError::BadRequest(
+            "credential_configuration_id is required".to_string(),
+        )),
+    }
+}
+
+fn extract_bearer_access_token(headers: &HeaderMap) -> Result<String, ApiError> {
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("missing Authorization bearer token".to_string()))?;
+    let Some(token) = authorization.strip_prefix("Bearer ") else {
+        return Err(ApiError::BadRequest(
+            "Authorization header must use Bearer token".to_string(),
+        ));
+    };
+    if token.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "Bearer token must not be empty".to_string(),
+        ));
+    }
+    Ok(token.trim().to_string())
+}
+
+async fn verify_oidc4vci_proof_jwt(
+    state: &AppState,
+    proof_jwt: &str,
+    expected_did: &str,
+    expected_nonce: &str,
+) -> Result<String, ApiError> {
+    let parts: Vec<&str> = proof_jwt.split('.').collect();
+    if parts.len() != 3 {
+        return Err(ApiError::BadRequest(
+            "proof.jwt must be a compact JWT".to_string(),
+        ));
+    }
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+
+    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .map_err(|_| ApiError::BadRequest("proof.jwt header is invalid base64url".to_string()))?;
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| ApiError::BadRequest("proof.jwt payload is invalid base64url".to_string()))?;
+    let signature_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| {
+            ApiError::BadRequest("proof.jwt signature is invalid base64url".to_string())
+        })?;
+
+    let header: JwtDecodedHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| ApiError::BadRequest("proof.jwt header is invalid JSON".to_string()))?;
+    if header.alg != "EdDSA" {
+        return Err(ApiError::BadRequest("proof.jwt must use EdDSA".to_string()));
+    }
+    ensure_non_empty("proof.jwt.kid", &header.kid)?;
+
+    let claims: Oidc4VciProofJwtClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| ApiError::BadRequest("proof.jwt payload is invalid JSON".to_string()))?;
+    if claims.iss != expected_did {
+        return Err(ApiError::BadRequest(
+            "proof.jwt issuer does not match token subject".to_string(),
+        ));
+    }
+    if claims.aud != state.issuer {
+        return Err(ApiError::BadRequest(
+            "proof.jwt audience does not match issuer".to_string(),
+        ));
+    }
+    if claims.nonce != expected_nonce {
+        return Err(ApiError::BadRequest(
+            "proof.jwt nonce does not match c_nonce".to_string(),
+        ));
+    }
+    if let Some(sub) = claims.sub.as_deref()
+        && sub != expected_did
+    {
+        return Err(ApiError::BadRequest(
+            "proof.jwt sub does not match token subject".to_string(),
+        ));
+    }
+    if let Some(exp) = claims.exp
+        && exp < Utc::now().timestamp()
+    {
+        return Err(ApiError::BadRequest("proof.jwt has expired".to_string()));
+    }
+
+    let verification_context = resolve_verification_context(state, expected_did, &header.kid)
+        .await
+        .map_err(|(error, _)| error)?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| ApiError::BadRequest("proof.jwt signature length is invalid".to_string()))?;
+    verification_context
+        .verifying_key
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| ApiError::BadRequest("proof.jwt signature verification failed".to_string()))?;
+
+    Ok(header.kid)
+}
+
+async fn issue_oidc4vci_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<Oidc4VciCredentialRequest>,
+) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+
+    if request.deferred.unwrap_or(false) {
+        return Err(ApiError::BadRequest(
+            "deferred issuance is not enabled in phase1".to_string(),
+        ));
+    }
+    if request.format != "vc+sd-jwt" {
+        return Err(ApiError::BadRequest(
+            "unsupported format, expected vc+sd-jwt".to_string(),
+        ));
+    }
+    if request.proof.proof_type != "jwt" {
+        return Err(ApiError::BadRequest(
+            "unsupported proof_type, expected jwt".to_string(),
+        ));
+    }
+    ensure_non_empty("proof.jwt", &request.proof.jwt)?;
+
+    let credential_configuration_id = select_oidc4vci_credential_configuration_id(&request)?;
+    if !state
+        .oidc4vci_supported_credentials
+        .contains_key(&credential_configuration_id)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "unsupported credential_configuration_id: {credential_configuration_id}"
+        )));
+    }
+
+    let access_token = extract_bearer_access_token(&headers)?;
+    let access_token_claims_value = decode_and_verify_jwt(&state, &access_token).map_err(|_| {
+        ApiError::BadRequest("access_token signature verification failed".to_string())
+    })?;
+    let access_token_claims: AccessTokenValidationClaims =
+        serde_json::from_value(access_token_claims_value)
+            .map_err(|_| ApiError::BadRequest("access_token claims are invalid".to_string()))?;
+    if access_token_claims.token_use != "access" {
+        return Err(ApiError::BadRequest(
+            "access_token token_use must be access".to_string(),
+        ));
+    }
+    if access_token_claims.exp < Utc::now().timestamp() {
+        return Err(ApiError::BadRequest("access_token has expired".to_string()));
+    }
+    let expected_scope = format!("credential:{credential_configuration_id}");
+    if !access_token_claims
+        .scope
+        .as_deref()
+        .is_some_and(|scope| scope.split_whitespace().any(|item| item == expected_scope))
+    {
+        return Err(ApiError::BadRequest(
+            "access_token scope does not allow requested credential configuration".to_string(),
+        ));
+    }
+
+    let session_id = access_token_claims
+        .issuance_session_id
+        .clone()
+        .ok_or_else(|| {
+            ApiError::BadRequest("access_token missing issuance session binding".to_string())
+        })?;
+    let nonce_record = state
+        .oidc4vci_nonce_store
+        .read()
+        .await
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::BadRequest("c_nonce session not found for access_token".to_string())
+        })?;
+    if Utc::now() > nonce_record.expires_at {
+        state.oidc4vci_nonce_store.write().await.remove(&session_id);
+        return Err(ApiError::BadRequest("c_nonce has expired".to_string()));
+    }
+
+    let proof_verification_method_id = verify_oidc4vci_proof_jwt(
+        &state,
+        &request.proof.jwt,
+        &access_token_claims.sub,
+        &nonce_record.c_nonce,
+    )
+    .await?;
+
+    let (next_c_nonce, next_c_nonce_expires_in) = state
+        .rotate_oidc4vci_c_nonce(&session_id, &nonce_record.client_id, &nonce_record.c_nonce)
+        .await?;
+
+    let credential_subject = match request.credential_subject {
+        Some(value) => {
+            if !value.is_object() {
+                return Err(ApiError::BadRequest(
+                    "credential_subject must be a JSON object".to_string(),
+                ));
+            }
+            value
+        }
+        None => json!({
+            "id": access_token_claims.sub
+        }),
+    };
+
+    let now = Utc::now();
+    let credential_jwt = sign_jwt(
+        &Oidc4VciCredentialJwtClaims {
+            iss: state.issuer.clone(),
+            sub: access_token_claims.sub.clone(),
+            aud: access_token_claims.client_id.clone(),
+            iat: now.timestamp(),
+            exp: (now + Duration::seconds(state.access_token_ttl_seconds)).timestamp(),
+            jti: format!("vc:{}", Uuid::new_v4()),
+            vct: credential_configuration_id.clone(),
+            cnf: json!({
+                "kid": proof_verification_method_id
+            }),
+            credential_subject,
+            sd_alg: "sha-256".to_string(),
+        },
+        "vc+sd-jwt",
+        state.active_signing_key()?,
+    )?;
+
+    info!(
+        event = "oidc4vci_credential_issue",
+        result = "success",
+        reason = "credential_issued",
+        credential_configuration_id = credential_configuration_id,
+        did = %access_token_claims.sub,
+        client_id = %access_token_claims.client_id,
+        scope = ?access_token_claims.scope,
+        access_token_aud = %access_token_claims.aud,
+        access_token_iss = %access_token_claims.iss,
+        access_token_jti = %access_token_claims.jti,
+        access_token_iat = access_token_claims.iat,
+        c_nonce_expires_in = next_c_nonce_expires_in,
+        "issued oidc4vci credential"
+    );
+
+    Ok(Json(Oidc4VciCredentialResponse {
+        format: request.format,
+        credential: Some(credential_jwt),
+        deferred: false,
+        transaction_id: None,
+        acceptance_token: None,
+        c_nonce: Some(next_c_nonce),
+        c_nonce_expires_in: Some(next_c_nonce_expires_in),
+    }))
 }
 
 async fn jwks(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -3257,6 +3591,7 @@ struct TokenBuildInput {
     scope: Option<String>,
     verification_method_id: Option<String>,
     did_snapshot: Option<DidStateSnapshot>,
+    issuance_session_id: Option<String>,
 }
 
 fn build_token_controller(snapshot: Option<&DidStateSnapshot>) -> Option<Vec<String>> {
@@ -3321,6 +3656,7 @@ fn issue_signed_tokens(
             did_version,
             did_controller: token_controller,
             did_verified_block,
+            issuance_session_id: input.issuance_session_id,
         },
         "at+jwt",
         signing_key,
@@ -3501,7 +3837,8 @@ async fn token_exchange_authorization_code(
         ));
     }
 
-    let (id_token, access_token, access_token_jti) = issue_signed_tokens(
+    let session_id = format!("authorization_code:{}", Uuid::new_v4());
+    let (id_token, access_token, _) = issue_signed_tokens(
         state,
         TokenBuildInput {
             did: code_record.did.clone(),
@@ -3510,10 +3847,10 @@ async fn token_exchange_authorization_code(
             scope: code_record.scope.clone(),
             verification_method_id: code_record.verification_method_id.clone(),
             did_snapshot: Some(code_snapshot.clone()),
+            issuance_session_id: Some(session_id.clone()),
         },
     )?;
 
-    let session_id = format!("authorization_code:{access_token_jti}");
     let (c_nonce, c_nonce_expires_in) = state
         .issue_oidc4vci_c_nonce(&session_id, &request.client_id)
         .await?;
@@ -3686,6 +4023,7 @@ async fn token_exchange_pre_authorized_code(
             scope: scope.clone(),
             verification_method_id: None,
             did_snapshot: None,
+            issuance_session_id: Some(format!("credential_offer:{offer_id}")),
         },
     )?;
 
@@ -3994,6 +4332,8 @@ struct AccessTokenClaims {
     did_controller: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     did_verified_block: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuance_session_id: Option<String>,
 }
 
 fn sign_jwt<T: Serialize>(
@@ -4324,6 +4664,7 @@ fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static 
         ("POST", "/oidc4vp/response/direct-post") => Some("oidc4vp_direct_post_response"),
         ("POST", "/oidc4vp/response/direct-post.jwt") => Some("oidc4vp_direct_post_jwt_response"),
         ("POST", "/oidc4vci/credential-offers") => Some("oidc4vci_credential_offer_create"),
+        ("POST", "/oidc4vci/credentials") => Some("oidc4vci_credential_issue"),
         _ => None,
     }
 }
@@ -4394,7 +4735,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use axum::{extract::Path, http::StatusCode, routing::get};
+    use axum::{
+        extract::Path,
+        http::{HeaderValue, StatusCode},
+        routing::get,
+    };
     use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
     use openidconnect::{
         AuthorizationCode, ClientId, IssuerUrl, Nonce, OAuth2TokenResponse, RedirectUrl,
@@ -6279,6 +6624,311 @@ mod tests {
         handle.abort();
     }
 
+    #[tokio::test]
+    async fn oidc4vci_credential_issue_succeeds_with_valid_proof_and_rotates_nonce() {
+        let did = "did:dtg:dev:issuer-flow";
+        let verification_method_id = format!("{did}#key-1");
+        let did_signing_key = SigningKey::from_bytes(&[75u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                did_signing_key.verifying_key().to_bytes(),
+            ),
+            resolver_metadata(1, 222, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let offer = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: did.to_string(),
+                pre_authorized_code: Some("pre-auth-issue-1".to_string()),
+                issuer_state: Some("issuer-state-issue-1".to_string()),
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("offer should be created")
+        .0;
+
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-issue-1".to_string()),
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("pre-authorized token should be issued");
+        let current_nonce = token.c_nonce.clone().expect("token should carry c_nonce");
+        let proof_jwt = sign_compact_jwt_with_did_key(
+            &did_signing_key,
+            &verification_method_id,
+            "openid4vci-proof+jwt",
+            json!({
+                "iss": did,
+                "sub": did,
+                "aud": state.issuer,
+                "nonce": current_nonce,
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp()
+            }),
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("authorization header"),
+        );
+        let issued = issue_oidc4vci_credential(
+            State(state.clone()),
+            headers,
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: proof_jwt,
+                },
+                credential_subject: Some(json!({
+                    "id": did,
+                    "givenName": "Alice"
+                })),
+                deferred: None,
+            }),
+        )
+        .await
+        .expect("credential issuance should succeed")
+        .0;
+
+        assert_eq!(issued.format, "vc+sd-jwt");
+        assert!(!issued.deferred);
+        let credential_jwt = issued
+            .credential
+            .expect("credential jwt should be returned");
+        let (_, claims, _, _) = decode_jwt(&credential_jwt);
+        assert_eq!(claims["vct"], json!("IdentityCredential"));
+        assert_eq!(claims["credential_subject"]["givenName"], json!("Alice"));
+        assert_eq!(claims["cnf"]["kid"], json!(verification_method_id));
+        assert!(
+            issued
+                .c_nonce
+                .as_deref()
+                .is_some_and(|value| !value.is_empty() && value != current_nonce)
+        );
+        assert_eq!(
+            issued.c_nonce_expires_in,
+            Some(state.oidc4vci_c_nonce_ttl_seconds as u64)
+        );
+
+        let nonce_record = state
+            .get_oidc4vci_nonce_for_test(&format!("credential_offer:{}", offer.offer_id))
+            .await
+            .expect("nonce record should remain for rotation");
+        assert_eq!(nonce_record.client_id, "wallet-ui");
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_credential_issue_rejects_invalid_proof_or_grant() {
+        let did = "did:dtg:dev:issuer-flow-invalid";
+        let verification_method_id = format!("{did}#key-1");
+        let did_signing_key = SigningKey::from_bytes(&[76u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                did_signing_key.verifying_key().to_bytes(),
+            ),
+            resolver_metadata(1, 223, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let _ = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: did.to_string(),
+                pre_authorized_code: Some("pre-auth-issue-invalid".to_string()),
+                issuer_state: Some("issuer-state-issue-invalid".to_string()),
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("offer should be created");
+
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-issue-invalid".to_string()),
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("pre-authorized token should be issued");
+
+        let invalid_nonce_proof = sign_compact_jwt_with_did_key(
+            &did_signing_key,
+            &verification_method_id,
+            "openid4vci-proof+jwt",
+            json!({
+                "iss": did,
+                "sub": did,
+                "aud": state.issuer,
+                "nonce": "wrong-nonce",
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp()
+            }),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("authorization header"),
+        );
+        let invalid_nonce_error = issue_oidc4vci_credential(
+            State(state.clone()),
+            headers.clone(),
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: invalid_nonce_proof,
+                },
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("nonce mismatch should be rejected");
+        match invalid_nonce_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("nonce"), "{message}");
+            }
+            _ => panic!("expected bad request for nonce mismatch"),
+        }
+
+        let missing_grant_error = issue_oidc4vci_credential(
+            State(state),
+            HeaderMap::new(),
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: "a.b.c".to_string(),
+                },
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("missing bearer token should be rejected");
+        match missing_grant_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("Authorization"), "{message}");
+            }
+            _ => panic!("expected bad request for missing bearer token"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_credential_issue_rejects_deferred_and_multi_batch_policy() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let deferred_error = issue_oidc4vci_credential(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: "a.b.c".to_string(),
+                },
+                credential_subject: None,
+                deferred: Some(true),
+            }),
+        )
+        .await
+        .expect_err("deferred policy should reject in phase1");
+        match deferred_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("deferred issuance"), "{message}");
+            }
+            _ => panic!("expected bad request for deferred policy"),
+        }
+
+        let batch_error = issue_oidc4vci_credential(
+            State(state),
+            HeaderMap::new(),
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: None,
+                credential_configuration_ids: Some(vec![
+                    "IdentityCredential".to_string(),
+                    "AnotherCredential".to_string(),
+                ]),
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: "a.b.c".to_string(),
+                },
+                credential_subject: None,
+                deferred: Some(false),
+            }),
+        )
+        .await
+        .expect_err("batch policy should reject in phase1");
+        match batch_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("batch issuance"), "{message}");
+            }
+            _ => panic!("expected bad request for batch policy"),
+        }
+    }
+
     #[test]
     fn signing_key_rotation_window_switches_active_signing_key() {
         let now = Utc::now();
@@ -6685,6 +7335,28 @@ mod tests {
             serde_json::from_slice(&claims_bytes).expect("parse claims json");
         let signing_input = format!("{}.{}", segments[0], segments[1]);
         (header, claims, signing_input, signature)
+    }
+
+    fn sign_compact_jwt_with_did_key(
+        signing_key: &SigningKey,
+        kid: &str,
+        typ: &str,
+        claims: serde_json::Value,
+    ) -> String {
+        let header = json!({
+            "alg": "EdDSA",
+            "kid": kid,
+            "typ": typ
+        });
+        let header_segment = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&header).expect("serialize proof header"));
+        let payload_segment = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).expect("serialize proof claims"));
+        let signing_input = format!("{header_segment}.{payload_segment}");
+        let signature = signing_key.sign(signing_input.as_bytes());
+        let signature_segment =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        format!("{signing_input}.{signature_segment}")
     }
 
     async fn spawn_resolver_stub(

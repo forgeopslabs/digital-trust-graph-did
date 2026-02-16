@@ -223,12 +223,52 @@ ROTATED_TOKEN_RESPONSE="$(
 printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq .
 ```
 
+### 6. Submit credential proof and issue SD-JWT VC
+
+For this step, the wallet must sign a proof JWT that includes:
+- `iss`/`sub`: subject DID
+- `aud`: issuer URL (OIDC bridge issuer)
+- `nonce`: latest `c_nonce` from token response
+
+Example request (using placeholder proof JWT):
+
+```bash
+ACCESS_TOKEN="$(printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq -r '.accessToken')"
+LATEST_C_NONCE="$(printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq -r '.cNonce')"
+PROOF_JWT="REPLACE_WITH_WALLET_SIGNED_PROOF_JWT"
+
+curl -sS "${BASE_AUTH}/oidc4vci/credentials" \
+  -H 'content-type: application/json' \
+  -H "authorization: Bearer ${ACCESS_TOKEN}" \
+  --data "$(
+    jq -n \
+      --arg format "vc+sd-jwt" \
+      --arg credentialConfigurationId "IdentityCredential" \
+      --arg proofJwt "${PROOF_JWT}" \
+      --arg did "${DID}" \
+      '{
+        format: $format,
+        credentialConfigurationId: $credentialConfigurationId,
+        proof: {
+          proofType: "jwt",
+          jwt: $proofJwt
+        },
+        credentialSubject: {
+          id: $did,
+          givenName: "Alice"
+        }
+      }'
+  )" | jq .
+```
+
 Deterministic error behavior:
 - unsupported `credentialConfigurationId` returns HTTP `400`
 - unknown offer ID returns HTTP `404`
 - expired offer returns HTTP `400`
 - replaying pre-authorized token grant without `c_nonce` rotation returns HTTP `409`
 - form-urlencoded token failures return OAuth-style payload (`error`, `error_description`)
+- credential proof nonce mismatch or signature mismatch returns HTTP `400`
+- deferred issuance (`deferred=true`) and multi-credential batch in one request are rejected in phase 1 (HTTP `400`)
 
 ## Manual API Flow (curl + OpenSSL)
 
