@@ -204,10 +204,24 @@ PRE_AUTHORIZED_CODE="$(printf '%s' "${OFFER_RESPONSE}" | jq -r '.preAuthorizedCo
 curl -sS "${BASE_AUTH}/oidc4vci/credential-offers/${OFFER_ID}" | jq .
 ```
 
-### 4. Exchange pre-authorized code for token + `c_nonce`
+### 4. Discover pre-authorized auth policy from issuer metadata
 
 ```bash
-TOKEN_RESPONSE="$(
+OIDC4VCI_METADATA="$(curl -sS "${BASE_AUTH}/oidc4vci/metadata")"
+printf '%s' "${OIDC4VCI_METADATA}" | jq '{
+  pre_authorized_grant_anonymous_access_supported,
+  pre_authorized_grant_client_authentication_supported
+}'
+```
+
+Expected policy fields:
+- `pre_authorized_grant_anonymous_access_supported`
+- `pre_authorized_grant_client_authentication_supported`
+
+### 5. Exchange pre-authorized code (client-identified wallet mode)
+
+```bash
+TOKEN_RESPONSE_IDENTIFIED="$(
   curl -sS "${BASE_AUTH}/token" \
     -H 'content-type: application/json' \
     --data "$(
@@ -222,19 +236,43 @@ TOKEN_RESPONSE="$(
         }'
     )"
 )"
-printf '%s' "${TOKEN_RESPONSE}" | jq .
+printf '%s' "${TOKEN_RESPONSE_IDENTIFIED}" | jq .
 ```
 
-Capture nonce for proof binding:
+### 6. Exchange pre-authorized code (anonymous wallet mode, when enabled)
 
 ```bash
+TOKEN_RESPONSE_ANONYMOUS="$(
+  curl -sS "${BASE_AUTH}/token" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg grantType "urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+        --arg preAuthorizedCode "${PRE_AUTHORIZED_CODE}" \
+        '{
+          grantType: $grantType,
+          preAuthorizedCode: $preAuthorizedCode
+        }'
+    )"
+)"
+printf '%s' "${TOKEN_RESPONSE_ANONYMOUS}" | jq .
+```
+
+If metadata reports `pre_authorized_grant_anonymous_access_supported: false`, the anonymous request above is rejected with `invalid_request`.
+
+Capture nonce from the mode you used:
+
+```bash
+TOKEN_RESPONSE="${TOKEN_RESPONSE_IDENTIFIED}" # or "${TOKEN_RESPONSE_ANONYMOUS}"
 C_NONCE="$(printf '%s' "${TOKEN_RESPONSE}" | jq -r '.cNonce')"
 ```
 
-### 5. Rotate `c_nonce` on same pre-authorized issuance session
+### 7. Rotate `c_nonce` on the same pre-authorized issuance session
+
+Client-identified rotation:
 
 ```bash
-ROTATED_TOKEN_RESPONSE="$(
+ROTATED_TOKEN_RESPONSE_IDENTIFIED="$(
   curl -sS "${BASE_AUTH}/token" \
     -H 'content-type: application/json' \
     --data "$(
@@ -251,10 +289,48 @@ ROTATED_TOKEN_RESPONSE="$(
         }'
     )"
 )"
-printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq .
+printf '%s' "${ROTATED_TOKEN_RESPONSE_IDENTIFIED}" | jq .
 ```
 
-### 6. Submit credential proof and issue SD-JWT VC
+Anonymous rotation (only when anonymous mode is enabled by metadata):
+
+```bash
+ROTATED_TOKEN_RESPONSE_ANONYMOUS="$(
+  curl -sS "${BASE_AUTH}/token" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg grantType "urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+        --arg preAuthorizedCode "${PRE_AUTHORIZED_CODE}" \
+        --arg cNonce "${C_NONCE}" \
+        '{
+          grantType: $grantType,
+          preAuthorizedCode: $preAuthorizedCode,
+          cNonce: $cNonce
+        }'
+    )"
+)"
+printf '%s' "${ROTATED_TOKEN_RESPONSE_ANONYMOUS}" | jq .
+```
+
+Set the rotated response variable from the mode you used:
+
+```bash
+ROTATED_TOKEN_RESPONSE="${ROTATED_TOKEN_RESPONSE_IDENTIFIED}" # or "${ROTATED_TOKEN_RESPONSE_ANONYMOUS}"
+```
+
+Unsupported auth-mode check (`client_secret`) should fail with OAuth error `unauthorized_client`:
+
+```bash
+curl -sS "${BASE_AUTH}/token" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+  --data-urlencode "pre_authorized_code=${PRE_AUTHORIZED_CODE}" \
+  --data-urlencode "client_id=${CLIENT_ID}" \
+  --data-urlencode "client_secret=not-supported" | jq .
+```
+
+### 8. Submit credential proof and issue SD-JWT VC
 
 For this step, the wallet must sign a proof JWT that includes:
 - `iss`/`sub`: subject DID
@@ -304,7 +380,7 @@ Deterministic error behavior:
 - credential proof nonce mismatch or signature mismatch returns HTTP `400`
 - deferred issuance (`deferred=true`) and multi-credential batch in one request are rejected in phase 1 (HTTP `400`)
 
-### 7. Verify VC anchor persisted
+### 9. Verify VC anchor persisted
 
 Extract the credential `jti` (used as `anchorId`) from returned credential JWT and query resolver anchor API:
 

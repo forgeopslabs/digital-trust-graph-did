@@ -369,9 +369,26 @@ Finality-gated OIDC behavior:
 - `code` (required for `authorization_code`)
 - `preAuthorizedCode` or `pre_authorized_code` (required for pre-authorized grant)
 - `txCode` or `tx_code` (required when credential offer declares `tx_code` policy)
-- `clientId` or `client_id`
+- `clientId` or `client_id`:
+  - required for `authorization_code`
+  - for pre-authorized grant: optional only when metadata advertises `pre-authorized_grant_anonymous_access_supported: true`
 - `redirectUri` or `redirect_uri` (required when code was minted with redirect URI binding)
+- `clientSecret` or `client_secret` is not supported (token endpoint rejects with OAuth error `unauthorized_client`)
 - `cNonce` or `c_nonce` (required when rotating nonce on pre-authorized token session)
+
+Pre-authorized grant auth policy is advertised by metadata fields:
+- `pre-authorized_grant_anonymous_access_supported`
+- `pre-authorized_grant_client_authentication_supported`
+
+`GET /oidc4vci/nonce` and `POST /oidc4vci/nonce`:
+- require `Authorization: Bearer <access token>`
+- rotate/issue nonce for the bound issuance session
+- response fields:
+  - `c_nonce`
+  - `c_nonce_expires_in`
+- deterministic OAuth-style errors:
+  - nonce expiry/mismatch issues: `invalid_proof`
+  - missing/invalid token or missing session binding: `invalid_token`
 
 `POST /oidc4vp/request-object` request fields:
 - `clientId` or `client_id`

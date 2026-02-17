@@ -125,8 +125,12 @@ pub struct TokenRequest {
     pub pre_authorized_code: Option<String>,
     #[serde(alias = "tx_code")]
     pub tx_code: Option<String>,
+    #[serde(default)]
     #[serde(alias = "client_id")]
     pub client_id: String,
+    #[serde(default)]
+    #[serde(alias = "client_secret")]
+    pub client_secret: Option<String>,
     #[serde(alias = "redirect_uri")]
     pub redirect_uri: Option<String>,
     #[serde(alias = "code_verifier")]
@@ -546,6 +550,7 @@ mod tests {
         assert_eq!(request.pre_authorized_code, None);
         assert_eq!(request.tx_code, None);
         assert_eq!(request.client_id, "wallet-ui");
+        assert!(request.client_secret.is_none());
         assert_eq!(
             request.redirect_uri.as_deref(),
             Some("http://localhost:3000/callback")
@@ -576,6 +581,26 @@ mod tests {
         assert_eq!(request.tx_code.as_deref(), Some("123456"));
         assert_eq!(request.code, None);
         assert_eq!(request.code_verifier, None);
+        assert!(request.client_secret.is_none());
+    }
+
+    #[test]
+    fn token_request_allows_omitted_client_id_for_anonymous_mode() {
+        let payload = json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:pre-authorized_code",
+            "pre_authorized_code": "pre-auth-anon",
+            "client_secret": "legacy-secret"
+        });
+
+        let request: TokenRequest =
+            serde_json::from_value(payload).expect("anonymous pre-authorized token payload");
+        assert_eq!(
+            request.grant_type,
+            "urn:ietf:params:oauth:grant-type:pre-authorized_code"
+        );
+        assert_eq!(request.pre_authorized_code.as_deref(), Some("pre-auth-anon"));
+        assert_eq!(request.client_id, "");
+        assert_eq!(request.client_secret.as_deref(), Some("legacy-secret"));
     }
 
     #[test]

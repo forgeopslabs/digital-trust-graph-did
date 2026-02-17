@@ -152,6 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pre_authorized_code: None,
         tx_code: None,
         client_id: client_id.to_string(),
+        client_secret: None,
         redirect_uri: Some(redirect_uri.to_string()),
         code_verifier: Some(code_verifier.to_string()),
         c_nonce: None,

@@ -156,6 +156,7 @@ struct AppRuntimeConfig {
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     oidc4vci_legacy_contract_compat: bool,
+    oidc4vci_pre_authorized_anonymous_access_supported: bool,
     rate_limit_window_seconds: i64,
     rate_limit_max_requests: u32,
     auth_state_cleanup_interval_seconds: i64,
@@ -216,6 +217,10 @@ impl AppRuntimeConfig {
             ),
             oidc4vci_legacy_contract_compat: parse_env_bool(
                 "OIDC4VCI_LEGACY_CONTRACT_COMPAT",
+                true,
+            ),
+            oidc4vci_pre_authorized_anonymous_access_supported: parse_env_bool(
+                "OIDC4VCI_PRE_AUTHORIZED_ANONYMOUS_ACCESS_SUPPORTED",
                 true,
             ),
             rate_limit_window_seconds: parse_env_i64_in_range(
@@ -306,6 +311,7 @@ struct AppState {
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     oidc4vci_legacy_contract_compat: bool,
+    oidc4vci_pre_authorized_anonymous_access_supported: bool,
     auth_state_cleanup_interval_seconds: i64,
     last_auth_state_cleanup_at: Arc<RwLock<chrono::DateTime<Utc>>>,
     oidc4vp_request_objects: Arc<RwLock<HashMap<String, Oidc4VpRequestObjectRecord>>>,
@@ -1408,6 +1414,7 @@ impl AppState {
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
+                oidc4vci_pre_authorized_anonymous_access_supported: true,
                 rate_limit_window_seconds: rate_limit_window_seconds.max(1),
                 rate_limit_max_requests: rate_limit_max_requests.max(1),
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -1459,6 +1466,8 @@ impl AppState {
             oidc4vci_offer_ttl_seconds: config.oidc4vci_offer_ttl_seconds,
             oidc4vci_c_nonce_ttl_seconds: config.oidc4vci_c_nonce_ttl_seconds,
             oidc4vci_legacy_contract_compat: config.oidc4vci_legacy_contract_compat,
+            oidc4vci_pre_authorized_anonymous_access_supported: config
+                .oidc4vci_pre_authorized_anonymous_access_supported,
             auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
             last_auth_state_cleanup_at: Arc::new(RwLock::new(Utc::now())),
             oidc4vp_request_objects: Arc::new(RwLock::new(HashMap::new())),
@@ -1932,6 +1941,8 @@ async fn main() {
         oidc4vci_offer_ttl_seconds = config.oidc4vci_offer_ttl_seconds,
         oidc4vci_c_nonce_ttl_seconds = config.oidc4vci_c_nonce_ttl_seconds,
         oidc4vci_legacy_contract_compat = config.oidc4vci_legacy_contract_compat,
+        oidc4vci_pre_authorized_anonymous_access_supported = config
+            .oidc4vci_pre_authorized_anonymous_access_supported,
         rate_limit_window_seconds = config.rate_limit_window_seconds,
         rate_limit_max_requests = config.rate_limit_max_requests,
         auth_state_backend = auth_state_backend.name(),
@@ -2071,6 +2082,8 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "oidc4vciOfferTtlSeconds": state.oidc4vci_offer_ttl_seconds,
         "oidc4vciCNonceTtlSeconds": state.oidc4vci_c_nonce_ttl_seconds,
         "oidc4vciLegacyContractCompat": state.oidc4vci_legacy_contract_compat,
+        "oidc4vciPreAuthorizedAnonymousAccessSupported": state
+            .oidc4vci_pre_authorized_anonymous_access_supported,
         "oidc4vciSupportedCredentialConfigurations": oidc4vci_supported_credentials,
         "authStateCleanupIntervalSeconds": state.auth_state_cleanup_interval_seconds,
         "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
@@ -2141,7 +2154,12 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "subject_types_supported": ["public"],
         "scopes_supported": ["openid", "profile", "did_auth"],
         "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "did", "client_id"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "pre-authorized_grant_anonymous_access_supported": state
+            .oidc4vci_pre_authorized_anonymous_access_supported,
+        "pre-authorized_grant_client_authentication_supported": oidc4vci_pre_authorized_auth_modes(
+            state.oidc4vci_pre_authorized_anonymous_access_supported
+        ),
         "id_token_signing_alg_values_supported": ["EdDSA"],
         "request_object_endpoint": format!("{}/oidc4vp/request-object", state.issuer),
         "request_object_signing_alg_values_supported": ["EdDSA"],
@@ -2224,9 +2242,27 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
         "legacy_contract_compat": state.oidc4vci_legacy_contract_compat,
         "grant_types_supported": ["authorization_code", PRE_AUTHORIZED_CODE_GRANT_TYPE],
         "code_challenge_methods_supported": [PKCE_CODE_CHALLENGE_METHOD_S256],
-        "pre-authorized_grant_anonymous_access_supported": true,
+        "pre-authorized_grant_anonymous_access_supported": state
+            .oidc4vci_pre_authorized_anonymous_access_supported,
+        "pre-authorized_grant_client_authentication_supported": oidc4vci_pre_authorized_auth_modes(
+            state.oidc4vci_pre_authorized_anonymous_access_supported
+        ),
         "c_nonce_expires_in": state.oidc4vci_c_nonce_ttl_seconds
     }))
+}
+
+fn oidc4vci_pre_authorized_auth_modes(
+    anonymous_access_supported: bool,
+) -> Vec<&'static str> {
+    if anonymous_access_supported {
+        vec!["none", "client_id"]
+    } else {
+        vec!["client_id"]
+    }
+}
+
+fn pre_authorized_anonymous_client_id(offer_id: &str) -> String {
+    format!("urn:dtg:oidc4vci:anonymous:{offer_id}")
 }
 
 fn build_oidc4vci_credential_offer_payload(
@@ -4759,6 +4795,13 @@ fn oidc_token_error_response(error: ApiError) -> Response {
         ApiError::BadRequest(message) => {
             let error_code = if message.contains("unsupported grant_type") {
                 "unsupported_grant_type"
+            } else if message.contains("client_secret authentication is not supported") {
+                "unauthorized_client"
+            } else if message.contains("client_id must not be empty for authorization_code grant")
+                || message.contains("client_id is required for pre-authorized grant")
+                || message.contains("client_id is required for this pre-authorized code")
+            {
+                "invalid_request"
             } else if message.contains("c_nonce") {
                 "invalid_proof"
             } else {
@@ -4907,12 +4950,25 @@ fn parse_token_request(
     )))
 }
 
+fn token_request_client_label(request: &TokenRequest) -> &str {
+    let trimmed = request.client_id.trim();
+    if trimmed.is_empty() {
+        "anonymous"
+    } else {
+        trimmed
+    }
+}
+
 async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenResponse, ApiError> {
     state.maybe_cleanup_expired_auth_state().await?;
 
-    if request.client_id.trim().is_empty() {
+    if request
+        .client_secret
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
         return Err(ApiError::BadRequest(
-            "client_id must not be empty".to_string(),
+            "client_secret authentication is not supported".to_string(),
         ));
     }
     if let Some(redirect_uri) = request.redirect_uri.as_deref() {
@@ -4921,6 +4977,11 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
 
     match request.grant_type.as_str() {
         "authorization_code" => {
+            if request.client_id.trim().is_empty() {
+                return Err(ApiError::BadRequest(
+                    "client_id must not be empty for authorization_code grant".to_string(),
+                ));
+            }
             let code = request
                 .code
                 .as_deref()
@@ -4945,7 +5006,7 @@ async fn token_exchange(state: AppState, request: TokenRequest) -> Result<TokenR
             log_token_decision(
                 "rejected",
                 "unsupported_grant_type",
-                &request.client_id,
+                token_request_client_label(&request),
                 None,
             );
             Err(ApiError::BadRequest(
@@ -5173,7 +5234,7 @@ async fn token_exchange_pre_authorized_code(
     pre_authorized_code: &str,
 ) -> Result<TokenResponse, ApiError> {
     let now = Utc::now();
-    let (offer_id, did, scope, rotate_from_nonce) = {
+    let (offer_id, did, scope, rotate_from_nonce, effective_client_id) = {
         let mut offers = state.oidc4vci_offers.write().await;
         let Some(offer_id) = offers.iter().find_map(|(offer_id, offer)| {
             if offer.pre_authorized_code == pre_authorized_code {
@@ -5185,7 +5246,7 @@ async fn token_exchange_pre_authorized_code(
             log_token_decision(
                 "rejected",
                 "pre_authorized_code_invalid",
-                &request.client_id,
+                token_request_client_label(request),
                 None,
             );
             return Err(ApiError::BadRequest(
@@ -5197,7 +5258,7 @@ async fn token_exchange_pre_authorized_code(
             log_token_decision(
                 "rejected",
                 "pre_authorized_code_invalid",
-                &request.client_id,
+                token_request_client_label(request),
                 None,
             );
             return Err(ApiError::BadRequest(
@@ -5210,7 +5271,7 @@ async fn token_exchange_pre_authorized_code(
             log_token_decision(
                 "rejected",
                 "pre_authorized_code_expired",
-                &request.client_id,
+                token_request_client_label(request),
                 Some(&offer_snapshot.credential_subject_did),
             );
             return Err(ApiError::BadRequest(
@@ -5222,43 +5283,106 @@ async fn token_exchange_pre_authorized_code(
             log_token_decision(
                 "rejected",
                 "pre_authorized_code_invalid",
-                &request.client_id,
+                token_request_client_label(request),
                 None,
             );
             return Err(ApiError::BadRequest(
                 "invalid pre-authorized code".to_string(),
             ));
         };
+        let requested_client_id = request.client_id.trim();
+        let requested_client_id = if requested_client_id.is_empty() {
+            None
+        } else {
+            Some(requested_client_id.to_string())
+        };
+        let anonymous_client_id = pre_authorized_anonymous_client_id(&offer.offer_id);
 
         if offer.pre_authorized_code_redeemed {
             if request.c_nonce.is_none() {
                 log_token_decision(
                     "rejected",
                     "pre_authorized_code_replay",
-                    &request.client_id,
+                    token_request_client_label(request),
                     Some(&offer.credential_subject_did),
                 );
                 return Err(ApiError::Conflict(
                     "pre-authorized code has already been used".to_string(),
                 ));
             }
+            let Some(bound_client_id) = offer.token_client_id.clone() else {
+                log_token_decision(
+                    "rejected",
+                    "pre_authorized_code_client_binding_missing",
+                    token_request_client_label(request),
+                    Some(&offer.credential_subject_did),
+                );
+                return Err(ApiError::BadRequest(
+                    "pre-authorized grant client binding is missing".to_string(),
+                ));
+            };
+            let effective_client_id = match requested_client_id {
+                Some(requested_client_id) if requested_client_id == bound_client_id => {
+                    requested_client_id
+                }
+                Some(_) => {
+                    log_token_decision(
+                        "rejected",
+                        "pre_authorized_client_id_mismatch",
+                        token_request_client_label(request),
+                        Some(&offer.credential_subject_did),
+                    );
+                    return Err(ApiError::BadRequest(
+                        "client_id does not match pre-authorized grant session".to_string(),
+                    ));
+                }
+                None if bound_client_id == anonymous_client_id => bound_client_id,
+                None => {
+                    log_token_decision(
+                        "rejected",
+                        "pre_authorized_client_id_required",
+                        token_request_client_label(request),
+                        Some(&offer.credential_subject_did),
+                    );
+                    return Err(ApiError::BadRequest(
+                        "client_id is required for this pre-authorized code".to_string(),
+                    ));
+                }
+            };
 
             (
                 offer.offer_id.clone(),
                 offer.credential_subject_did.clone(),
                 Some(format!("credential:{}", offer.credential_configuration_id)),
                 request.c_nonce.clone(),
+                effective_client_id,
             )
         } else {
             validate_oidc4vci_tx_code(offer.tx_code.as_ref(), request.tx_code.as_deref())?;
+            let effective_client_id = if let Some(client_id) = requested_client_id {
+                client_id
+            } else if state.oidc4vci_pre_authorized_anonymous_access_supported {
+                anonymous_client_id
+            } else {
+                log_token_decision(
+                    "rejected",
+                    "pre_authorized_client_id_required",
+                    token_request_client_label(request),
+                    Some(&offer.credential_subject_did),
+                );
+                return Err(ApiError::BadRequest(
+                    "client_id is required for pre-authorized grant".to_string(),
+                ));
+            };
 
             offer.pre_authorized_code_redeemed = true;
-            offer.token_client_id = Some(request.client_id.clone());
+            offer.token_client_id = Some(effective_client_id.clone());
             (
                 offer.offer_id.clone(),
                 offer.credential_subject_did.clone(),
                 Some(format!("credential:{}", offer.credential_configuration_id)),
                 None,
+                effective_client_id,
             )
         }
     };
@@ -5267,7 +5391,7 @@ async fn token_exchange_pre_authorized_code(
         state,
         TokenBuildInput {
             did: did.clone(),
-            client_id: request.client_id.clone(),
+            client_id: effective_client_id.clone(),
             nonce: None,
             scope: scope.clone(),
             verification_method_id: None,
@@ -5280,7 +5404,7 @@ async fn token_exchange_pre_authorized_code(
     let (c_nonce, c_nonce_expires_in, exchange_reason) =
         if let Some(previous_c_nonce) = rotate_from_nonce {
             let (rotated_c_nonce, rotated_ttl_seconds) = state
-                .rotate_oidc4vci_c_nonce(&session_id, &request.client_id, &previous_c_nonce)
+                .rotate_oidc4vci_c_nonce(&session_id, &effective_client_id, &previous_c_nonce)
                 .await?;
             (
                 rotated_c_nonce,
@@ -5289,7 +5413,7 @@ async fn token_exchange_pre_authorized_code(
             )
         } else {
             let (issued_c_nonce, issued_ttl_seconds) = state
-                .issue_oidc4vci_c_nonce(&session_id, &request.client_id)
+                .issue_oidc4vci_c_nonce(&session_id, &effective_client_id)
                 .await?;
             (
                 issued_c_nonce,
@@ -5302,13 +5426,13 @@ async fn token_exchange_pre_authorized_code(
         event = "oidc_token_exchange",
         result = "success",
         reason = exchange_reason,
-        client_id = %request.client_id,
+        client_id = %effective_client_id,
         did = %did,
         scope = ?scope,
         c_nonce_expires_in = c_nonce_expires_in,
         "pre-authorized token exchange succeeded"
     );
-    log_token_decision("success", exchange_reason, &request.client_id, Some(&did));
+    log_token_decision("success", exchange_reason, &effective_client_id, Some(&did));
 
     Ok(TokenResponse {
         access_token,
@@ -6376,6 +6500,7 @@ mod tests {
                 pre_authorized_code: None,
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
                 code_verifier: None,
                 c_nonce: None,
@@ -6719,6 +6844,7 @@ mod tests {
                 pre_authorized_code: None,
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
                 code_verifier: None,
                 c_nonce: None,
@@ -6823,6 +6949,7 @@ mod tests {
                 pre_authorized_code: None,
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
                 code_verifier: None,
                 c_nonce: None,
@@ -7015,6 +7142,7 @@ mod tests {
                 pre_authorized_code: None,
                 tx_code: None,
                 client_id: "untrusted-rp".to_string(),
+                client_secret: None,
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
                 code_verifier: None,
                 c_nonce: None,
@@ -7058,6 +7186,7 @@ mod tests {
                 pre_authorized_code: None,
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
                 code_verifier: None,
                 c_nonce: None,
@@ -7105,6 +7234,7 @@ mod tests {
                 pre_authorized_code: None,
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
                 code_verifier: None,
                 c_nonce: None,
@@ -7152,6 +7282,7 @@ mod tests {
                 pre_authorized_code: None,
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
                 code_verifier: Some("M25T3fT7M5Q0YFJjrf9vJJ7sqyxT81uJ6hM0Dx8BGns".to_string()),
                 c_nonce: None,
@@ -7567,6 +7698,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-substitution-1".to_string()),
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: None,
@@ -7662,6 +7794,7 @@ mod tests {
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
+                oidc4vci_pre_authorized_anonymous_access_supported: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -7703,6 +7836,7 @@ mod tests {
                 pre_authorized_code: None,
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: Some("http://localhost:3000/callback".to_string()),
                 code_verifier: None,
                 c_nonce: None,
@@ -7806,6 +7940,18 @@ mod tests {
             json!("https://issuer.wallet.example/oidc4vci/nonce")
         );
         assert_eq!(
+            metadata["token_endpoint_auth_methods_supported"],
+            json!(["none"])
+        );
+        assert_eq!(
+            metadata["pre-authorized_grant_anonymous_access_supported"],
+            json!(true)
+        );
+        assert_eq!(
+            metadata["pre-authorized_grant_client_authentication_supported"],
+            json!(["none", "client_id"])
+        );
+        assert_eq!(
             metadata["code_challenge_methods_supported"],
             json!([PKCE_CODE_CHALLENGE_METHOD_S256])
         );
@@ -7847,6 +7993,14 @@ mod tests {
         assert_eq!(
             oidc4vci_metadata["code_challenge_methods_supported"],
             json!([PKCE_CODE_CHALLENGE_METHOD_S256])
+        );
+        assert_eq!(
+            oidc4vci_metadata["pre-authorized_grant_anonymous_access_supported"],
+            json!(true)
+        );
+        assert_eq!(
+            oidc4vci_metadata["pre-authorized_grant_client_authentication_supported"],
+            json!(["none", "client_id"])
         );
         assert!(
             oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]
@@ -9194,6 +9348,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-token-1".to_string()),
                 tx_code: Some("123456".to_string()),
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: None,
@@ -9227,6 +9382,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-token-1".to_string()),
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: Some(first_c_nonce.clone()),
@@ -9259,6 +9415,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-token-1".to_string()),
                 tx_code: Some("123456".to_string()),
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: None,
@@ -9267,6 +9424,184 @@ mod tests {
         .await
         .expect_err("pre-authorized code replay must fail");
         assert!(matches!(replay, ApiError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_pre_authorized_token_exchange_supports_anonymous_mode_when_enabled() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let created = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: "did:dtg:dev:alice".to_string(),
+                pre_authorized_code: Some("pre-auth-token-anon".to_string()),
+                issuer_state: Some("issuer-state-token-anon".to_string()),
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("create anonymous-mode offer should succeed")
+        .0;
+
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-token-anon".to_string()),
+                tx_code: None,
+                client_id: String::new(),
+                client_secret: None,
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("anonymous pre-authorized token exchange should succeed");
+        let first_c_nonce = token
+            .c_nonce
+            .clone()
+            .expect("anonymous flow should still return c_nonce");
+        assert!(
+            !first_c_nonce.is_empty(),
+            "anonymous pre-authorized flow must return nonce"
+        );
+
+        let offer_record = state
+            .oidc4vci_offers
+            .read()
+            .await
+            .get(&created.offer_id)
+            .cloned()
+            .expect("offer record should exist");
+        assert_eq!(
+            offer_record.token_client_id.as_deref(),
+            Some(pre_authorized_anonymous_client_id(&created.offer_id).as_str())
+        );
+
+        let rotated = token_exchange(
+            state,
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-token-anon".to_string()),
+                tx_code: None,
+                client_id: String::new(),
+                client_secret: None,
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: Some(first_c_nonce.clone()),
+            },
+        )
+        .await
+        .expect("anonymous c_nonce rotation should succeed");
+        assert!(
+            rotated
+                .c_nonce
+                .as_deref()
+                .is_some_and(|value| !value.is_empty() && value != first_c_nonce)
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_pre_authorized_token_exchange_enforces_client_id_policy_modes() {
+        let mut state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        state.oidc4vci_pre_authorized_anonymous_access_supported = false;
+        let _created = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: "did:dtg:dev:alice".to_string(),
+                pre_authorized_code: Some("pre-auth-token-policy".to_string()),
+                issuer_state: Some("issuer-state-token-policy".to_string()),
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("create policy offer should succeed")
+        .0;
+
+        let missing_client_id = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-token-policy".to_string()),
+                tx_code: None,
+                client_id: String::new(),
+                client_secret: None,
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect_err("client_id should be required when anonymous mode is disabled");
+        match missing_client_id {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("client_id is required for pre-authorized grant"));
+            }
+            _ => panic!("expected bad request when client_id is missing"),
+        }
+
+        let first = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-token-policy".to_string()),
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                client_secret: None,
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("identified pre-authorized exchange should succeed");
+        let c_nonce = first
+            .c_nonce
+            .clone()
+            .expect("identified pre-authorized flow should return c_nonce");
+
+        let mismatch = token_exchange(
+            state,
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-token-policy".to_string()),
+                tx_code: None,
+                client_id: "attacker-ui".to_string(),
+                client_secret: None,
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: Some(c_nonce),
+            },
+        )
+        .await
+        .expect_err("client_id mismatch should be rejected");
+        match mismatch {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("client_id does not match pre-authorized grant session"));
+            }
+            _ => panic!("expected bad request for client_id mismatch"),
+        }
     }
 
     #[tokio::test]
@@ -9347,6 +9682,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-nonce-endpoint".to_string()),
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: None,
@@ -9429,6 +9765,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-nonce-errors".to_string()),
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: None,
@@ -9549,6 +9886,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_endpoint_rejects_client_secret_auth_mode_for_pre_authorized_grant() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind client-secret test listener");
+        let addr = listener.local_addr().expect("client-secret test local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("client-secret test server should run");
+        });
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/token"))
+            .form(&[
+                ("grant_type", PRE_AUTHORIZED_CODE_GRANT_TYPE),
+                ("pre_authorized_code", "irrelevant"),
+                ("client_id", "wallet-ui"),
+                ("client_secret", "not-supported"),
+            ])
+            .send()
+            .await
+            .expect("token request should return response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = response.json().await.expect("token error body");
+        assert_eq!(body["error"], json!("unauthorized_client"));
+        assert!(
+            body["error_description"]
+                .as_str()
+                .is_some_and(|value| value.contains("client_secret authentication is not supported"))
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn oidc4vci_credential_issue_succeeds_with_valid_proof_and_rotates_nonce() {
         let did = "did:dtg:dev:issuer-flow";
         let verification_method_id = format!("{did}#key-1");
@@ -9594,6 +9974,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-issue-1".to_string()),
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: None,
@@ -9738,6 +10119,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-issue-final".to_string()),
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: None,
@@ -9935,6 +10317,7 @@ mod tests {
                 pre_authorized_code: Some("pre-auth-issue-invalid".to_string()),
                 tx_code: None,
                 client_id: "wallet-ui".to_string(),
+                client_secret: None,
                 redirect_uri: None,
                 code_verifier: None,
                 c_nonce: None,
@@ -10109,6 +10492,7 @@ mod tests {
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
+                oidc4vci_pre_authorized_anonymous_access_supported: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -10163,6 +10547,7 @@ mod tests {
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
+                oidc4vci_pre_authorized_anonymous_access_supported: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,

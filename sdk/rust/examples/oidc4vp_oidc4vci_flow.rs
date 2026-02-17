@@ -122,6 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pre_authorized_code: Some(offer.pre_authorized_code.clone()),
             tx_code: None,
             client_id: client_id.clone(),
+            client_secret: None,
             redirect_uri: None,
             code_verifier: None,
             c_nonce: None,
