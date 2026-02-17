@@ -150,6 +150,7 @@ struct AppRuntimeConfig {
     auth_code_ttl_seconds: i64,
     oidc4vp_request_object_ttl_seconds: i64,
     oidc4vp_legacy_redirect_uri_compat: bool,
+    oidc4vp_legacy_transport_json_compat: bool,
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     rate_limit_window_seconds: i64,
@@ -192,6 +193,10 @@ impl AppRuntimeConfig {
             ),
             oidc4vp_legacy_redirect_uri_compat: parse_env_bool(
                 "OIDC4VP_LEGACY_REDIRECT_URI_COMPAT",
+                true,
+            ),
+            oidc4vp_legacy_transport_json_compat: parse_env_bool(
+                "OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT",
                 true,
             ),
             oidc4vci_offer_ttl_seconds: parse_env_i64_in_range(
@@ -290,6 +295,7 @@ struct AppState {
     auth_code_ttl_seconds: i64,
     oidc4vp_request_object_ttl_seconds: i64,
     oidc4vp_legacy_redirect_uri_compat: bool,
+    oidc4vp_legacy_transport_json_compat: bool,
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     auth_state_cleanup_interval_seconds: i64,
@@ -1390,6 +1396,7 @@ impl AppState {
                 auth_code_ttl_seconds,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 oidc4vp_legacy_redirect_uri_compat: true,
+                oidc4vp_legacy_transport_json_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 rate_limit_window_seconds: rate_limit_window_seconds.max(1),
@@ -1439,6 +1446,7 @@ impl AppState {
             auth_code_ttl_seconds: config.auth_code_ttl_seconds,
             oidc4vp_request_object_ttl_seconds: config.oidc4vp_request_object_ttl_seconds,
             oidc4vp_legacy_redirect_uri_compat: config.oidc4vp_legacy_redirect_uri_compat,
+            oidc4vp_legacy_transport_json_compat: config.oidc4vp_legacy_transport_json_compat,
             oidc4vci_offer_ttl_seconds: config.oidc4vci_offer_ttl_seconds,
             oidc4vci_c_nonce_ttl_seconds: config.oidc4vci_c_nonce_ttl_seconds,
             auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
@@ -1906,6 +1914,7 @@ async fn main() {
         auth_code_ttl_seconds = config.auth_code_ttl_seconds,
         oidc4vp_request_object_ttl_seconds = config.oidc4vp_request_object_ttl_seconds,
         oidc4vp_legacy_redirect_uri_compat = config.oidc4vp_legacy_redirect_uri_compat,
+        oidc4vp_legacy_transport_json_compat = config.oidc4vp_legacy_transport_json_compat,
         oidc4vci_offer_ttl_seconds = config.oidc4vci_offer_ttl_seconds,
         oidc4vci_c_nonce_ttl_seconds = config.oidc4vci_c_nonce_ttl_seconds,
         rate_limit_window_seconds = config.rate_limit_window_seconds,
@@ -2039,6 +2048,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "authCodeTtlSeconds": state.auth_code_ttl_seconds,
         "oidc4vpRequestObjectTtlSeconds": state.oidc4vp_request_object_ttl_seconds,
         "oidc4vpLegacyRedirectUriCompat": state.oidc4vp_legacy_redirect_uri_compat,
+        "oidc4vpLegacyTransportJsonCompat": state.oidc4vp_legacy_transport_json_compat,
         "oidc4vciOfferTtlSeconds": state.oidc4vci_offer_ttl_seconds,
         "oidc4vciCNonceTtlSeconds": state.oidc4vci_c_nonce_ttl_seconds,
         "oidc4vciSupportedCredentialConfigurations": oidc4vci_supported_credentials,
@@ -3246,19 +3256,184 @@ async fn validate_oidc4vp_request_object(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct Oidc4VpDirectPostJwtClaims {
-    request_object_id: String,
-    client_id: String,
+    #[serde(default)]
+    request_object_id: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
     response_uri: Option<String>,
     #[serde(default)]
     redirect_uri: Option<String>,
-    nonce: String,
-    state: String,
-    session_id: String,
-    transaction_id: String,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    transaction_id: Option<String>,
     vp_token: String,
     presentation_submission: serde_json::Value,
     #[serde(default)]
     exp: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct Oidc4VpDirectPostFormRequest {
+    state: String,
+    vp_token: String,
+    presentation_submission: String,
+    #[serde(default)]
+    #[serde(rename = "id_token")]
+    _id_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct Oidc4VpDirectPostJwtFormRequest {
+    #[serde(default)]
+    response: Option<String>,
+    #[serde(default)]
+    response_jwt: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+enum Oidc4VpDirectPostTransport {
+    LegacyJson(Oidc4VpDirectPostResponseRequest),
+    StandardForm {
+        state: String,
+        vp_token: String,
+        presentation_submission: serde_json::Value,
+    },
+}
+
+enum Oidc4VpDirectPostJwtTransport {
+    LegacyJson { response_jwt: String },
+    StandardForm {
+        response_jwt: String,
+        state: Option<String>,
+    },
+}
+
+fn normalized_content_type(headers: &HeaderMap, default: &str) -> String {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or(default)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn parse_oidc4vp_direct_post_transport(
+    headers: &HeaderMap,
+    body: &[u8],
+    legacy_json_compat: bool,
+) -> Result<Oidc4VpDirectPostTransport, ApiError> {
+    let content_type = normalized_content_type(headers, "application/x-www-form-urlencoded");
+    if content_type.starts_with("application/json") {
+        if !legacy_json_compat {
+            return Err(ApiError::BadRequest(
+                "legacy JSON direct_post payloads are disabled".to_string(),
+            ));
+        }
+        return serde_json::from_slice::<Oidc4VpDirectPostResponseRequest>(body)
+            .map(Oidc4VpDirectPostTransport::LegacyJson)
+            .map_err(|error| {
+                ApiError::BadRequest(format!("invalid JSON direct_post payload: {error}"))
+            });
+    }
+    if content_type.is_empty() || content_type.starts_with("application/x-www-form-urlencoded") {
+        let form_payload: Oidc4VpDirectPostFormRequest = serde_urlencoded::from_bytes(body)
+            .map_err(|error| {
+                ApiError::BadRequest(format!("invalid form direct_post payload: {error}"))
+            })?;
+        let presentation_submission = serde_json::from_str(&form_payload.presentation_submission)
+            .map_err(|error| {
+                ApiError::BadRequest(format!(
+                    "presentation_submission is not valid JSON: {error}"
+                ))
+            })?;
+        return Ok(Oidc4VpDirectPostTransport::StandardForm {
+            state: form_payload.state,
+            vp_token: form_payload.vp_token,
+            presentation_submission,
+        });
+    }
+    Err(ApiError::BadRequest(format!(
+        "unsupported content-type for direct_post endpoint: {content_type}"
+    )))
+}
+
+fn parse_oidc4vp_direct_post_jwt_transport(
+    headers: &HeaderMap,
+    body: &[u8],
+    legacy_json_compat: bool,
+) -> Result<Oidc4VpDirectPostJwtTransport, ApiError> {
+    let content_type = normalized_content_type(headers, "application/x-www-form-urlencoded");
+    if content_type.starts_with("application/json") {
+        if !legacy_json_compat {
+            return Err(ApiError::BadRequest(
+                "legacy JSON direct_post.jwt payloads are disabled".to_string(),
+            ));
+        }
+        return serde_json::from_slice::<Oidc4VpDirectPostJwtResponseRequest>(body)
+            .map(|payload| Oidc4VpDirectPostJwtTransport::LegacyJson {
+                response_jwt: payload.response_jwt,
+            })
+            .map_err(|error| {
+                ApiError::BadRequest(format!("invalid JSON direct_post.jwt payload: {error}"))
+            });
+    }
+    if content_type.is_empty() || content_type.starts_with("application/x-www-form-urlencoded") {
+        let form_payload: Oidc4VpDirectPostJwtFormRequest = serde_urlencoded::from_bytes(body)
+            .map_err(|error| {
+                ApiError::BadRequest(format!("invalid form direct_post.jwt payload: {error}"))
+            })?;
+        let response_jwt = if let Some(response) = form_payload.response {
+            response
+        } else if legacy_json_compat {
+            form_payload.response_jwt.ok_or_else(|| {
+                ApiError::BadRequest("response parameter is required for direct_post.jwt".to_string())
+            })?
+        } else {
+            return Err(ApiError::BadRequest(
+                "response parameter is required for direct_post.jwt".to_string(),
+            ));
+        };
+        return Ok(Oidc4VpDirectPostJwtTransport::StandardForm {
+            response_jwt,
+            state: form_payload.state,
+        });
+    }
+    Err(ApiError::BadRequest(format!(
+        "unsupported content-type for direct_post.jwt endpoint: {content_type}"
+    )))
+}
+
+async fn resolve_oidc4vp_record_by_state(
+    state: &AppState,
+    mode: &str,
+    state_value: &str,
+) -> Result<(String, Oidc4VpRequestObjectRecord), ApiError> {
+    ensure_non_empty("state", state_value)?;
+    let records = state.oidc4vp_request_objects.read().await;
+    let mut matches = records
+        .iter()
+        .filter(|(_, record)| record.state == state_value && record.response_mode == mode)
+        .map(|(request_object_id, record)| (request_object_id.clone(), record.clone()))
+        .collect::<Vec<_>>();
+    if matches.is_empty() {
+        return Err(ApiError::BadRequest(
+            "unknown state for oidc4vp response".to_string(),
+        ));
+    }
+    if matches.len() > 1 {
+        return Err(ApiError::BadRequest(
+            "state matches multiple oidc4vp request objects".to_string(),
+        ));
+    }
+    Ok(matches.remove(0))
 }
 
 fn validate_vp_token_semantics(vp_token: &str) -> Result<(), ApiError> {
@@ -3454,20 +3629,72 @@ struct Oidc4VpSubmissionBinding<'a> {
 
 async fn handle_oidc4vp_direct_post_response(
     State(state): State<AppState>,
-    Json(request): Json<Oidc4VpDirectPostResponseRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<Oidc4VpPresentationResponse>, ApiError> {
     state.maybe_cleanup_expired_auth_state().await?;
+
+    let transport = parse_oidc4vp_direct_post_transport(
+        &headers,
+        body.as_ref(),
+        state.oidc4vp_legacy_transport_json_compat,
+    )?;
+    let (
+        request_object_id,
+        client_id,
+        response_uri,
+        redirect_uri,
+        nonce,
+        state_value,
+        session_id,
+        transaction_id,
+        vp_token,
+        presentation_submission,
+    ) = match transport {
+        Oidc4VpDirectPostTransport::LegacyJson(request) => (
+            request.request_object_id,
+            request.client_id,
+            request.response_uri,
+            request.redirect_uri,
+            request.nonce,
+            request.state,
+            request.session_id,
+            request.transaction_id,
+            request.vp_token,
+            request.presentation_submission,
+        ),
+        Oidc4VpDirectPostTransport::StandardForm {
+            state: request_state,
+            vp_token,
+            presentation_submission,
+        } => {
+            let (resolved_request_object_id, record) =
+                resolve_oidc4vp_record_by_state(&state, "direct_post", &request_state).await?;
+            (
+                resolved_request_object_id,
+                record.client_id,
+                Some(record.response_uri),
+                None,
+                record.nonce,
+                record.state,
+                record.session_id,
+                record.transaction_id,
+                vp_token,
+                presentation_submission,
+            )
+        }
+    };
     let binding = Oidc4VpSubmissionBinding {
-        request_object_id: &request.request_object_id,
-        client_id: &request.client_id,
-        response_uri: request.response_uri.as_deref(),
-        redirect_uri: request.redirect_uri.as_deref(),
-        nonce: &request.nonce,
-        state_value: &request.state,
-        session_id: &request.session_id,
-        transaction_id: &request.transaction_id,
-        vp_token: &request.vp_token,
-        presentation_submission: &request.presentation_submission,
+        request_object_id: request_object_id.as_str(),
+        client_id: client_id.as_str(),
+        response_uri: response_uri.as_deref(),
+        redirect_uri: redirect_uri.as_deref(),
+        nonce: nonce.as_str(),
+        state_value: state_value.as_str(),
+        session_id: session_id.as_str(),
+        transaction_id: transaction_id.as_str(),
+        vp_token: vp_token.as_str(),
+        presentation_submission: &presentation_submission,
     };
     let result = process_oidc4vp_submission(&state, "direct_post", &binding).await;
     match result {
@@ -3478,8 +3705,8 @@ async fn handle_oidc4vp_direct_post_response(
                 mode = "direct_post",
                 request_object_id = %response.request_object_id,
                 transaction_id = %response.transaction_id,
-                client_id = %request.client_id,
-                session_id = %request.session_id,
+                client_id = %client_id,
+                session_id = %session_id,
                 "oidc4vp submission accepted"
             );
             Ok(Json(response))
@@ -3489,10 +3716,10 @@ async fn handle_oidc4vp_direct_post_response(
                 event = "oidc4vp_submission",
                 result = "rejected",
                 mode = "direct_post",
-                request_object_id = %request.request_object_id,
-                transaction_id = %request.transaction_id,
-                client_id = %request.client_id,
-                session_id = %request.session_id,
+                request_object_id = %request_object_id,
+                transaction_id = %transaction_id,
+                client_id = %client_id,
+                session_id = %session_id,
                 reason = %api_error_message(&error),
                 "oidc4vp submission rejected"
             );
@@ -3503,13 +3730,25 @@ async fn handle_oidc4vp_direct_post_response(
 
 async fn handle_oidc4vp_direct_post_jwt_response(
     State(state): State<AppState>,
-    Json(request): Json<Oidc4VpDirectPostJwtResponseRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<Oidc4VpPresentationResponse>, ApiError> {
     state.maybe_cleanup_expired_auth_state().await?;
-    ensure_non_empty("response_jwt", &request.response_jwt)?;
+    let transport = parse_oidc4vp_direct_post_jwt_transport(
+        &headers,
+        body.as_ref(),
+        state.oidc4vp_legacy_transport_json_compat,
+    )?;
+    let (response_jwt, state_hint) = match transport {
+        Oidc4VpDirectPostJwtTransport::LegacyJson { response_jwt } => (response_jwt, None),
+        Oidc4VpDirectPostJwtTransport::StandardForm {
+            response_jwt,
+            state,
+        } => (response_jwt, state),
+    };
+    ensure_non_empty("response_jwt", &response_jwt)?;
 
-    let claims_value =
-        decode_and_verify_jwt(&state, &request.response_jwt).inspect_err(|error| {
+    let claims_value = decode_and_verify_jwt(&state, &response_jwt).inspect_err(|error| {
             warn!(
                 event = "oidc4vp_submission",
                 result = "rejected",
@@ -3545,10 +3784,10 @@ async fn handle_oidc4vp_direct_post_jwt_response(
             event = "oidc4vp_submission",
             result = "rejected",
             mode = "direct_post.jwt",
-            request_object_id = %claims.request_object_id,
-            transaction_id = %claims.transaction_id,
-            client_id = %claims.client_id,
-            session_id = %claims.session_id,
+            request_object_id = %claims.request_object_id.as_deref().unwrap_or("unknown"),
+            transaction_id = %claims.transaction_id.as_deref().unwrap_or("unknown"),
+            client_id = %claims.client_id.as_deref().unwrap_or("unknown"),
+            session_id = %claims.session_id.as_deref().unwrap_or("unknown"),
             reason = "direct_post.jwt has expired",
             "oidc4vp direct_post.jwt has expired"
         );
@@ -3557,15 +3796,75 @@ async fn handle_oidc4vp_direct_post_jwt_response(
         ));
     }
 
+    if let (Some(claim_state), Some(hint_state)) = (claims.state.as_deref(), state_hint.as_deref())
+        && claim_state != hint_state
+    {
+        return Err(ApiError::BadRequest(
+            "state does not match direct_post.jwt payload".to_string(),
+        ));
+    }
+
+    let state_value = claims.state.clone().or(state_hint);
+    let mut request_object_id = claims.request_object_id.clone();
+    let mut client_id = claims.client_id.clone();
+    let mut response_uri = claims.response_uri.clone();
+    let mut redirect_uri = claims.redirect_uri.clone();
+    let mut nonce = claims.nonce.clone();
+    let mut session_id = claims.session_id.clone();
+    let mut transaction_id = claims.transaction_id.clone();
+
+    let explicit_binding_fields_present = [
+        request_object_id.as_ref(),
+        client_id.as_ref(),
+        nonce.as_ref(),
+        session_id.as_ref(),
+        transaction_id.as_ref(),
+    ]
+    .iter()
+    .filter(|field| field.is_some())
+    .count();
+    if explicit_binding_fields_present > 0 && explicit_binding_fields_present < 5 {
+        return Err(ApiError::BadRequest(
+            "direct_post.jwt claims are missing required binding fields".to_string(),
+        ));
+    }
+    if explicit_binding_fields_present == 0 {
+        let Some(request_state) = state_value.as_deref() else {
+            return Err(ApiError::BadRequest(
+                "state is required for direct_post.jwt response".to_string(),
+            ));
+        };
+        let (resolved_request_object_id, record) =
+            resolve_oidc4vp_record_by_state(&state, "direct_post.jwt", request_state).await?;
+        request_object_id = Some(resolved_request_object_id);
+        client_id = Some(record.client_id);
+        response_uri = Some(record.response_uri);
+        redirect_uri = None;
+        nonce = Some(record.nonce);
+        session_id = Some(record.session_id);
+        transaction_id = Some(record.transaction_id);
+    }
+
+    let request_object_id = request_object_id
+        .ok_or_else(|| ApiError::BadRequest("request_object_id is required".to_string()))?;
+    let client_id =
+        client_id.ok_or_else(|| ApiError::BadRequest("client_id is required".to_string()))?;
+    let nonce = nonce.ok_or_else(|| ApiError::BadRequest("nonce is required".to_string()))?;
+    let state_value =
+        state_value.ok_or_else(|| ApiError::BadRequest("state is required".to_string()))?;
+    let session_id =
+        session_id.ok_or_else(|| ApiError::BadRequest("session_id is required".to_string()))?;
+    let transaction_id = transaction_id
+        .ok_or_else(|| ApiError::BadRequest("transaction_id is required".to_string()))?;
     let binding = Oidc4VpSubmissionBinding {
-        request_object_id: &claims.request_object_id,
-        client_id: &claims.client_id,
-        response_uri: claims.response_uri.as_deref(),
-        redirect_uri: claims.redirect_uri.as_deref(),
-        nonce: &claims.nonce,
-        state_value: &claims.state,
-        session_id: &claims.session_id,
-        transaction_id: &claims.transaction_id,
+        request_object_id: request_object_id.as_str(),
+        client_id: client_id.as_str(),
+        response_uri: response_uri.as_deref(),
+        redirect_uri: redirect_uri.as_deref(),
+        nonce: nonce.as_str(),
+        state_value: state_value.as_str(),
+        session_id: session_id.as_str(),
+        transaction_id: transaction_id.as_str(),
         vp_token: &claims.vp_token,
         presentation_submission: &claims.presentation_submission,
     };
@@ -3578,8 +3877,8 @@ async fn handle_oidc4vp_direct_post_jwt_response(
                 mode = "direct_post.jwt",
                 request_object_id = %response.request_object_id,
                 transaction_id = %response.transaction_id,
-                client_id = %claims.client_id,
-                session_id = %claims.session_id,
+                client_id = %client_id,
+                session_id = %session_id,
                 "oidc4vp submission accepted"
             );
             Ok(Json(response))
@@ -3589,10 +3888,10 @@ async fn handle_oidc4vp_direct_post_jwt_response(
                 event = "oidc4vp_submission",
                 result = "rejected",
                 mode = "direct_post.jwt",
-                request_object_id = %claims.request_object_id,
-                transaction_id = %claims.transaction_id,
-                client_id = %claims.client_id,
-                session_id = %claims.session_id,
+                request_object_id = %request_object_id,
+                transaction_id = %transaction_id,
+                client_id = %client_id,
+                session_id = %session_id,
                 reason = %api_error_message(&error),
                 "oidc4vp submission rejected"
             );
@@ -5325,6 +5624,21 @@ mod tests {
         reqwest,
     };
 
+    fn json_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers
+    }
+
+    fn form_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        headers
+    }
+
     #[test]
     fn signature_verification_succeeds_for_valid_payload() {
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
@@ -6686,27 +7000,32 @@ mod tests {
                 .expect("create request-object")
                 .0;
 
+        let substitution_request = Oidc4VpDirectPostResponseRequest {
+            request_object_id: created.request_object_id,
+            client_id: "attacker-ui".to_string(),
+            response_uri: create_request.response_uri,
+            redirect_uri: create_request.redirect_uri,
+            nonce: create_request.nonce,
+            state: create_request.state,
+            session_id: create_request.session_id,
+            transaction_id: created.transaction_id,
+            vp_token: "a.b.c".to_string(),
+            presentation_submission: json!({
+                "id": "submission-sub",
+                "descriptor_map": [{
+                    "id": "input-1",
+                    "path": "$.vp_token",
+                    "format": "jwt_vp_json"
+                }]
+            }),
+        };
         let substitution = handle_oidc4vp_direct_post_response(
             State(state),
-            Json(Oidc4VpDirectPostResponseRequest {
-                request_object_id: created.request_object_id,
-                client_id: "attacker-ui".to_string(),
-                response_uri: create_request.response_uri,
-                redirect_uri: create_request.redirect_uri,
-                nonce: create_request.nonce,
-                state: create_request.state,
-                session_id: create_request.session_id,
-                transaction_id: created.transaction_id,
-                vp_token: "a.b.c".to_string(),
-                presentation_submission: json!({
-                    "id": "submission-sub",
-                    "descriptor_map": [{
-                        "id": "input-1",
-                        "path": "$.vp_token",
-                        "format": "jwt_vp_json"
-                    }]
-                }),
-            }),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&substitution_request)
+                    .expect("serialize direct_post substitution request"),
+            ),
         )
         .await
         .expect_err("binding substitution should fail");
@@ -6854,6 +7173,7 @@ mod tests {
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 oidc4vp_legacy_redirect_uri_compat: true,
+                oidc4vp_legacy_transport_json_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
@@ -7369,7 +7689,11 @@ mod tests {
         };
         let accepted = handle_oidc4vp_direct_post_response(
             State(state.clone()),
-            Json(direct_post_request.clone()),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&direct_post_request)
+                    .expect("serialize direct_post acceptance request"),
+            ),
         )
         .await
         .expect("direct_post should be accepted")
@@ -7378,7 +7702,14 @@ mod tests {
         assert_eq!(accepted.mode, "direct_post");
         assert_eq!(accepted.transaction_id, created.transaction_id);
 
-        let replay = handle_oidc4vp_direct_post_response(State(state), Json(direct_post_request))
+        let replay = handle_oidc4vp_direct_post_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&direct_post_request)
+                    .expect("serialize direct_post replay request"),
+            ),
+        )
             .await
             .expect_err("replayed direct_post response should be rejected");
         match replay {
@@ -7392,6 +7723,198 @@ mod tests {
         }
 
         resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_form_payload_accepts_standard_transport() {
+        let did = "did:dtg:dev:oidc4vp-anchor-form";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[6u8; 32]);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-dp-form".to_string(),
+            state: "state-dp-form".to_string(),
+            session_id: "session-dp-form".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-direct-post-form",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+        let presentation_submission = json!({
+            "id": "submission-form",
+            "descriptor_map": [{
+                "id": "input-1",
+                "path": "$.vp_token",
+                "format": "jwt_vp_json"
+            }]
+        });
+        let presentation_submission_json =
+            serde_json::to_string(&presentation_submission).expect("serialize submission");
+        let form_payload = serde_urlencoded::to_string([
+            ("state", create_request.state.as_str()),
+            ("vp_token", "a.b.c"),
+            ("presentation_submission", presentation_submission_json.as_str()),
+        ])
+        .expect("encode form direct_post payload");
+        let accepted = handle_oidc4vp_direct_post_response(
+            State(state),
+            form_headers(),
+            Bytes::from(form_payload),
+        )
+        .await
+        .expect("form direct_post should be accepted")
+        .0;
+        assert!(accepted.accepted);
+        assert_eq!(accepted.mode, "direct_post");
+        assert_eq!(accepted.request_object_id, created.request_object_id);
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_form_rejects_invalid_presentation_submission_json() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-dp-form-invalid".to_string(),
+            state: "state-dp-form-invalid".to_string(),
+            session_id: "session-dp-form-invalid".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-direct-post-form-invalid",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let _created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+        let form_payload = serde_urlencoded::to_string([
+            ("state", create_request.state.as_str()),
+            ("vp_token", "a.b.c"),
+            ("presentation_submission", "{invalid-json"),
+        ])
+        .expect("encode malformed form payload");
+        let error = handle_oidc4vp_direct_post_response(
+            State(state),
+            form_headers(),
+            Bytes::from(form_payload),
+        )
+        .await
+        .expect_err("malformed presentation_submission should fail");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("presentation_submission is not valid JSON"), "{message}");
+            }
+            _ => panic!("expected bad request for malformed presentation_submission"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_legacy_json_payload_rejected_when_compat_disabled() {
+        let mut state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        state.oidc4vp_legacy_transport_json_compat = false;
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-json-compat-off".to_string(),
+            state: "state-json-compat-off".to_string(),
+            session_id: "session-json-compat-off".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-json-compat-off",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+        let legacy_payload = Oidc4VpDirectPostResponseRequest {
+            request_object_id: created.request_object_id,
+            client_id: create_request.client_id,
+            response_uri: create_request.response_uri,
+            redirect_uri: create_request.redirect_uri,
+            nonce: create_request.nonce,
+            state: create_request.state,
+            session_id: create_request.session_id,
+            transaction_id: created.transaction_id,
+            vp_token: "a.b.c".to_string(),
+            presentation_submission: json!({
+                "id": "submission-compat-off",
+                "descriptor_map": [{
+                    "id": "input-1",
+                    "path": "$.vp_token",
+                    "format": "jwt_vp_json"
+                }]
+            }),
+        };
+        let error = handle_oidc4vp_direct_post_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&legacy_payload).expect("serialize legacy direct_post payload"),
+            ),
+        )
+        .await
+        .expect_err("legacy JSON direct_post should be rejected when compat is disabled");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("legacy JSON direct_post payloads are disabled"));
+            }
+            _ => panic!("expected bad request for legacy JSON direct_post payload"),
+        }
     }
 
     #[tokio::test]
@@ -7474,7 +7997,14 @@ mod tests {
                 }]
             }),
         };
-        let mismatch = handle_oidc4vp_direct_post_response(State(state), Json(direct_post_request))
+        let mismatch = handle_oidc4vp_direct_post_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&direct_post_request)
+                    .expect("serialize direct_post mismatch request"),
+            ),
+        )
             .await
             .expect_err("anchor mismatch should be rejected");
         match mismatch {
@@ -7533,14 +8063,14 @@ mod tests {
                 .0;
         let signing_key = state.active_signing_key().expect("active signing key");
         let jwt_claims = Oidc4VpDirectPostJwtClaims {
-            request_object_id: created.request_object_id.clone(),
-            client_id: create_request.client_id.clone(),
+            request_object_id: Some(created.request_object_id.clone()),
+            client_id: Some(create_request.client_id.clone()),
             response_uri: create_request.response_uri.clone(),
             redirect_uri: create_request.redirect_uri.clone(),
-            nonce: create_request.nonce.clone(),
-            state: create_request.state.clone(),
-            session_id: create_request.session_id.clone(),
-            transaction_id: created.transaction_id.clone(),
+            nonce: Some(create_request.nonce.clone()),
+            state: Some(create_request.state.clone()),
+            session_id: Some(create_request.session_id.clone()),
+            transaction_id: Some(created.transaction_id.clone()),
             vp_token: "a.b.c".to_string(),
             presentation_submission: json!({
                 "id": "submission-jwt-1",
@@ -7556,9 +8086,13 @@ mod tests {
             .expect("sign direct_post.jwt response");
         let accepted = handle_oidc4vp_direct_post_jwt_response(
             State(state.clone()),
-            Json(Oidc4VpDirectPostJwtResponseRequest {
-                response_jwt: response_jwt.clone(),
-            }),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostJwtResponseRequest {
+                    response_jwt: response_jwt.clone(),
+                })
+                .expect("serialize direct_post.jwt acceptance request"),
+            ),
         )
         .await
         .expect("direct_post.jwt should be accepted")
@@ -7570,9 +8104,13 @@ mod tests {
         tampered_jwt.push('x');
         let tampered = handle_oidc4vp_direct_post_jwt_response(
             State(state),
-            Json(Oidc4VpDirectPostJwtResponseRequest {
-                response_jwt: tampered_jwt,
-            }),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostJwtResponseRequest {
+                    response_jwt: tampered_jwt,
+                })
+                .expect("serialize direct_post.jwt tampered request"),
+            ),
         )
         .await
         .expect_err("tampered direct_post.jwt must be rejected");
@@ -7584,6 +8122,122 @@ mod tests {
         }
 
         resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_jwt_form_payload_accepts_standard_transport() {
+        let did = "did:dtg:dev:oidc4vp-anchor-jwt-form";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post.jwt".to_string(),
+            nonce: "nonce-dpjwt-form".to_string(),
+            state: "state-dpjwt-form".to_string(),
+            session_id: "session-dpjwt-form".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-direct-post-jwt-form",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+        let signing_key = state.active_signing_key().expect("active signing key");
+        let jwt_claims = Oidc4VpDirectPostJwtClaims {
+            request_object_id: None,
+            client_id: None,
+            response_uri: None,
+            redirect_uri: None,
+            nonce: None,
+            state: Some(create_request.state.clone()),
+            session_id: None,
+            transaction_id: None,
+            vp_token: "a.b.c".to_string(),
+            presentation_submission: json!({
+                "id": "submission-jwt-form",
+                "descriptor_map": [{
+                    "id": "input-1",
+                    "path": "$.vp_token",
+                    "format": "jwt_vp_json"
+                }]
+            }),
+            exp: Some((Utc::now() + Duration::seconds(120)).timestamp()),
+        };
+        let response_jwt =
+            sign_jwt(&jwt_claims, "vp_token+jwt", signing_key).expect("sign form direct_post.jwt");
+        let form_payload = serde_urlencoded::to_string([
+            ("response", response_jwt.as_str()),
+            ("state", create_request.state.as_str()),
+        ])
+        .expect("encode direct_post.jwt form payload");
+        let accepted = handle_oidc4vp_direct_post_jwt_response(
+            State(state),
+            form_headers(),
+            Bytes::from(form_payload),
+        )
+        .await
+        .expect("form direct_post.jwt should be accepted")
+        .0;
+        assert!(accepted.accepted);
+        assert_eq!(accepted.mode, "direct_post.jwt");
+        assert_eq!(accepted.request_object_id, created.request_object_id);
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_jwt_legacy_json_payload_rejected_when_compat_disabled() {
+        let mut state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        state.oidc4vp_legacy_transport_json_compat = false;
+        let error = handle_oidc4vp_direct_post_jwt_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostJwtResponseRequest {
+                    response_jwt: "a.b.c".to_string(),
+                })
+                .expect("serialize legacy direct_post.jwt payload"),
+            ),
+        )
+        .await
+        .expect_err("legacy JSON direct_post.jwt should be rejected when compat is disabled");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("legacy JSON direct_post.jwt payloads are disabled"));
+            }
+            _ => panic!("expected bad request for legacy JSON direct_post.jwt payload"),
+        }
     }
 
     #[tokio::test]
@@ -8251,6 +8905,7 @@ mod tests {
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 oidc4vp_legacy_redirect_uri_compat: true,
+                oidc4vp_legacy_transport_json_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
@@ -8303,6 +8958,7 @@ mod tests {
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 oidc4vp_legacy_redirect_uri_compat: true,
+                oidc4vp_legacy_transport_json_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 rate_limit_window_seconds: 60,

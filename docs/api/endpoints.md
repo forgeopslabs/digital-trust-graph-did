@@ -408,23 +408,37 @@ Finality-gated OIDC behavior:
 - `sessionId` or `session_id`
 
 `POST /oidc4vp/response/direct-post` request fields:
+- `state`
+- `vpToken` or `vp_token` (compact JWT expected)
+- `presentationSubmission` or `presentation_submission` (JSON object encoded in form payload)
+- `id_token` (optional, passthrough)
+
+Standard transport (recommended):
+- `Content-Type: application/x-www-form-urlencoded`
+- parameters: `state`, `vp_token`, `presentation_submission`
+
+Legacy JSON transport (compatibility mode only):
 - `requestObjectId` or `request_object_id`
 - `clientId` or `client_id`
 - `responseUri` or `response_uri`
-- `redirectUri` or `redirect_uri` (optional legacy fallback; must match `responseUri` when both are sent)
+- `redirectUri` or `redirect_uri`
 - `nonce`
 - `state`
 - `sessionId` or `session_id`
 - `transactionId` or `transaction_id`
-- `vpToken` or `vp_token` (compact JWT expected)
+- `vpToken` or `vp_token`
 - `presentationSubmission` or `presentation_submission`
 
 `POST /oidc4vp/response/direct-post.jwt` request fields:
-- `responseJwt` or `response_jwt` (signed JWT that embeds `vp_token`, `presentation_submission`, request-object identifiers, and transaction binding fields)
+- standard transport: `Content-Type: application/x-www-form-urlencoded`, parameter `response` (signed JWT)
+- optional `state` form parameter (validated against JWT `state` when both are provided)
+- legacy JSON compat: `responseJwt` or `response_jwt`
 
 OIDC4VP legacy fallback toggle:
 - `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true` (default): allows `redirectUri`-only requests during migration.
 - `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=false`: enforces `responseUri` and rejects redirect-only payloads.
+- `OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=true` (default): allows legacy JSON direct-post payloads.
+- `OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=false`: enforces standards-aligned form transport (`direct_post` and `direct_post.jwt`).
 
 `POST /oidc4vci/credential-offers` request fields:
 - `credentialConfigurationId` or `credential_configuration_id` (must be in issuer metadata `credential_configurations_supported`)

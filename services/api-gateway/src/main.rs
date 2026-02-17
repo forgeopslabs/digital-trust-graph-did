@@ -11,7 +11,7 @@ use async_graphql::{Context, EmptyMutation, EmptySubscription, Object, Schema, S
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, State},
     http::{
         HeaderMap, HeaderName, Request, StatusCode, Uri,
@@ -22,10 +22,8 @@ use axum::{
 };
 use did_api_types::{
     ChallengeRequest, ErrorResponse, Oidc4VciCreateCredentialOfferRequest,
-    Oidc4VciCredentialRequest, Oidc4VpDirectPostJwtResponseRequest,
-    Oidc4VpDirectPostResponseRequest, Oidc4VpRequestObjectRequest,
-    Oidc4VpValidateRequestObjectRequest, TokenRequest, VcIssueRequest, VcRevokeRequest,
-    VcVerifyRequest, VerifyRequest,
+    Oidc4VciCredentialRequest, Oidc4VpRequestObjectRequest, Oidc4VpValidateRequestObjectRequest,
+    TokenRequest, VcIssueRequest, VcRevokeRequest, VcVerifyRequest, VerifyRequest,
 };
 use reqwest::{Client, redirect::Policy};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -1616,21 +1614,26 @@ async fn proxy_oidc4vp_validate_request_object(
 async fn proxy_oidc4vp_direct_post_response(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<Oidc4VpDirectPostResponseRequest>,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
     state
         .abuse_limiter
         .enforce(
             "gateway_oidc4vp_direct_post_response",
             &headers,
-            Some(&payload.client_id),
+            None,
             None,
         )
         .await?;
 
     let endpoint = format!("{}/oidc4vp/response/direct-post", state.oidc_base_url);
+    let content_type = headers.get(CONTENT_TYPE).cloned();
     proxy_upstream(&state, "oidc", headers, || {
-        state.http.post(&endpoint).json(&payload)
+        let mut request = state.http.post(&endpoint).body(body.clone());
+        if let Some(content_type) = content_type.clone() {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        request
     })
     .await
 }
@@ -1638,7 +1641,7 @@ async fn proxy_oidc4vp_direct_post_response(
 async fn proxy_oidc4vp_direct_post_jwt_response(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<Oidc4VpDirectPostJwtResponseRequest>,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
     state
         .abuse_limiter
@@ -1651,8 +1654,13 @@ async fn proxy_oidc4vp_direct_post_jwt_response(
         .await?;
 
     let endpoint = format!("{}/oidc4vp/response/direct-post.jwt", state.oidc_base_url);
+    let content_type = headers.get(CONTENT_TYPE).cloned();
     proxy_upstream(&state, "oidc", headers, || {
-        state.http.post(&endpoint).json(&payload)
+        let mut request = state.http.post(&endpoint).body(body.clone());
+        if let Some(content_type) = content_type.clone() {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        request
     })
     .await
 }
@@ -1961,6 +1969,7 @@ mod tests {
         http::HeaderValue,
         routing::get,
     };
+    use did_api_types::{Oidc4VpDirectPostJwtResponseRequest, Oidc4VpDirectPostResponseRequest};
     use serde_json::json;
 
     #[tokio::test]
