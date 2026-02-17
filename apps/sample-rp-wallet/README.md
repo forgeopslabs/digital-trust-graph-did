@@ -7,6 +7,9 @@ Local development demo that runs:
 - OIDC4VCI credential-offer + token + credential issuance
 - legacy DID-auth challenge/token flow with PKCE `S256` (for dual-stack migration)
 
+Default OIDC4 behavior is standards-first (`responseUri` + form direct-post transport).
+Set `OIDC4VP_MODE=compat` only when validating legacy JSON direct-post compatibility.
+
 ## Run
 
 ```bash

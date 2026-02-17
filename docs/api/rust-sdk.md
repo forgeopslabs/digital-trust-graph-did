@@ -16,6 +16,9 @@ The Rust SDK crate is `did-sdk-rust` (`sdk/rust`).
   - verifier metadata fetch
   - request-object create/validate
   - response submit (`direct_post` and `direct_post.jwt`)
+  - standards-form response submit helpers:
+    - `oidc4vp_submit_direct_post_form`
+    - `oidc4vp_submit_direct_post_jwt_form`
 - Typed OIDC4VCI APIs:
   - issuer metadata fetch
   - credential-offer create/get
@@ -81,4 +84,8 @@ PROOF_JWT='<wallet-proof-jwt>' cargo run -p did-sdk-rust --example oidc4vp_oidc4
 - OIDC4VP request/validation/direct-post payloads now use `responseUri` as the primary URI binding.
   - Optional legacy `redirectUri` fallback remains available while `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true`.
   - Set `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=false` in the OIDC bridge to enforce strict `responseUri`-only submissions.
+- OIDC4VP direct-post transport defaults should be standards form payloads:
+  - `oidc4vp_submit_direct_post_form` sends `application/x-www-form-urlencoded` with `state`, `vp_token`, `presentation_submission`.
+  - `oidc4vp_submit_direct_post_jwt_form` sends `application/x-www-form-urlencoded` with `response` (+ optional `state`).
+  - Legacy JSON submit methods remain available for temporary migration windows (`OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=true`).
 - If you use OIDC4VCI credential issuance, pass the wallet access token from `/v1/auth/token` into `oidc4vci_issue_credential`.

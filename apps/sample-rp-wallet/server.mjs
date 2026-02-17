@@ -11,6 +11,13 @@ const sampleAppHost = process.env.SAMPLE_APP_HOST ?? "127.0.0.1";
 const parsedSampleAppPort = Number.parseInt(process.env.SAMPLE_APP_PORT ?? "3000", 10);
 const sampleAppPort = Number.isFinite(parsedSampleAppPort) ? parsedSampleAppPort : 3000;
 const sampleDid = process.env.DID ?? "did:dtg:dev:alice";
+const oidc4vpMode = (() => {
+  const rawMode = (process.env.OIDC4VP_MODE ?? "final").toLowerCase();
+  if (rawMode === "compatibility" || rawMode === "compat") {
+    return "compat";
+  }
+  return "final";
+})();
 
 const config = {
   host: sampleAppHost,
@@ -24,6 +31,7 @@ const config = {
   domain: process.env.DOMAIN ?? "wallet.local",
   redirectUri: process.env.REDIRECT_URI ?? `http://${sampleAppHost}:${sampleAppPort}/callback`,
   scope: process.env.SCOPE ?? "openid did_auth",
+  oidc4vpMode,
   credentialConfigurationId: process.env.CREDENTIAL_CONFIGURATION_ID ?? "IdentityCredential",
   signingKeyPath: process.env.SIGNING_KEY_PATH ?? ".local/keys/alice/did_ed25519_private.pem"
 };
@@ -304,6 +312,7 @@ async function runOidc4Flow() {
   const nonce = randomUUID();
   const state = randomUUID();
   const sessionId = randomUUID();
+  const useCompatibilityMode = config.oidc4vpMode === "compat";
 
   const oidc4vpMetadataResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/oidc4vp/metadata`);
   if (!oidc4vpMetadataResult.ok) {
@@ -312,7 +321,8 @@ async function runOidc4Flow() {
 
   const requestObjectPayload = {
     clientId: config.clientId,
-    redirectUri: config.redirectUri,
+    responseUri: config.redirectUri,
+    redirectUri: useCompatibilityMode ? config.redirectUri : undefined,
     responseMode: "direct_post",
     nonce,
     state,
@@ -351,7 +361,8 @@ async function runOidc4Flow() {
         requestObject: requestObject.requestObject,
         requestObjectId: requestObject.requestObjectId,
         clientId: config.clientId,
-        redirectUri: config.redirectUri,
+        responseUri: config.redirectUri,
+        redirectUri: useCompatibilityMode ? config.redirectUri : undefined,
         nonce,
         state,
         sessionId
@@ -368,32 +379,48 @@ async function runOidc4Flow() {
     nonce,
     transactionId: requestObject.transactionId
   });
-  const directPostPayload = {
-    requestObjectId: requestObject.requestObjectId,
-    clientId: config.clientId,
-    redirectUri: config.redirectUri,
-    nonce,
-    state,
-    sessionId,
-    transactionId: requestObject.transactionId,
-    vpToken,
-    presentationSubmission: {
-      id: "sample-submission-1",
-      descriptor_map: [
-        {
-          id: "descriptor-1",
-          path: "$.vp_token",
-          format: "jwt_vp_json"
-        }
-      ]
-    }
+  const presentationSubmission = {
+    id: "sample-submission-1",
+    descriptor_map: [
+      {
+        id: "descriptor-1",
+        path: "$.vp_token",
+        format: "jwt_vp_json"
+      }
+    ]
   };
+  let directPostRequestBody;
+  let directPostRequestHeaders;
+  if (useCompatibilityMode) {
+    directPostRequestHeaders = { "content-type": "application/json" };
+    directPostRequestBody = JSON.stringify({
+      requestObjectId: requestObject.requestObjectId,
+      clientId: config.clientId,
+      responseUri: config.redirectUri,
+      redirectUri: config.redirectUri,
+      nonce,
+      state,
+      sessionId,
+      transactionId: requestObject.transactionId,
+      vpToken,
+      presentationSubmission
+    });
+  } else {
+    directPostRequestHeaders = {
+      "content-type": "application/x-www-form-urlencoded"
+    };
+    directPostRequestBody = new URLSearchParams({
+      state,
+      vp_token: vpToken,
+      presentation_submission: JSON.stringify(presentationSubmission)
+    }).toString();
+  }
   const directPostResult = await requestJson(
     `${config.gatewayBaseUrl}/v1/auth/oidc4vp/response/direct-post`,
     {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(directPostPayload)
+      headers: directPostRequestHeaders,
+      body: directPostRequestBody
     }
   );
   if (!directPostResult.ok) {
@@ -488,6 +515,7 @@ async function runOidc4Flow() {
   return {
     did: config.did,
     verificationMethodId: config.verificationMethodId,
+    oidc4vpMode: config.oidc4vpMode,
     oidc4vpMetadata: oidc4vpMetadataResult.body,
     requestObject: requestObjectResult.body,
     requestObjectValidation: validateResult.body,
@@ -775,6 +803,7 @@ const server = http.createServer(async (request, response) => {
         domain: config.domain,
         redirectUri: config.redirectUri,
         scope: config.scope,
+        oidc4vpMode: config.oidc4vpMode,
         credentialConfigurationId: config.credentialConfigurationId,
         signingKeyPath: config.signingKeyPath
       });

@@ -47,6 +47,22 @@ impl RequestOptions {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct Oidc4VpDirectPostFormRequest {
+    pub state: String,
+    pub vp_token: String,
+    pub presentation_submission: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Oidc4VpDirectPostJwtFormRequest {
+    pub response: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DidClient {
     http: Client,
@@ -325,12 +341,62 @@ impl DidClient {
         .await
     }
 
+    pub async fn oidc4vp_submit_direct_post_form(
+        &self,
+        request: &Oidc4VpDirectPostFormRequest,
+    ) -> Result<Oidc4VpPresentationResponse, DidClientError> {
+        let presentation_submission =
+            serde_json::to_string(&request.presentation_submission).map_err(|source| {
+                DidClientError::InvalidJson {
+                    operation: "oidc4vp_submit_direct_post_form",
+                    source,
+                }
+            })?;
+        let state = request.state.clone();
+        let vp_token = request.vp_token.clone();
+        let id_token = request.id_token.clone();
+        self.send_json("oidc4vp_submit_direct_post_form", false, || {
+            let mut fields = vec![
+                ("state".to_string(), state.clone()),
+                ("vp_token".to_string(), vp_token.clone()),
+                (
+                    "presentation_submission".to_string(),
+                    presentation_submission.clone(),
+                ),
+            ];
+            if let Some(id_token) = id_token.clone() {
+                fields.push(("id_token".to_string(), id_token));
+            }
+            self.http
+                .post(self.endpoint("/v1/auth/oidc4vp/response/direct-post"))
+                .form(&fields)
+        })
+        .await
+    }
+
     pub async fn oidc4vp_submit_direct_post_jwt(
         &self,
         request: &Oidc4VpDirectPostJwtResponseRequest,
     ) -> Result<Oidc4VpPresentationResponse, DidClientError> {
         self.send_json_with_options(
             "oidc4vp_submit_direct_post_jwt",
+            Method::POST,
+            request,
+            &RequestOptions::default(),
+            || {
+                self.http
+                    .post(self.endpoint("/v1/auth/oidc4vp/response/direct-post.jwt"))
+            },
+        )
+        .await
+    }
+
+    pub async fn oidc4vp_submit_direct_post_jwt_form(
+        &self,
+        request: &Oidc4VpDirectPostJwtFormRequest,
+    ) -> Result<Oidc4VpPresentationResponse, DidClientError> {
+        self.send_form_with_options(
+            "oidc4vp_submit_direct_post_jwt_form",
             Method::POST,
             request,
             &RequestOptions::default(),
@@ -476,6 +542,28 @@ impl DidClient {
         let request_options = options.clone();
         self.send_json(operation, retryable, || {
             let request = make_request().json(payload);
+            apply_request_options(request, &request_options)
+        })
+        .await
+    }
+
+    async fn send_form_with_options<TReq, TResp, F>(
+        &self,
+        operation: &'static str,
+        method: Method,
+        payload: &TReq,
+        options: &RequestOptions,
+        make_request: F,
+    ) -> Result<TResp, DidClientError>
+    where
+        TReq: Serialize,
+        TResp: DeserializeOwned,
+        F: Fn() -> RequestBuilder,
+    {
+        let retryable = options.allow_retries || method == Method::GET;
+        let request_options = options.clone();
+        self.send_json(operation, retryable, || {
+            let request = make_request().form(payload);
             apply_request_options(request, &request_options)
         })
         .await
@@ -1028,7 +1116,32 @@ mod tests {
             )
             .route(
                 "/v1/auth/oidc4vp/response/direct-post",
-                post(|| async {
+                post(|headers: HeaderMap, body: String| async move {
+                    let content_type = headers
+                        .get("content-type")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default();
+                    if !content_type.starts_with("application/x-www-form-urlencoded") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "code": "400",
+                                "message": "direct-post expects form transport"
+                            })),
+                        );
+                    }
+                    if !body.contains("state=state-1")
+                        || !body.contains("vp_token=a.b.c")
+                        || !body.contains("presentation_submission=")
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "code": "400",
+                                "message": "direct-post form fields are missing"
+                            })),
+                        );
+                    }
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -1044,7 +1157,31 @@ mod tests {
             )
             .route(
                 "/v1/auth/oidc4vp/response/direct-post.jwt",
-                post(|| async {
+                post(|headers: HeaderMap, body: String| async move {
+                    let content_type = headers
+                        .get("content-type")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default();
+                    if !content_type.starts_with("application/x-www-form-urlencoded") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "code": "400",
+                                "message": "direct-post.jwt expects form transport"
+                            })),
+                        );
+                    }
+                    if !body.contains("response=header.payload.signature")
+                        || !body.contains("state=state-1")
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "code": "400",
+                                "message": "direct-post.jwt form fields are missing"
+                            })),
+                        );
+                    }
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -1180,15 +1317,8 @@ mod tests {
         assert!(validated.valid);
 
         let direct_post = client
-            .oidc4vp_submit_direct_post(&Oidc4VpDirectPostResponseRequest {
-                request_object_id: "req-1".to_string(),
-                client_id: "wallet-ui".to_string(),
-                response_uri: Some("http://localhost:3000/callback".to_string()),
-                redirect_uri: None,
-                nonce: "nonce-1".to_string(),
+            .oidc4vp_submit_direct_post_form(&Oidc4VpDirectPostFormRequest {
                 state: "state-1".to_string(),
-                session_id: "session-1".to_string(),
-                transaction_id: "tx-1".to_string(),
                 vp_token: "a.b.c".to_string(),
                 presentation_submission: json!({
                     "id": "ps-1",
@@ -1198,14 +1328,16 @@ mod tests {
                         "format": "jwt_vp_json"
                     }]
                 }),
+                id_token: None,
             })
             .await
             .expect("submit direct-post");
         assert!(direct_post.accepted);
 
         let direct_post_jwt = client
-            .oidc4vp_submit_direct_post_jwt(&Oidc4VpDirectPostJwtResponseRequest {
-                response_jwt: "header.payload.signature".to_string(),
+            .oidc4vp_submit_direct_post_jwt_form(&Oidc4VpDirectPostJwtFormRequest {
+                response: "header.payload.signature".to_string(),
+                state: Some("state-1".to_string()),
             })
             .await
             .expect("submit direct-post jwt");

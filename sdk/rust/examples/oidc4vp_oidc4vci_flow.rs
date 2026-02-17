@@ -1,9 +1,8 @@
 use did_api_types::{
     Oidc4VciCreateCredentialOfferRequest, Oidc4VciCredentialProof, Oidc4VciCredentialRequest,
-    Oidc4VpDirectPostResponseRequest, Oidc4VpRequestObjectRequest,
-    Oidc4VpValidateRequestObjectRequest, TokenRequest,
+    Oidc4VpRequestObjectRequest, Oidc4VpValidateRequestObjectRequest, TokenRequest,
 };
-use did_sdk_rust::DidClient;
+use did_sdk_rust::{DidClient, Oidc4VpDirectPostFormRequest};
 use serde_json::json;
 
 #[tokio::main]
@@ -67,15 +66,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("request-object validation={}", validation.valid);
 
     let direct_post_result = client
-        .oidc4vp_submit_direct_post(&Oidc4VpDirectPostResponseRequest {
-            request_object_id: request_object.request_object_id.clone(),
-            client_id: client_id.clone(),
-            response_uri: Some(redirect_uri.clone()),
-            redirect_uri: None,
-            nonce: request_object.nonce.clone(),
+        .oidc4vp_submit_direct_post_form(&Oidc4VpDirectPostFormRequest {
             state: request_object.state.clone(),
-            session_id: request_object.session_id.clone(),
-            transaction_id: request_object.transaction_id.clone(),
             vp_token: "replace-with-valid-vp-jwt".to_string(),
             presentation_submission: json!({
                 "id": "submission-1",
@@ -85,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "format": "jwt_vp_json"
                 }]
             }),
+            id_token: None,
         })
         .await?;
     println!(

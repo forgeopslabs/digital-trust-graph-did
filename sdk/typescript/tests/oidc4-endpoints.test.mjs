@@ -17,6 +17,7 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
         path,
         method,
         authorization: headers.get("authorization"),
+        contentType: headers.get("content-type"),
         bodyText
       });
 
@@ -223,14 +224,7 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
   assert.equal(validation.valid, true);
 
   const directPost = await sdk.oidc4vpSubmitDirectPost({
-    requestObjectId: requestObject.requestObjectId,
-    clientId: "wallet-ui",
-    responseUri: "http://localhost:3000/callback",
-    redirectUri: "http://localhost:3000/callback",
-    nonce: "nonce-1",
     state: "state-1",
-    sessionId: "session-1",
-    transactionId: requestObject.transactionId,
     vpToken: "a.b.c",
     presentationSubmission: {
       id: "submission-1",
@@ -240,7 +234,8 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
   assert.equal(directPost.mode, "direct_post");
 
   const directPostJwt = await sdk.oidc4vpSubmitDirectPostJwt({
-    responseJwt: "header.payload.signature"
+    responseJwt: "header.payload.signature",
+    state: "state-1"
   });
   assert.equal(directPostJwt.mode, "direct_post.jwt");
 
@@ -272,6 +267,82 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
 
   const credentialRequest = requests.find((entry) => entry.path === "/v1/auth/oidc4vci/credentials");
   assert.equal(credentialRequest.authorization, "Bearer access-token-1");
+
+  const directPostRequest = requests.find((entry) => entry.path === "/v1/auth/oidc4vp/response/direct-post");
+  assert.equal(directPostRequest.contentType, "application/x-www-form-urlencoded");
+  const directPostForm = new URLSearchParams(directPostRequest.bodyText);
+  assert.equal(directPostForm.get("state"), "state-1");
+  assert.equal(directPostForm.get("vp_token"), "a.b.c");
+  assert.equal(
+    directPostForm.get("presentation_submission"),
+    JSON.stringify({
+      id: "submission-1",
+      descriptor_map: []
+    })
+  );
+
+  const directPostJwtRequest = requests.find(
+    (entry) => entry.path === "/v1/auth/oidc4vp/response/direct-post.jwt"
+  );
+  assert.equal(directPostJwtRequest.contentType, "application/x-www-form-urlencoded");
+  const directPostJwtForm = new URLSearchParams(directPostJwtRequest.bodyText);
+  assert.equal(directPostJwtForm.get("response"), "header.payload.signature");
+  assert.equal(directPostJwtForm.get("state"), "state-1");
+});
+
+test("oidc4vp direct-post legacy-json transport is still available", async () => {
+  let capturedRequest;
+  const sdk = new DidSdk({
+    baseUrl: "http://127.0.0.1:8080",
+    fetchFn: async (input, init = {}) => {
+      const url = new URL(String(input));
+      const headers = new Headers(init.headers ?? {});
+      capturedRequest = {
+        path: url.pathname,
+        contentType: headers.get("content-type"),
+        bodyText: init.body === undefined ? "" : String(init.body)
+      };
+      return new Response(
+        JSON.stringify({
+          accepted: true,
+          mode: "direct_post",
+          requestObjectId: "req-1",
+          transactionId: "tx-1",
+          verificationResult: "verified",
+          reason: null
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        }
+      );
+    }
+  });
+
+  await sdk.oidc4vpSubmitDirectPost(
+    {
+      requestObjectId: "req-1",
+      clientId: "wallet-ui",
+      responseUri: "http://localhost:3000/callback",
+      redirectUri: "http://localhost:3000/callback",
+      nonce: "nonce-1",
+      state: "state-1",
+      sessionId: "session-1",
+      transactionId: "tx-1",
+      vpToken: "a.b.c",
+      presentationSubmission: {
+        id: "submission-1",
+        descriptor_map: []
+      }
+    },
+    { transport: "legacy-json" }
+  );
+
+  assert.equal(capturedRequest.path, "/v1/auth/oidc4vp/response/direct-post");
+  assert.equal(capturedRequest.contentType, "application/json");
+  const payload = JSON.parse(capturedRequest.bodyText);
+  assert.equal(payload.requestObjectId, "req-1");
+  assert.equal(payload.vpToken, "a.b.c");
 });
 
 test("oidc4vciIssueCredential rejects blank access token before request", async () => {

@@ -63,8 +63,8 @@ pnpm --dir apps/sample-rp-wallet test
 
 2. `OIDC4VP + OIDC4VCI`
 - Fetches OIDC4VP metadata (`/v1/auth/oidc4vp/metadata`).
-- Creates and validates request-object.
-- Submits direct-post VP response.
+- Creates and validates request-object with `responseUri` binding (final mode).
+- Submits OIDC4VP `direct_post` using `application/x-www-form-urlencoded` transport (final mode).
 - Fetches OIDC4VCI metadata (`/v1/auth/oidc4vci/metadata`).
 - Creates credential offer and retrieves offer document.
 - Exchanges pre-authorized code at `/v1/auth/token`.
@@ -85,6 +85,10 @@ Expected output artifacts:
 - Executes existing `/authorize` + `/challenge` + `/verify` + `/token` flow with PKCE `S256` (`code_challenge`/`code_verifier`) for strict RP compatibility.
 - Use this during migration when RP clients still rely on legacy DID-auth.
 
+OIDC4VP compatibility mode:
+- Set `OIDC4VP_MODE=compat` if you must validate legacy JSON direct-post payload behavior.
+- In compatibility mode, the app submits both `responseUri` and `redirectUri`, and uses JSON transport for `/oidc4vp/response/direct-post`.
+
 ## Environment Variables
 
 - `SAMPLE_APP_HOST` (default `127.0.0.1`)
@@ -98,6 +102,7 @@ Expected output artifacts:
 - `DOMAIN` (default `wallet.local`)
 - `REDIRECT_URI` (default `http://<host>:<port>/callback`)
 - `SCOPE` (default `openid did_auth`)
+- `OIDC4VP_MODE` (default `final`; set to `compat` for legacy JSON direct-post compatibility checks)
 - `CREDENTIAL_CONFIGURATION_ID` (default `IdentityCredential`)
 - `SIGNING_KEY_PATH` (default `.local/keys/alice/did_ed25519_private.pem`)
 

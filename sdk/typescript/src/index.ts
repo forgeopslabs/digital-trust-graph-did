@@ -246,20 +246,22 @@ export interface Oidc4VpValidateRequestObjectResponse {
 }
 
 export interface Oidc4VpDirectPostResponseRequest {
-  requestObjectId: string;
-  clientId: string;
-  responseUri: string;
-  redirectUri?: string;
-  nonce: string;
   state: string;
-  sessionId: string;
-  transactionId: string;
   vpToken: string;
   presentationSubmission: Record<string, unknown>;
+  idToken?: string;
+  requestObjectId?: string;
+  clientId?: string;
+  responseUri?: string;
+  redirectUri?: string;
+  nonce?: string;
+  sessionId?: string;
+  transactionId?: string;
 }
 
 export interface Oidc4VpDirectPostJwtResponseRequest {
   responseJwt: string;
+  state?: string;
 }
 
 export interface Oidc4VpPresentationResponse {
@@ -301,6 +303,10 @@ export interface Oidc4VciCredentialProof {
   jwt: string;
 }
 
+export interface Oidc4VciCredentialProofSet {
+  jwt: string[];
+}
+
 export interface OidcAuthorizationDetail {
   type: "openid_credential";
   format?: string;
@@ -315,18 +321,29 @@ export interface Oidc4VciCredentialRequest {
   credentialIdentifier?: string;
   credentialIdentifiers?: string[];
   proof: Oidc4VciCredentialProof;
+  proofs?: Oidc4VciCredentialProofSet;
   credentialSubject?: Record<string, unknown>;
   deferred?: boolean;
+}
+
+export interface Oidc4VciIssuedCredential {
+  format: string;
+  credential: string;
 }
 
 export interface Oidc4VciCredentialResponse {
   format: string;
   credential?: string | null;
+  credentials?: Oidc4VciIssuedCredential[];
   deferred: boolean;
   transactionId?: string | null;
   acceptanceToken?: string | null;
   cNonce?: string;
   cNonceExpiresIn?: number;
+}
+
+export interface Oidc4VpSubmissionOptions {
+  transport?: "final-form" | "legacy-json";
 }
 
 export interface VcIssueRequest {
@@ -961,20 +978,56 @@ export class DidSdk {
   }
 
   oidc4vpSubmitDirectPost(
-    payload: Oidc4VpDirectPostResponseRequest
+    payload: Oidc4VpDirectPostResponseRequest,
+    options?: Oidc4VpSubmissionOptions
   ): Promise<Oidc4VpPresentationResponse> {
+    if (options?.transport === "legacy-json") {
+      return this.request<Oidc4VpPresentationResponse>("v1/auth/oidc4vp/response/direct-post", "POST", {
+        body: payload
+      });
+    }
+
+    const form = new URLSearchParams();
+    form.set("state", payload.state);
+    form.set("vp_token", payload.vpToken);
+    form.set("presentation_submission", JSON.stringify(payload.presentationSubmission));
+    if (payload.idToken !== undefined) {
+      form.set("id_token", payload.idToken);
+    }
     return this.request<Oidc4VpPresentationResponse>("v1/auth/oidc4vp/response/direct-post", "POST", {
-      body: payload
+      rawBody: form.toString(),
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded"
+      }
     });
   }
 
   oidc4vpSubmitDirectPostJwt(
-    payload: Oidc4VpDirectPostJwtResponseRequest
+    payload: Oidc4VpDirectPostJwtResponseRequest,
+    options?: Oidc4VpSubmissionOptions
   ): Promise<Oidc4VpPresentationResponse> {
+    if (options?.transport === "legacy-json") {
+      return this.request<Oidc4VpPresentationResponse>(
+        "v1/auth/oidc4vp/response/direct-post.jwt",
+        "POST",
+        { body: payload }
+      );
+    }
+
+    const form = new URLSearchParams();
+    form.set("response", payload.responseJwt);
+    if (payload.state !== undefined) {
+      form.set("state", payload.state);
+    }
     return this.request<Oidc4VpPresentationResponse>(
       "v1/auth/oidc4vp/response/direct-post.jwt",
       "POST",
-      { body: payload }
+      {
+        rawBody: form.toString(),
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded"
+        }
+      }
     );
   }
 
@@ -1068,6 +1121,7 @@ export class DidSdk {
     method: HttpMethod,
     options?: {
       body?: unknown;
+      rawBody?: string;
       query?: Record<string, string>;
       headers?: Record<string, string>;
     }
@@ -1083,13 +1137,23 @@ export class DidSdk {
     const timeout = globalThis.setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
+      if (options?.body !== undefined && options?.rawBody !== undefined) {
+        throw new DidSdkError("request body and rawBody cannot both be set", {
+          details: { path, method }
+        });
+      }
       const response = await this.fetchFn(url.toString(), {
         method,
         headers: {
-          "Content-Type": "application/json",
+          ...(options?.rawBody === undefined ? { "Content-Type": "application/json" } : {}),
           ...(options?.headers ?? {})
         },
-        body: options?.body === undefined ? undefined : JSON.stringify(options.body),
+        body:
+          options?.rawBody !== undefined
+            ? options.rawBody
+            : options?.body === undefined
+              ? undefined
+              : JSON.stringify(options.body),
         signal: controller.signal
       });
 

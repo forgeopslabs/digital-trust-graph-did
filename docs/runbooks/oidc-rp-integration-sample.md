@@ -25,12 +25,17 @@ RESOLVER_BACKEND=runtime cargo run -p resolver-service
 RESOLVER_BASE_URL=http://127.0.0.1:8081 \
 OIDC_AUTH_STATE_BACKEND=redis \
 OIDC_AUTH_STATE_REDIS_URL=redis://127.0.0.1:6379/ \
-OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true \
+OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=false \
+OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=false \
+OIDC4VCI_LEGACY_CONTRACT_COMPAT=false \
 cargo run -p oidc-bridge-service
 ```
 
-- `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true` keeps temporary `redirectUri` fallback for older OIDC4VP clients.
-- Set `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=false` to enforce strict `responseUri` bindings (recommended once all clients are migrated).
+- Final-mode defaults above enforce standards-first behavior:
+  - `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=false`
+  - `OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=false`
+  - `OIDC4VCI_LEGACY_CONTRACT_COMPAT=false`
+- For migration compatibility windows, temporarily set these flags to `true` and use the compatibility examples later in this runbook.
 
 3. Start VC service:
 ```bash
@@ -150,6 +155,174 @@ Expected output includes:
 - Mismatched `client_id` or `redirect_uri` at `/token` must fail.
 - Missing or mismatched `code_verifier` for PKCE-bound codes must fail at `/token`.
 - Replay or DID mismatch at `/did/verify` must fail.
+
+## OIDC4VP Final-Mode (Standards Transport)
+
+This section uses strict final-mode semantics:
+- `responseUri` is required for request-object and validation payloads.
+- `direct_post` uses `application/x-www-form-urlencoded`.
+- JSON direct-post payloads are rejected when `OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=false`.
+
+### 1. Discover verifier metadata
+
+```bash
+curl -sS "${BASE_AUTH}/oidc4vp/metadata" | jq .
+```
+
+### 2. Create request-object (final-mode)
+
+```bash
+OIDC4VP_NONCE="nonce-$(date +%s)"
+OIDC4VP_STATE="state-$(date +%s)"
+OIDC4VP_SESSION_ID="session-$(date +%s)"
+OIDC4VP_RESPONSE_URI="${REDIRECT_URI}"
+
+REQUEST_OBJECT_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/oidc4vp/request-object" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg clientId "${CLIENT_ID}" \
+        --arg responseUri "${OIDC4VP_RESPONSE_URI}" \
+        --arg responseMode "direct_post" \
+        --arg nonce "${OIDC4VP_NONCE}" \
+        --arg state "${OIDC4VP_STATE}" \
+        --arg sessionId "${OIDC4VP_SESSION_ID}" \
+        --arg scope "${SCOPE}" \
+        --arg audience "${CLIENT_ID}" \
+        '{
+          clientId: $clientId,
+          responseUri: $responseUri,
+          responseMode: $responseMode,
+          nonce: $nonce,
+          state: $state,
+          sessionId: $sessionId,
+          scope: $scope,
+          audience: $audience,
+          presentationDefinition: {
+            id: "sample-pd",
+            input_descriptors: [{ id: "descriptor-1", constraints: {} }]
+          }
+        }'
+    )"
+)"
+printf '%s' "${REQUEST_OBJECT_RESPONSE}" | jq .
+```
+
+Capture values:
+
+```bash
+REQUEST_OBJECT_ID="$(printf '%s' "${REQUEST_OBJECT_RESPONSE}" | jq -r '.requestObjectId')"
+REQUEST_OBJECT_JWT="$(printf '%s' "${REQUEST_OBJECT_RESPONSE}" | jq -r '.requestObject')"
+TRANSACTION_ID="$(printf '%s' "${REQUEST_OBJECT_RESPONSE}" | jq -r '.transactionId')"
+```
+
+### 3. Validate request-object (final-mode)
+
+```bash
+VALIDATE_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/oidc4vp/request-object/validate" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg requestObject "${REQUEST_OBJECT_JWT}" \
+        --arg requestObjectId "${REQUEST_OBJECT_ID}" \
+        --arg clientId "${CLIENT_ID}" \
+        --arg responseUri "${OIDC4VP_RESPONSE_URI}" \
+        --arg nonce "${OIDC4VP_NONCE}" \
+        --arg state "${OIDC4VP_STATE}" \
+        --arg sessionId "${OIDC4VP_SESSION_ID}" \
+        '{
+          requestObject: $requestObject,
+          requestObjectId: $requestObjectId,
+          clientId: $clientId,
+          responseUri: $responseUri,
+          nonce: $nonce,
+          state: $state,
+          sessionId: $sessionId
+        }'
+    )"
+)"
+printf '%s' "${VALIDATE_RESPONSE}" | jq .
+```
+
+### 4. Submit `direct_post` as standards form payload
+
+```bash
+VP_TOKEN="REPLACE_WITH_WALLET_SIGNED_VP_JWT"
+PRESENTATION_SUBMISSION="$(
+  jq -c -n \
+    '[{
+      id: "descriptor-1",
+      path: "$.vp_token",
+      format: "jwt_vp_json"
+    }]' \
+    | jq -c '{id: "submission-1", descriptor_map: .}'
+)"
+
+DIRECT_POST_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/oidc4vp/response/direct-post" \
+    -H 'content-type: application/x-www-form-urlencoded' \
+    --data-urlencode "state=${OIDC4VP_STATE}" \
+    --data-urlencode "vp_token=${VP_TOKEN}" \
+    --data-urlencode "presentation_submission=${PRESENTATION_SUBMISSION}"
+)"
+printf '%s' "${DIRECT_POST_RESPONSE}" | jq .
+```
+
+Expected:
+- response contains `accepted: true`
+- `mode` is `direct_post`
+- `requestObjectId` and `transactionId` match earlier steps
+
+## OIDC4VP Compatibility-Mode (Migration Only)
+
+Use compatibility-mode only during temporary migration windows:
+
+```bash
+OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true \
+OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=true \
+cargo run -p oidc-bridge-service
+```
+
+Legacy JSON direct-post example:
+
+```bash
+LEGACY_DIRECT_POST_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/oidc4vp/response/direct-post" \
+    -H 'content-type: application/json' \
+    --data "$(
+      jq -n \
+        --arg requestObjectId "${REQUEST_OBJECT_ID}" \
+        --arg clientId "${CLIENT_ID}" \
+        --arg responseUri "${OIDC4VP_RESPONSE_URI}" \
+        --arg redirectUri "${REDIRECT_URI}" \
+        --arg nonce "${OIDC4VP_NONCE}" \
+        --arg state "${OIDC4VP_STATE}" \
+        --arg sessionId "${OIDC4VP_SESSION_ID}" \
+        --arg transactionId "${TRANSACTION_ID}" \
+        --arg vpToken "${VP_TOKEN}" \
+        --argjson presentationSubmission "${PRESENTATION_SUBMISSION}" \
+        '{
+          requestObjectId: $requestObjectId,
+          clientId: $clientId,
+          responseUri: $responseUri,
+          redirectUri: $redirectUri,
+          nonce: $nonce,
+          state: $state,
+          sessionId: $sessionId,
+          transactionId: $transactionId,
+          vpToken: $vpToken,
+          presentationSubmission: $presentationSubmission
+        }'
+    )"
+)"
+printf '%s' "${LEGACY_DIRECT_POST_RESPONSE}" | jq .
+```
+
+Compatibility mode migration notes:
+- Prefer sending both `responseUri` and `redirectUri` during cutover; they must match when both are present.
+- Once all clients are final-mode compliant, disable legacy flags and remove JSON direct-post calls.
 
 ## OIDC4VCI Issuer Metadata And Credential Offer
 
