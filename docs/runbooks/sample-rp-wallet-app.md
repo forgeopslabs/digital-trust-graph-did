@@ -77,7 +77,7 @@ Expected output artifacts:
 - `directPost.accepted = true`
 - `credentialOffer.offerId`
 - `token.accessToken` and `token.cNonce`
-- `credentialIssue.credential` (compact JWT)
+- `credentialIssue.credential` or `credentialIssue.credentials[0].credential` (compact JWT)
 - `credentialId` (from JWT `jti`)
 - `anchorLookup.found = true` in healthy flow
 

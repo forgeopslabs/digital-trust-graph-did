@@ -35,6 +35,24 @@ export function extractCredentialId(token) {
   return credentialId;
 }
 
+export function extractIssuedCredentialJwt(credentialResponse) {
+  if (
+    typeof credentialResponse?.credential === "string"
+    && credentialResponse.credential.split(".").length === 3
+  ) {
+    return credentialResponse.credential;
+  }
+  if (Array.isArray(credentialResponse?.credentials)) {
+    const firstCredential = credentialResponse.credentials.find((entry) =>
+      typeof entry?.credential === "string" && entry.credential.split(".").length === 3
+    );
+    if (firstCredential) {
+      return firstCredential.credential;
+    }
+  }
+  throw new Error("credential response missing compact JWT");
+}
+
 export function signEd25519CompactJwt({ privateKeyPem, kid, typ, claims }) {
   const privateKey = createPrivateKey(privateKeyPem);
   const header = {

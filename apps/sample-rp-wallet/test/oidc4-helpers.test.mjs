@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   createDemoVpToken,
   decodeCompactJwtPayload,
+  extractIssuedCredentialJwt,
   extractCredentialId,
   signEd25519CompactJwt
 } from "../lib/oidc4-helpers.mjs";
@@ -43,6 +44,33 @@ test("extractCredentialId rejects payload without jti", () => {
   const payload = Buffer.from(JSON.stringify({ sub: "did:dtg:dev:alice" })).toString("base64url");
   const token = `${header}.${payload}.sig`;
   assert.throws(() => extractCredentialId(token), /valid jti/);
+});
+
+test("extractIssuedCredentialJwt supports legacy credential field", () => {
+  const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ jti: "urn:uuid:cred-legacy" })).toString("base64url");
+  const token = `${header}.${payload}.sig`;
+  assert.equal(extractIssuedCredentialJwt({ credential: token }), token);
+});
+
+test("extractIssuedCredentialJwt supports final credentials array", () => {
+  const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ jti: "urn:uuid:cred-final" })).toString("base64url");
+  const token = `${header}.${payload}.sig`;
+  assert.equal(
+    extractIssuedCredentialJwt({
+      credential: null,
+      credentials: [{ format: "dc+sd-jwt", credential: token }]
+    }),
+    token
+  );
+});
+
+test("extractIssuedCredentialJwt rejects missing credential jwt", () => {
+  assert.throws(
+    () => extractIssuedCredentialJwt({ credential: null, credentials: [] }),
+    /missing compact JWT/
+  );
 });
 
 test("createDemoVpToken creates compact jwt-like token", () => {

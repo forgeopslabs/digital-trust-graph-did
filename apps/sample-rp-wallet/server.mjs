@@ -3,6 +3,7 @@ import http from "node:http";
 import { readFile } from "node:fs/promises";
 import {
   createDemoVpToken,
+  extractIssuedCredentialJwt,
   extractCredentialId,
   signEd25519CompactJwt
 } from "./lib/oidc4-helpers.mjs";
@@ -562,9 +563,11 @@ async function runOidc4Flow() {
     throw new Error(errorDetails("oidc4vci credential issue", credentialIssueResult));
   }
 
-  const credentialJwt = credentialIssueResult.body.credential;
-  if (typeof credentialJwt !== "string" || credentialJwt.split(".").length !== 3) {
-    throw new Error(`credential response missing compact JWT: ${JSON.stringify(credentialIssueResult.body)}`);
+  let credentialJwt;
+  try {
+    credentialJwt = extractIssuedCredentialJwt(credentialIssueResult.body);
+  } catch (error) {
+    throw new Error(`${error.message}: ${JSON.stringify(credentialIssueResult.body)}`);
   }
   const credentialId = extractCredentialId(credentialJwt);
   const anchorResult = await requestJson(
@@ -592,7 +595,7 @@ async function runOidc4Flow() {
       : { found: false, status: anchorResult.status, payload: anchorResult.body },
     validationSummary: {
       directPostAccepted: directPostResult.body?.accepted === true,
-      credentialIssued: typeof credentialIssueResult.body?.credential === "string",
+      credentialIssued: typeof credentialJwt === "string",
       anchorFound: anchorResult.ok
     }
   };
