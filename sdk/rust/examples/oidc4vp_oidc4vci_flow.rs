@@ -43,6 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "constraints": {}
                 }]
             })),
+            dcql: None,
             expires_in_seconds: Some(300),
         })
         .await?;

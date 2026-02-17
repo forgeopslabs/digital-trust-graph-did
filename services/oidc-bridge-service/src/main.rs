@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     net::SocketAddr,
     path::PathBuf,
@@ -98,6 +98,10 @@ struct Oidc4VpRequestObjectRecord {
     nonce: String,
     state: String,
     session_id: String,
+    #[serde(default)]
+    presentation_definition: Option<serde_json::Value>,
+    #[serde(default)]
+    dcql: Option<serde_json::Value>,
     expires_at: chrono::DateTime<Utc>,
     used: bool,
 }
@@ -3498,6 +3502,8 @@ struct Oidc4VpRequestObjectClaims {
     scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     presentation_definition: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dcql: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3695,6 +3701,10 @@ async fn create_oidc4vp_request_object(
         request.redirect_uri.as_deref(),
     )?;
     validate_oidc4vp_response_mode(&request.response_mode)?;
+    validate_oidc4vp_query_mode(
+        request.presentation_definition.as_ref(),
+        request.dcql.as_ref(),
+    )?;
 
     let ttl_seconds = request
         .expires_in_seconds
@@ -3732,6 +3742,7 @@ async fn create_oidc4vp_request_object(
         jti: request_object_id.clone(),
         scope: request.scope.clone(),
         presentation_definition: request.presentation_definition.clone(),
+        dcql: request.dcql.clone(),
     };
     let request_object = sign_jwt(&claims, "oauth-authz-req+jwt", signing_key)?;
     let request_uri = format!("urn:ietf:params:oauth:request_uri:{request_object_id}");
@@ -3746,6 +3757,8 @@ async fn create_oidc4vp_request_object(
         nonce: request.nonce.clone(),
         state: request.state.clone(),
         session_id: request.session_id.clone(),
+        presentation_definition: request.presentation_definition.clone(),
+        dcql: request.dcql.clone(),
         expires_at,
         used: false,
     };
@@ -3789,6 +3802,10 @@ async fn validate_oidc4vp_request_object(
     let claims_value = decode_and_verify_jwt(&state, &request.request_object)?;
     let claims: Oidc4VpRequestObjectClaims = serde_json::from_value(claims_value.clone())
         .map_err(|_| ApiError::BadRequest("request_object claims are invalid".to_string()))?;
+    validate_oidc4vp_query_mode(
+        claims.presentation_definition.as_ref(),
+        claims.dcql.as_ref(),
+    )?;
 
     if claims.response_type != "vp_token" {
         return Err(ApiError::BadRequest(
@@ -3853,6 +3870,8 @@ async fn validate_oidc4vp_request_object(
         || record.state != request.state
         || record.session_id != request.session_id
         || record.transaction_id != claims.transaction_id
+        || record.presentation_definition != claims.presentation_definition
+        || record.dcql != claims.dcql
     {
         return Err(ApiError::BadRequest(
             "request_object record binding mismatch".to_string(),
@@ -4094,6 +4113,109 @@ struct Oidc4VpTokenClaims {
     vp: serde_json::Value,
 }
 
+#[derive(Debug, Deserialize)]
+struct Oidc4VpDcqlQuery {
+    credentials: Vec<Oidc4VpDcqlCredentialQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Oidc4VpDcqlCredentialQuery {
+    id: String,
+}
+
+fn parse_oidc4vp_dcql_credential_ids(
+    dcql: &serde_json::Value,
+) -> Result<BTreeSet<String>, ApiError> {
+    let dcql_query: Oidc4VpDcqlQuery = serde_json::from_value(dcql.clone()).map_err(|error| {
+        ApiError::BadRequest(format!(
+            "dcql must be a valid JSON object with credentials: {error}"
+        ))
+    })?;
+    if dcql_query.credentials.is_empty() {
+        return Err(ApiError::BadRequest(
+            "dcql.credentials must not be empty".to_string(),
+        ));
+    }
+
+    let mut ids = BTreeSet::new();
+    for credential in dcql_query.credentials {
+        let id = credential.id.trim();
+        if id.is_empty() {
+            return Err(ApiError::BadRequest(
+                "dcql.credentials[*].id must not be empty".to_string(),
+            ));
+        }
+        if !ids.insert(id.to_string()) {
+            return Err(ApiError::BadRequest(
+                "dcql.credentials[*].id values must be unique".to_string(),
+            ));
+        }
+    }
+    Ok(ids)
+}
+
+fn validate_oidc4vp_query_mode(
+    presentation_definition: Option<&serde_json::Value>,
+    dcql: Option<&serde_json::Value>,
+) -> Result<(), ApiError> {
+    if presentation_definition.is_some() && dcql.is_some() {
+        return Err(ApiError::BadRequest(
+            "presentation_definition and dcql are mutually exclusive during migration".to_string(),
+        ));
+    }
+    if let Some(dcql) = dcql {
+        let _ = parse_oidc4vp_dcql_credential_ids(dcql)?;
+    }
+    Ok(())
+}
+
+fn validate_dcql_presentation_submission_mapping(
+    dcql: Option<&serde_json::Value>,
+    presentation_submission: &serde_json::Value,
+) -> Result<(), ApiError> {
+    let Some(dcql) = dcql else {
+        return Ok(());
+    };
+
+    let requested_ids = parse_oidc4vp_dcql_credential_ids(dcql)?;
+    let descriptor_map = presentation_submission
+        .get("descriptor_map")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "presentation_submission.descriptor_map must be an array".to_string(),
+            )
+        })?;
+    let mut submitted_ids = BTreeSet::new();
+    for descriptor in descriptor_map {
+        let descriptor_id = descriptor
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                ApiError::BadRequest(
+                    "presentation_submission.descriptor_map[*].id must be present for dcql"
+                        .to_string(),
+                )
+            })?;
+        submitted_ids.insert(descriptor_id.to_string());
+    }
+
+    if let Some(missing) = requested_ids.difference(&submitted_ids).next() {
+        return Err(ApiError::BadRequest(format!(
+            "presentation_submission.descriptor_map is missing dcql credential id: {missing}"
+        )));
+    }
+    if let Some(extra) = submitted_ids.difference(&requested_ids).next() {
+        return Err(ApiError::BadRequest(format!(
+            "presentation_submission.descriptor_map id is not requested by dcql: {extra}"
+        )));
+    }
+
+    Ok(())
+}
+
 async fn verify_oidc4vp_vp_token(
     state: &AppState,
     vp_token: &str,
@@ -4295,6 +4417,10 @@ async fn process_oidc4vp_submission(
             "oidc4vp response binding does not match request_object".to_string(),
         ));
     }
+    validate_dcql_presentation_submission_mapping(
+        record.dcql.as_ref(),
+        binding.presentation_submission,
+    )?;
     let expected_audience = record.audience.clone();
     drop(records);
 
@@ -7934,6 +8060,7 @@ mod tests {
                 "id": "pd-rate-limit",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
 
@@ -7984,6 +8111,7 @@ mod tests {
                 "id": "pd-substitution",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -8682,6 +8810,7 @@ mod tests {
                 "id": "pd-1",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
 
@@ -8734,6 +8863,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oidc4vp_request_object_supports_dcql_and_rejects_coexistence_with_presentation_definition()
+     {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let dcql_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-dcql".to_string(),
+            state: "state-dcql".to_string(),
+            session_id: "session-dcql".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: None,
+            dcql: Some(json!({
+                "credentials": [{
+                    "id": "cred-1"
+                }]
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(dcql_request.clone()))
+                .await
+                .expect("dcql request-object creation should succeed")
+                .0;
+        let claims =
+            decode_and_verify_jwt(&state, &created.request_object).expect("decode dcql request");
+        assert_eq!(claims["dcql"]["credentials"][0]["id"], json!("cred-1"));
+        assert!(claims["presentation_definition"].is_null());
+
+        let coexistence_error = create_oidc4vp_request_object(
+            State(state.clone()),
+            Json(Oidc4VpRequestObjectRequest {
+                client_id: "wallet-ui".to_string(),
+                response_uri: Some("http://localhost:3000/callback".to_string()),
+                redirect_uri: None,
+                response_mode: "direct_post".to_string(),
+                nonce: "nonce-dcql-coexist".to_string(),
+                state: "state-dcql-coexist".to_string(),
+                session_id: "session-dcql-coexist".to_string(),
+                scope: Some("openid".to_string()),
+                audience: Some("wallet-ui".to_string()),
+                presentation_definition: Some(json!({
+                    "id": "pd-1",
+                    "input_descriptors": []
+                })),
+                dcql: Some(json!({
+                    "credentials": [{
+                        "id": "cred-1"
+                    }]
+                })),
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect_err("coexisting presentation_definition and dcql should fail");
+        match coexistence_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("mutually exclusive"), "{message}");
+            }
+            _ => panic!("expected bad request for query coexistence"),
+        }
+    }
+
+    #[tokio::test]
     async fn oidc4vp_request_object_rejects_tampered_signature_and_binding_mismatch() {
         let state = AppState::new(
             "http://127.0.0.1:1".to_string(),
@@ -8753,6 +8955,7 @@ mod tests {
             scope: None,
             audience: None,
             presentation_definition: None,
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -8830,6 +9033,7 @@ mod tests {
             scope: None,
             audience: None,
             presentation_definition: None,
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -8878,6 +9082,7 @@ mod tests {
                 "id": "pd-legacy-compat",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
 
@@ -8957,6 +9162,7 @@ mod tests {
                 "id": "pd-direct-post",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -9334,6 +9540,7 @@ mod tests {
                 "id": "pd-direct-post-form",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -9383,6 +9590,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oidc4vp_direct_post_enforces_dcql_descriptor_mapping() {
+        let did = "did:dtg:dev:oidc4vp-dcql";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[23u8; 32]);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-dcql-direct-post".to_string(),
+            state: "state-dcql-direct-post".to_string(),
+            session_id: "session-dcql-direct-post".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: None,
+            dcql: Some(json!({
+                "credentials": [{
+                    "id": "cred-1"
+                }]
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let _created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create dcql request-object")
+                .0;
+
+        let vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
+        let accepted_submission = json!({
+            "id": "submission-dcql-1",
+            "descriptor_map": [{
+                "id": "cred-1",
+                "path": "$.vp_token",
+                "format": "jwt_vp_json"
+            }]
+        });
+        let accepted_submission_json =
+            serde_json::to_string(&accepted_submission).expect("serialize accepted submission");
+        let accepted_form = serde_urlencoded::to_string([
+            ("state", create_request.state.as_str()),
+            ("vp_token", vp_token.as_str()),
+            ("presentation_submission", accepted_submission_json.as_str()),
+        ])
+        .expect("encode accepted dcql payload");
+        let accepted = handle_oidc4vp_direct_post_response(
+            State(state.clone()),
+            form_headers(),
+            Bytes::from(accepted_form),
+        )
+        .await
+        .expect("dcql mapping match should be accepted")
+        .0;
+        assert!(accepted.accepted);
+
+        let mismatch_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-dcql-direct-post-mismatch".to_string(),
+            state: "state-dcql-direct-post-mismatch".to_string(),
+            session_id: "session-dcql-direct-post-mismatch".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: None,
+            dcql: Some(json!({
+                "credentials": [{
+                    "id": "cred-1"
+                }]
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let _mismatch_created =
+            create_oidc4vp_request_object(State(state.clone()), Json(mismatch_request.clone()))
+                .await
+                .expect("create mismatch dcql request-object")
+                .0;
+        let mismatch_vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &mismatch_request.client_id,
+            &mismatch_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
+        let mismatched_submission = json!({
+            "id": "submission-dcql-2",
+            "descriptor_map": [{
+                "id": "unexpected-cred",
+                "path": "$.vp_token",
+                "format": "jwt_vp_json"
+            }]
+        });
+        let mismatched_submission_json =
+            serde_json::to_string(&mismatched_submission).expect("serialize mismatched submission");
+        let mismatch_form = serde_urlencoded::to_string([
+            ("state", mismatch_request.state.as_str()),
+            ("vp_token", mismatch_vp_token.as_str()),
+            (
+                "presentation_submission",
+                mismatched_submission_json.as_str(),
+            ),
+        ])
+        .expect("encode mismatched dcql payload");
+        let mismatch_error = handle_oidc4vp_direct_post_response(
+            State(state),
+            form_headers(),
+            Bytes::from(mismatch_form),
+        )
+        .await
+        .expect_err("mismatched dcql descriptor map should be rejected");
+        match mismatch_error {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("not requested by dcql")
+                        || message.contains("missing dcql credential id"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request for dcql descriptor mismatch"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
     async fn oidc4vp_direct_post_form_rejects_invalid_presentation_submission_json() {
         let state = AppState::new(
             "http://127.0.0.1:1".to_string(),
@@ -9405,6 +9765,7 @@ mod tests {
                 "id": "pd-direct-post-form-invalid",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let _created =
@@ -9460,6 +9821,7 @@ mod tests {
                 "id": "pd-json-compat-off",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -9540,6 +9902,7 @@ mod tests {
                 "id": "pd-direct-post-mm",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -9647,6 +10010,7 @@ mod tests {
                 "id": "pd-direct-post-jwt",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -9762,6 +10126,7 @@ mod tests {
                 "id": "pd-direct-post-jwt-form",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =
@@ -11660,6 +12025,7 @@ mod tests {
                 "id": "pd-direct-post-fixture",
                 "input_descriptors": []
             })),
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let created =

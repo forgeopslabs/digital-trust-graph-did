@@ -414,6 +414,25 @@ Treat the flow as successful only when all checks pass:
   - extracted credential `jti` resolves at `/v1/anchors/{jti}`.
   - anchor `owner` equals subject DID used for issuance.
 
+### OIDC4VP DCQL Migration Notes
+
+- During migration, choose exactly one query model per request-object:
+  - `presentationDefinition` (compatibility mode), or
+  - `dcql` (new profile mode)
+- Sending both `presentationDefinition` and `dcql` in the same request is rejected.
+- For `dcql`, request-object payload must include a non-empty `credentials` array with unique `id` values.
+- Wallet `presentation_submission.descriptor_map[*].id` values must exactly match the requested DCQL credential IDs (no missing/extra IDs).
+
+Example `dcql` payload:
+
+```json
+{
+  "credentials": [
+    { "id": "cred-1" }
+  ]
+}
+```
+
 ## Manual API Flow (curl + OpenSSL)
 
 This section shows the same flow manually, including how to generate a DID Ed25519 private key and use it to sign the challenge.

@@ -2603,6 +2603,7 @@ mod tests {
             scope: Some("openid".to_string()),
             audience: Some("wallet-ui".to_string()),
             presentation_definition: None,
+            dcql: None,
             expires_in_seconds: Some(120),
         };
         let create_response = client

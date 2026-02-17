@@ -327,9 +327,9 @@ Wire-format notes:
   - `/did/challenge`, `/did/verify`, and `/token` return HTTP `503` if store access fails
 - OIDC4VP dual-stack:
   - `/.well-known/openid-configuration/oidc4vp` publishes verifier metadata (`response_modes_supported`, `request_object_endpoint`, `request_object_signing_alg_values_supported`).
-  - `/oidc4vp/request-object` generates signed request objects (`oauth-authz-req+jwt`) with nonce/state/session binding.
+  - `/oidc4vp/request-object` generates signed request objects (`oauth-authz-req+jwt`) with nonce/state/session binding and supports either `presentation_definition` or `dcql` query contracts.
   - `/oidc4vp/request-object/validate` verifies signature, expiry, and nonce/state/session binding with replay protection.
-  - `/oidc4vp/response/direct-post` validates `vp_token` + `presentation_submission` semantics, enforces request-object transaction binding, and anchors VP reference/hash via resolver anchor API.
+  - `/oidc4vp/response/direct-post` validates `vp_token` + `presentation_submission` semantics, enforces request-object transaction binding, enforces DCQL descriptor-map mapping when DCQL is used, and anchors VP reference/hash via resolver anchor API.
   - `/oidc4vp/response/direct-post.jwt` validates signed JWT response payload, checks transaction binding, rejects replay/tampered submissions, and enforces anchored reference/hash parity when anchor already exists.
 - OIDC4VCI issuer and offer flow:
   - `/.well-known/openid-credential-issuer` and `/.well-known/openid-configuration/oidc4vci` publish issuer metadata (`credential_endpoint`, `credential_offer_endpoint`, `credential_configurations_supported`).
@@ -410,7 +410,12 @@ Authorization-code credential policy is advertised by metadata fields:
 - `scope` (optional)
 - `audience` (optional)
 - `presentationDefinition` or `presentation_definition` (optional)
+- `dcql` (optional JSON object; must include non-empty `credentials` array with unique non-empty `id` values)
 - `expiresInSeconds` or `expires_in_seconds` (optional; default from `OIDC4VP_REQUEST_OBJECT_TTL_SECONDS`)
+
+OIDC4VP query coexistence policy:
+- `presentation_definition` and `dcql` are mutually exclusive during migration.
+- If both are provided, request-object creation is rejected with deterministic HTTP `400`.
 
 `POST /oidc4vp/request-object` response fields:
 - `requestObject`
@@ -438,6 +443,10 @@ Authorization-code credential policy is advertised by metadata fields:
 - `vpToken` or `vp_token` (compact JWT expected)
 - `presentationSubmission` or `presentation_submission` (JSON object encoded in form payload)
 - `id_token` (optional, passthrough)
+
+When request-object used `dcql`:
+- `presentation_submission.descriptor_map[*].id` must exactly match requested `dcql.credentials[*].id` set.
+- missing or extra descriptor IDs are rejected with deterministic HTTP `400`.
 
 Standard transport (recommended):
 - `Content-Type: application/x-www-form-urlencoded`

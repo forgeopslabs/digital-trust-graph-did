@@ -189,6 +189,8 @@ pub struct Oidc4VpRequestObjectRequest {
     pub audience: Option<String>,
     #[serde(alias = "presentation_definition")]
     pub presentation_definition: Option<Value>,
+    #[serde(default)]
+    pub dcql: Option<Value>,
     #[serde(alias = "expires_in_seconds")]
     pub expires_in_seconds: Option<i64>,
 }
@@ -696,6 +698,11 @@ mod tests {
                 "id": "pd-1",
                 "input_descriptors": []
             },
+            "dcql": {
+                "credentials": [{
+                    "id": "cred-1"
+                }]
+            },
             "expires_in_seconds": 300
         });
 
@@ -716,6 +723,7 @@ mod tests {
         assert_eq!(request.session_id, "session-1");
         assert_eq!(request.expires_in_seconds, Some(300));
         assert!(request.presentation_definition.is_some());
+        assert!(request.dcql.is_some());
     }
 
     #[test]

@@ -212,6 +212,7 @@ export interface Oidc4VpRequestObjectRequest {
   scope?: string;
   audience?: string;
   presentationDefinition?: Record<string, unknown>;
+  dcql?: Record<string, unknown>;
   expiresInSeconds?: number;
 }
 

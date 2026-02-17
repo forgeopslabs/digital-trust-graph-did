@@ -1157,6 +1157,7 @@ mod tests {
                     "id": "pd-1",
                     "input_descriptors": []
                 })),
+                dcql: None,
                 expires_in_seconds: Some(300),
             })
             .await
