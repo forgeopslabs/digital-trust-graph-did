@@ -87,6 +87,7 @@ struct Oidc4VpRequestObjectRecord {
     request_object_id: String,
     transaction_id: String,
     client_id: String,
+    audience: String,
     response_uri: String,
     response_mode: String,
     nonce: String,
@@ -3098,13 +3099,14 @@ async fn create_oidc4vp_request_object(
     let expires_at = now + Duration::seconds(ttl_seconds);
     let request_object_id = Uuid::new_v4().to_string();
     let transaction_id = Uuid::new_v4().to_string();
+    let audience = request
+        .audience
+        .clone()
+        .unwrap_or_else(|| request.client_id.clone());
     let signing_key = state.active_signing_key()?;
     let claims = Oidc4VpRequestObjectClaims {
         iss: state.issuer.clone(),
-        aud: request
-            .audience
-            .clone()
-            .unwrap_or_else(|| request.client_id.clone()),
+        aud: audience.clone(),
         client_id: request.client_id.clone(),
         response_uri: response_uri.clone(),
         redirect_uri: legacy_redirect_uri.clone(),
@@ -3127,6 +3129,7 @@ async fn create_oidc4vp_request_object(
         request_object_id: request_object_id.clone(),
         transaction_id: transaction_id.clone(),
         client_id: request.client_id.clone(),
+        audience,
         response_uri: response_uri.clone(),
         response_mode: request.response_mode.clone(),
         nonce: request.nonce.clone(),
@@ -3436,14 +3439,164 @@ async fn resolve_oidc4vp_record_by_state(
     Ok(matches.remove(0))
 }
 
-fn validate_vp_token_semantics(vp_token: &str) -> Result<(), ApiError> {
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JwtAudienceClaim {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl JwtAudienceClaim {
+    fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::Single(value) => value == expected,
+            Self::Multiple(values) => values.iter().any(|value| value == expected),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Single(value) => value.trim().is_empty(),
+            Self::Multiple(values) => values.is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct Oidc4VpTokenClaims {
+    iss: String,
+    #[serde(default)]
+    sub: Option<String>,
+    aud: JwtAudienceClaim,
+    nonce: String,
+    #[serde(default)]
+    exp: Option<i64>,
+    #[serde(default)]
+    nbf: Option<i64>,
+    #[serde(default)]
+    iat: Option<i64>,
+    vp: serde_json::Value,
+}
+
+async fn verify_oidc4vp_vp_token(
+    state: &AppState,
+    vp_token: &str,
+    expected_nonce: &str,
+    expected_audience: &str,
+) -> Result<(String, String), ApiError> {
     ensure_non_empty("vp_token", vp_token)?;
-    if vp_token.split('.').count() != 3 {
+    ensure_non_empty("expected_nonce", expected_nonce)?;
+    ensure_non_empty("expected_audience", expected_audience)?;
+
+    let parts: Vec<&str> = vp_token.split('.').collect();
+    if parts.len() != 3 {
         return Err(ApiError::BadRequest(
-            "vp_token must be a compact JWT with three segments".to_string(),
+            "vp_token must be a compact JWT".to_string(),
         ));
     }
-    Ok(())
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .map_err(|_| ApiError::BadRequest("vp_token header is invalid base64url".to_string()))?;
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| ApiError::BadRequest("vp_token payload is invalid base64url".to_string()))?;
+    let signature_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| {
+            ApiError::BadRequest("vp_token signature is invalid base64url".to_string())
+        })?;
+
+    let header: JwtDecodedHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| ApiError::BadRequest("vp_token header is invalid JSON".to_string()))?;
+    if header.alg != "EdDSA" {
+        return Err(ApiError::BadRequest(
+            "vp_token must use EdDSA signing".to_string(),
+        ));
+    }
+    ensure_non_empty("vp_token.kid", &header.kid)?;
+
+    let claims: Oidc4VpTokenClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| ApiError::BadRequest("vp_token payload is invalid JSON".to_string()))?;
+    ensure_non_empty("vp_token.iss", &claims.iss)?;
+    if claims.aud.is_empty() {
+        return Err(ApiError::BadRequest(
+            "vp_token audience must not be empty".to_string(),
+        ));
+    }
+    if !claims.aud.contains(expected_audience) {
+        return Err(ApiError::BadRequest(
+            "vp_token audience does not match request object".to_string(),
+        ));
+    }
+    if claims.nonce != expected_nonce {
+        return Err(ApiError::BadRequest(
+            "vp_token nonce does not match request object".to_string(),
+        ));
+    }
+    if let Some(sub) = claims.sub.as_deref()
+        && sub != claims.iss
+    {
+        return Err(ApiError::BadRequest(
+            "vp_token subject does not match issuer".to_string(),
+        ));
+    }
+
+    let now = Utc::now().timestamp();
+    if let Some(exp) = claims.exp
+        && exp < now
+    {
+        return Err(ApiError::BadRequest("vp_token has expired".to_string()));
+    }
+    if let Some(nbf) = claims.nbf
+        && nbf > now + 60
+    {
+        return Err(ApiError::BadRequest(
+            "vp_token is not yet valid".to_string(),
+        ));
+    }
+    if let Some(iat) = claims.iat
+        && iat > now + 60
+    {
+        return Err(ApiError::BadRequest(
+            "vp_token issued-at time is in the future".to_string(),
+        ));
+    }
+
+    let vp_object = claims.vp.as_object().ok_or_else(|| {
+        ApiError::BadRequest("vp_token.vp must be a JSON object".to_string())
+    })?;
+    if let Some(holder) = vp_object.get("holder").and_then(serde_json::Value::as_str)
+        && holder != claims.iss
+    {
+        return Err(ApiError::BadRequest(
+            "vp_token holder does not match issuer".to_string(),
+        ));
+    }
+
+    let Some((signer_did, _)) = header.kid.split_once('#') else {
+        return Err(ApiError::BadRequest(
+            "vp_token kid must be a DID URL with fragment".to_string(),
+        ));
+    };
+    if signer_did != claims.iss {
+        return Err(ApiError::BadRequest(
+            "vp_token kid does not match issuer DID".to_string(),
+        ));
+    }
+
+    let verification_context = resolve_verification_context(state, &claims.iss, &header.kid)
+        .await
+        .map_err(|(error, _)| error)?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| ApiError::BadRequest("vp_token signature length is invalid".to_string()))?;
+    verification_context
+        .verifying_key
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| ApiError::BadRequest("vp_token signature verification failed".to_string()))?;
+
+    Ok((claims.iss, header.kid))
 }
 
 fn validate_presentation_submission_semantics(
@@ -3495,7 +3648,6 @@ async fn process_oidc4vp_submission(
         binding.response_uri,
         binding.redirect_uri,
     )?;
-    validate_vp_token_semantics(binding.vp_token)?;
     validate_presentation_submission_semantics(binding.presentation_submission)?;
 
     let now = Utc::now();
@@ -3529,7 +3681,26 @@ async fn process_oidc4vp_submission(
             "oidc4vp response binding does not match request_object".to_string(),
         ));
     }
+    let expected_audience = record.audience.clone();
     drop(records);
+
+    let (holder_did, verification_method_id) = verify_oidc4vp_vp_token(
+        state,
+        binding.vp_token,
+        binding.nonce,
+        &expected_audience,
+    )
+    .await?;
+    info!(
+        event = "oidc4vp_vp_token_verification",
+        result = "accepted",
+        request_object_id = %binding.request_object_id,
+        transaction_id = %binding.transaction_id,
+        holder_did = %holder_did,
+        verification_method_id = %verification_method_id,
+        audience = %expected_audience,
+        "oidc4vp vp_token cryptographic verification succeeded"
+    );
 
     let replay_key = format!(
         "{}:{}:{}",
@@ -7667,6 +7838,14 @@ mod tests {
                 .await
                 .expect("create request-object")
                 .0;
+        let vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
 
         let direct_post_request = Oidc4VpDirectPostResponseRequest {
             request_object_id: created.request_object_id.clone(),
@@ -7677,7 +7856,7 @@ mod tests {
             state: create_request.state.clone(),
             session_id: create_request.session_id.clone(),
             transaction_id: created.transaction_id.clone(),
-            vp_token: "a.b.c".to_string(),
+            vp_token,
             presentation_submission: json!({
                 "id": "submission-1",
                 "descriptor_map": [{
@@ -7720,6 +7899,270 @@ mod tests {
                 );
             }
             _ => panic!("expected conflict for replayed direct_post"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn security_oidc4vp_rejects_tampered_vp_token_signature() {
+        let did = "did:dtg:dev:oidc4vp-tampered-signature";
+        let (
+            state,
+            create_request,
+            created,
+            verification_method_id,
+            resolver_signing_key,
+            resolver_handle,
+        ) = setup_oidc4vp_direct_post_fixture(
+            did,
+            [41u8; 32],
+            "nonce-dp-tampered",
+            "state-dp-tampered",
+            "session-dp-tampered",
+        )
+        .await;
+        let mut vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
+        let replacement = if vp_token.ends_with('A') { 'B' } else { 'A' };
+        vp_token.pop();
+        vp_token.push(replacement);
+
+        let error = handle_oidc4vp_direct_post_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostResponseRequest {
+                    request_object_id: created.request_object_id,
+                    client_id: create_request.client_id,
+                    response_uri: create_request.response_uri,
+                    redirect_uri: create_request.redirect_uri,
+                    nonce: create_request.nonce,
+                    state: create_request.state,
+                    session_id: create_request.session_id,
+                    transaction_id: created.transaction_id,
+                    vp_token,
+                    presentation_submission: json!({
+                        "id": "submission-tampered",
+                        "descriptor_map": [{
+                            "id": "input-1",
+                            "path": "$.vp_token",
+                            "format": "jwt_vp_json"
+                        }]
+                    }),
+                })
+                .expect("serialize tampered vp token request"),
+            ),
+        )
+        .await
+        .expect_err("tampered vp_token must be rejected");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("signature"), "{message}");
+            }
+            _ => panic!("expected bad request for tampered vp_token"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn security_oidc4vp_rejects_wrong_vp_signing_key() {
+        let did = "did:dtg:dev:oidc4vp-wrong-key";
+        let (
+            state,
+            create_request,
+            created,
+            verification_method_id,
+            _resolver_signing_key,
+            resolver_handle,
+        ) = setup_oidc4vp_direct_post_fixture(
+            did,
+            [42u8; 32],
+            "nonce-dp-wrong-key",
+            "state-dp-wrong-key",
+            "session-dp-wrong-key",
+        )
+        .await;
+        let attacker_signing_key = SigningKey::from_bytes(&[99u8; 32]);
+        let vp_token = sign_test_vp_token(
+            &attacker_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
+
+        let error = handle_oidc4vp_direct_post_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostResponseRequest {
+                    request_object_id: created.request_object_id,
+                    client_id: create_request.client_id,
+                    response_uri: create_request.response_uri,
+                    redirect_uri: create_request.redirect_uri,
+                    nonce: create_request.nonce,
+                    state: create_request.state,
+                    session_id: create_request.session_id,
+                    transaction_id: created.transaction_id,
+                    vp_token,
+                    presentation_submission: json!({
+                        "id": "submission-wrong-key",
+                        "descriptor_map": [{
+                            "id": "input-1",
+                            "path": "$.vp_token",
+                            "format": "jwt_vp_json"
+                        }]
+                    }),
+                })
+                .expect("serialize wrong-key vp token request"),
+            ),
+        )
+        .await
+        .expect_err("vp_token signed by wrong key must be rejected");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("signature verification failed"), "{message}");
+            }
+            _ => panic!("expected bad request for wrong vp signing key"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn security_oidc4vp_rejects_wrong_vp_audience() {
+        let did = "did:dtg:dev:oidc4vp-wrong-audience";
+        let (
+            state,
+            create_request,
+            created,
+            verification_method_id,
+            resolver_signing_key,
+            resolver_handle,
+        ) = setup_oidc4vp_direct_post_fixture(
+            did,
+            [43u8; 32],
+            "nonce-dp-wrong-aud",
+            "state-dp-wrong-aud",
+            "session-dp-wrong-aud",
+        )
+        .await;
+        let vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            "untrusted-rp",
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
+
+        let error = handle_oidc4vp_direct_post_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostResponseRequest {
+                    request_object_id: created.request_object_id,
+                    client_id: create_request.client_id,
+                    response_uri: create_request.response_uri,
+                    redirect_uri: create_request.redirect_uri,
+                    nonce: create_request.nonce,
+                    state: create_request.state,
+                    session_id: create_request.session_id,
+                    transaction_id: created.transaction_id,
+                    vp_token,
+                    presentation_submission: json!({
+                        "id": "submission-wrong-audience",
+                        "descriptor_map": [{
+                            "id": "input-1",
+                            "path": "$.vp_token",
+                            "format": "jwt_vp_json"
+                        }]
+                    }),
+                })
+                .expect("serialize wrong-audience vp token request"),
+            ),
+        )
+        .await
+        .expect_err("vp_token with wrong audience must be rejected");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("audience"), "{message}");
+            }
+            _ => panic!("expected bad request for wrong vp audience"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn security_oidc4vp_rejects_stale_vp_token() {
+        let did = "did:dtg:dev:oidc4vp-stale-proof";
+        let (
+            state,
+            create_request,
+            created,
+            verification_method_id,
+            resolver_signing_key,
+            resolver_handle,
+        ) = setup_oidc4vp_direct_post_fixture(
+            did,
+            [44u8; 32],
+            "nonce-dp-stale",
+            "state-dp-stale",
+            "session-dp-stale",
+        )
+        .await;
+        let vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() - Duration::seconds(1)).timestamp(),
+        );
+
+        let error = handle_oidc4vp_direct_post_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostResponseRequest {
+                    request_object_id: created.request_object_id,
+                    client_id: create_request.client_id,
+                    response_uri: create_request.response_uri,
+                    redirect_uri: create_request.redirect_uri,
+                    nonce: create_request.nonce,
+                    state: create_request.state,
+                    session_id: create_request.session_id,
+                    transaction_id: created.transaction_id,
+                    vp_token,
+                    presentation_submission: json!({
+                        "id": "submission-stale",
+                        "descriptor_map": [{
+                            "id": "input-1",
+                            "path": "$.vp_token",
+                            "format": "jwt_vp_json"
+                        }]
+                    }),
+                })
+                .expect("serialize stale vp token request"),
+            ),
+        )
+        .await
+        .expect_err("stale vp_token must be rejected");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("expired"), "{message}");
+            }
+            _ => panic!("expected bad request for stale vp token"),
         }
 
         resolver_handle.abort();
@@ -7769,6 +8212,14 @@ mod tests {
                 .await
                 .expect("create request-object")
                 .0;
+        let vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
         let presentation_submission = json!({
             "id": "submission-form",
             "descriptor_map": [{
@@ -7781,7 +8232,7 @@ mod tests {
             serde_json::to_string(&presentation_submission).expect("serialize submission");
         let form_payload = serde_urlencoded::to_string([
             ("state", create_request.state.as_str()),
-            ("vp_token", "a.b.c"),
+            ("vp_token", vp_token.as_str()),
             ("presentation_submission", presentation_submission_json.as_str()),
         ])
         .expect("encode form direct_post payload");
@@ -7987,7 +8438,14 @@ mod tests {
             state: create_request.state,
             session_id: create_request.session_id,
             transaction_id: created.transaction_id,
-            vp_token: "a.b.c".to_string(),
+            vp_token: sign_test_vp_token(
+                &resolver_signing_key,
+                &verification_method_id,
+                did,
+                "wallet-ui",
+                "nonce-dp-mm",
+                (Utc::now() + Duration::seconds(120)).timestamp(),
+            ),
             presentation_submission: json!({
                 "id": "submission-mm",
                 "descriptor_map": [{
@@ -8061,6 +8519,14 @@ mod tests {
                 .await
                 .expect("create request-object")
                 .0;
+        let vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
         let signing_key = state.active_signing_key().expect("active signing key");
         let jwt_claims = Oidc4VpDirectPostJwtClaims {
             request_object_id: Some(created.request_object_id.clone()),
@@ -8071,7 +8537,7 @@ mod tests {
             state: Some(create_request.state.clone()),
             session_id: Some(create_request.session_id.clone()),
             transaction_id: Some(created.transaction_id.clone()),
-            vp_token: "a.b.c".to_string(),
+            vp_token,
             presentation_submission: json!({
                 "id": "submission-jwt-1",
                 "descriptor_map": [{
@@ -8168,6 +8634,14 @@ mod tests {
                 .await
                 .expect("create request-object")
                 .0;
+        let vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
         let signing_key = state.active_signing_key().expect("active signing key");
         let jwt_claims = Oidc4VpDirectPostJwtClaims {
             request_object_id: None,
@@ -8178,7 +8652,7 @@ mod tests {
             state: Some(create_request.state.clone()),
             session_id: None,
             transaction_id: None,
-            vp_token: "a.b.c".to_string(),
+            vp_token,
             presentation_submission: json!({
                 "id": "submission-jwt-form",
                 "descriptor_map": [{
@@ -9321,6 +9795,101 @@ mod tests {
         let signature_segment =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes());
         format!("{signing_input}.{signature_segment}")
+    }
+
+    fn sign_test_vp_token(
+        signing_key: &SigningKey,
+        verification_method_id: &str,
+        holder_did: &str,
+        audience: &str,
+        nonce: &str,
+        exp: i64,
+    ) -> String {
+        let now = Utc::now().timestamp();
+        sign_compact_jwt_with_did_key(
+            signing_key,
+            verification_method_id,
+            "vp+jwt",
+            json!({
+                "iss": holder_did,
+                "sub": holder_did,
+                "aud": audience,
+                "nonce": nonce,
+                "iat": now,
+                "exp": exp,
+                "vp": {
+                    "@context": ["https://www.w3.org/2018/credentials/v1"],
+                    "type": ["VerifiablePresentation"],
+                    "holder": holder_did,
+                    "verifiableCredential": []
+                }
+            }),
+        )
+    }
+
+    async fn setup_oidc4vp_direct_post_fixture(
+        did: &str,
+        resolver_signing_seed: [u8; 32],
+        nonce: &str,
+        state_value: &str,
+        session_id: &str,
+    ) -> (
+        AppState,
+        Oidc4VpRequestObjectRequest,
+        Oidc4VpRequestObjectResponse,
+        String,
+        SigningKey,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&resolver_signing_seed);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: nonce.to_string(),
+            state: state_value.to_string(),
+            session_id: session_id.to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-direct-post-fixture",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object fixture")
+                .0;
+        (
+            state,
+            create_request,
+            created,
+            verification_method_id,
+            resolver_signing_key,
+            resolver_handle,
+        )
     }
 
     async fn spawn_resolver_stub(
