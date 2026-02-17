@@ -14,6 +14,7 @@ export async function runOidc4vpVerifierFlow(params: {
 
   const requestObject = await sdk.oidc4vpCreateRequestObject({
     clientId: params.clientId,
+    responseUri: params.redirectUri,
     redirectUri: params.redirectUri,
     responseMode,
     nonce,
@@ -32,6 +33,7 @@ export async function runOidc4vpVerifierFlow(params: {
     requestObject: requestObject.requestObject,
     requestObjectId: requestObject.requestObjectId,
     clientId: params.clientId,
+    responseUri: params.redirectUri,
     redirectUri: params.redirectUri,
     nonce,
     state,
@@ -42,6 +44,7 @@ export async function runOidc4vpVerifierFlow(params: {
   const directPost = await sdk.oidc4vpSubmitDirectPost({
     requestObjectId: requestObject.requestObjectId,
     clientId: params.clientId,
+    responseUri: params.redirectUri,
     redirectUri: params.redirectUri,
     nonce,
     state,

@@ -2529,7 +2529,8 @@ mod tests {
 
         let create_payload = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
             response_mode: "direct_post".to_string(),
             nonce: "nonce-1".to_string(),
             state: "state-1".to_string(),
@@ -2553,7 +2554,8 @@ mod tests {
             request_object: "stub-request-object".to_string(),
             request_object_id: "req-1".to_string(),
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
             nonce: "nonce-1".to_string(),
             state: "state-1".to_string(),
             session_id: "session-1".to_string(),
@@ -2573,7 +2575,8 @@ mod tests {
         let direct_post_payload = Oidc4VpDirectPostResponseRequest {
             request_object_id: "req-1".to_string(),
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
             nonce: "nonce-1".to_string(),
             state: "state-1".to_string(),
             session_id: "session-1".to_string(),

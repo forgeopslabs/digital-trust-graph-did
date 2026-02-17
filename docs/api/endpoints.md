@@ -375,7 +375,8 @@ Finality-gated OIDC behavior:
 
 `POST /oidc4vp/request-object` request fields:
 - `clientId` or `client_id`
-- `redirectUri` or `redirect_uri`
+- `responseUri` or `response_uri`
+- `redirectUri` or `redirect_uri` (optional legacy fallback; must match `responseUri` when both are sent)
 - `responseMode` or `response_mode` (`direct_post` or `direct_post.jwt`)
 - `nonce`
 - `state`
@@ -390,6 +391,7 @@ Finality-gated OIDC behavior:
 - `requestUri`
 - `requestObjectId`
 - `transactionId`
+- `responseUri`
 - `expiresAt`
 - `nonce`
 - `state`
@@ -399,7 +401,8 @@ Finality-gated OIDC behavior:
 - `requestObject` or `request_object`
 - `requestObjectId` or `request_object_id`
 - `clientId` or `client_id`
-- `redirectUri` or `redirect_uri`
+- `responseUri` or `response_uri`
+- `redirectUri` or `redirect_uri` (optional legacy fallback; must match `responseUri` when both are sent)
 - `nonce`
 - `state`
 - `sessionId` or `session_id`
@@ -407,7 +410,8 @@ Finality-gated OIDC behavior:
 `POST /oidc4vp/response/direct-post` request fields:
 - `requestObjectId` or `request_object_id`
 - `clientId` or `client_id`
-- `redirectUri` or `redirect_uri`
+- `responseUri` or `response_uri`
+- `redirectUri` or `redirect_uri` (optional legacy fallback; must match `responseUri` when both are sent)
 - `nonce`
 - `state`
 - `sessionId` or `session_id`
@@ -417,6 +421,10 @@ Finality-gated OIDC behavior:
 
 `POST /oidc4vp/response/direct-post.jwt` request fields:
 - `responseJwt` or `response_jwt` (signed JWT that embeds `vp_token`, `presentation_submission`, request-object identifiers, and transaction binding fields)
+
+OIDC4VP legacy fallback toggle:
+- `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true` (default): allows `redirectUri`-only requests during migration.
+- `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=false`: enforces `responseUri` and rejects redirect-only payloads.
 
 `POST /oidc4vci/credential-offers` request fields:
 - `credentialConfigurationId` or `credential_configuration_id` (must be in issuer metadata `credential_configurations_supported`)

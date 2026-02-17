@@ -28,7 +28,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let request_object = client
         .oidc4vp_create_request_object(&Oidc4VpRequestObjectRequest {
             client_id: client_id.clone(),
-            redirect_uri: redirect_uri.clone(),
+            response_uri: Some(redirect_uri.clone()),
+            redirect_uri: None,
             response_mode: "direct_post".to_string(),
             nonce: "example-nonce".to_string(),
             state: "example-state".to_string(),
@@ -55,7 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             request_object: request_object.request_object.clone(),
             request_object_id: request_object.request_object_id.clone(),
             client_id: client_id.clone(),
-            redirect_uri: redirect_uri.clone(),
+            response_uri: Some(redirect_uri.clone()),
+            redirect_uri: None,
             nonce: request_object.nonce.clone(),
             state: request_object.state.clone(),
             session_id: request_object.session_id.clone(),
@@ -67,7 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .oidc4vp_submit_direct_post(&Oidc4VpDirectPostResponseRequest {
             request_object_id: request_object.request_object_id.clone(),
             client_id: client_id.clone(),
-            redirect_uri: redirect_uri.clone(),
+            response_uri: Some(redirect_uri.clone()),
+            redirect_uri: None,
             nonce: request_object.nonce.clone(),
             state: request_object.state.clone(),
             session_id: request_object.session_id.clone(),

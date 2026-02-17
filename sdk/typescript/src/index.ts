@@ -201,7 +201,8 @@ export type Oidc4VciMetadata = Record<string, unknown>;
 
 export interface Oidc4VpRequestObjectRequest {
   clientId: string;
-  redirectUri: string;
+  responseUri: string;
+  redirectUri?: string;
   responseMode: "direct_post" | "direct_post.jwt";
   nonce: string;
   state: string;
@@ -217,6 +218,7 @@ export interface Oidc4VpRequestObjectResponse {
   requestUri: string;
   requestObjectId: string;
   transactionId: string;
+  responseUri: string;
   expiresAt: string;
   nonce: string;
   state: string;
@@ -227,7 +229,8 @@ export interface Oidc4VpValidateRequestObjectRequest {
   requestObject: string;
   requestObjectId: string;
   clientId: string;
-  redirectUri: string;
+  responseUri: string;
+  redirectUri?: string;
   nonce: string;
   state: string;
   sessionId: string;
@@ -242,7 +245,8 @@ export interface Oidc4VpValidateRequestObjectResponse {
 export interface Oidc4VpDirectPostResponseRequest {
   requestObjectId: string;
   clientId: string;
-  redirectUri: string;
+  responseUri: string;
+  redirectUri?: string;
   nonce: string;
   state: string;
   sessionId: string;

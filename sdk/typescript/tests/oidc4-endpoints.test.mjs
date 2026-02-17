@@ -68,6 +68,7 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
             requestUri: "urn:request:oidc4vp:req-1",
             requestObjectId: "req-1",
             transactionId: "tx-1",
+            responseUri: "http://localhost:3000/callback",
             expiresAt: "2026-02-16T00:05:00Z",
             nonce: "nonce-1",
             state: "state-1",
@@ -200,6 +201,7 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
 
   const requestObject = await sdk.oidc4vpCreateRequestObject({
     clientId: "wallet-ui",
+    responseUri: "http://localhost:3000/callback",
     redirectUri: "http://localhost:3000/callback",
     responseMode: "direct_post",
     nonce: "nonce-1",
@@ -212,6 +214,7 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
     requestObject: requestObject.requestObject,
     requestObjectId: requestObject.requestObjectId,
     clientId: "wallet-ui",
+    responseUri: "http://localhost:3000/callback",
     redirectUri: "http://localhost:3000/callback",
     nonce: "nonce-1",
     state: "state-1",
@@ -222,6 +225,7 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
   const directPost = await sdk.oidc4vpSubmitDirectPost({
     requestObjectId: requestObject.requestObjectId,
     clientId: "wallet-ui",
+    responseUri: "http://localhost:3000/callback",
     redirectUri: "http://localhost:3000/callback",
     nonce: "nonce-1",
     state: "state-1",

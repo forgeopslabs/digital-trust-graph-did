@@ -78,4 +78,7 @@ PROOF_JWT='<wallet-proof-jwt>' cargo run -p did-sdk-rust --example oidc4vp_oidc4
 - During migration, keep RP integrations on DID-auth if needed, while onboarding wallets/RPs to OIDC4VP + OIDC4VCI with:
   - `oidc4vp_*` methods for verifier interactions.
   - `oidc4vci_*` methods for issuer/credential interactions.
+- OIDC4VP request/validation/direct-post payloads now use `responseUri` as the primary URI binding.
+  - Optional legacy `redirectUri` fallback remains available while `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true`.
+  - Set `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=false` in the OIDC bridge to enforce strict `responseUri`-only submissions.
 - If you use OIDC4VCI credential issuance, pass the wallet access token from `/v1/auth/token` into `oidc4vci_issue_credential`.

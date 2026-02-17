@@ -87,7 +87,7 @@ struct Oidc4VpRequestObjectRecord {
     request_object_id: String,
     transaction_id: String,
     client_id: String,
-    redirect_uri: String,
+    response_uri: String,
     response_mode: String,
     nonce: String,
     state: String,
@@ -149,6 +149,7 @@ struct AppRuntimeConfig {
     challenge_ttl_seconds: i64,
     auth_code_ttl_seconds: i64,
     oidc4vp_request_object_ttl_seconds: i64,
+    oidc4vp_legacy_redirect_uri_compat: bool,
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     rate_limit_window_seconds: i64,
@@ -188,6 +189,10 @@ impl AppRuntimeConfig {
                 DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 30,
                 MAX_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+            ),
+            oidc4vp_legacy_redirect_uri_compat: parse_env_bool(
+                "OIDC4VP_LEGACY_REDIRECT_URI_COMPAT",
+                true,
             ),
             oidc4vci_offer_ttl_seconds: parse_env_i64_in_range(
                 "OIDC4VCI_OFFER_TTL_SECONDS",
@@ -284,6 +289,7 @@ struct AppState {
     challenge_ttl_seconds: i64,
     auth_code_ttl_seconds: i64,
     oidc4vp_request_object_ttl_seconds: i64,
+    oidc4vp_legacy_redirect_uri_compat: bool,
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     auth_state_cleanup_interval_seconds: i64,
@@ -1383,6 +1389,7 @@ impl AppState {
                 challenge_ttl_seconds,
                 auth_code_ttl_seconds,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                oidc4vp_legacy_redirect_uri_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 rate_limit_window_seconds: rate_limit_window_seconds.max(1),
@@ -1431,6 +1438,7 @@ impl AppState {
             challenge_ttl_seconds: config.challenge_ttl_seconds,
             auth_code_ttl_seconds: config.auth_code_ttl_seconds,
             oidc4vp_request_object_ttl_seconds: config.oidc4vp_request_object_ttl_seconds,
+            oidc4vp_legacy_redirect_uri_compat: config.oidc4vp_legacy_redirect_uri_compat,
             oidc4vci_offer_ttl_seconds: config.oidc4vci_offer_ttl_seconds,
             oidc4vci_c_nonce_ttl_seconds: config.oidc4vci_c_nonce_ttl_seconds,
             auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
@@ -1897,6 +1905,7 @@ async fn main() {
         challenge_ttl_seconds = config.challenge_ttl_seconds,
         auth_code_ttl_seconds = config.auth_code_ttl_seconds,
         oidc4vp_request_object_ttl_seconds = config.oidc4vp_request_object_ttl_seconds,
+        oidc4vp_legacy_redirect_uri_compat = config.oidc4vp_legacy_redirect_uri_compat,
         oidc4vci_offer_ttl_seconds = config.oidc4vci_offer_ttl_seconds,
         oidc4vci_c_nonce_ttl_seconds = config.oidc4vci_c_nonce_ttl_seconds,
         rate_limit_window_seconds = config.rate_limit_window_seconds,
@@ -2029,6 +2038,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "challengeTtlSeconds": state.challenge_ttl_seconds,
         "authCodeTtlSeconds": state.auth_code_ttl_seconds,
         "oidc4vpRequestObjectTtlSeconds": state.oidc4vp_request_object_ttl_seconds,
+        "oidc4vpLegacyRedirectUriCompat": state.oidc4vp_legacy_redirect_uri_compat,
         "oidc4vciOfferTtlSeconds": state.oidc4vci_offer_ttl_seconds,
         "oidc4vciCNonceTtlSeconds": state.oidc4vci_c_nonce_ttl_seconds,
         "oidc4vciSupportedCredentialConfigurations": oidc4vci_supported_credentials,
@@ -2852,7 +2862,9 @@ struct Oidc4VpRequestObjectClaims {
     iss: String,
     aud: String,
     client_id: String,
-    redirect_uri: String,
+    response_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect_uri: Option<String>,
     response_type: String,
     response_mode: String,
     nonce: String,
@@ -2951,6 +2963,47 @@ fn verify_pkce_s256(code_challenge: &str, code_verifier: &str) -> bool {
     derived == code_challenge
 }
 
+fn normalize_optional_uri(
+    field_name: &str,
+    value: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest(format!("{field_name} must not be empty")));
+    }
+    validate_redirect_uri(trimmed)?;
+    Ok(Some(trimmed.to_string()))
+}
+
+fn resolve_oidc4vp_response_uri_binding(
+    legacy_redirect_uri_compat: bool,
+    response_uri: Option<&str>,
+    redirect_uri: Option<&str>,
+) -> Result<(String, Option<String>), ApiError> {
+    let normalized_response_uri = normalize_optional_uri("response_uri", response_uri)?;
+    let normalized_redirect_uri = normalize_optional_uri("redirect_uri", redirect_uri)?;
+
+    match (&normalized_response_uri, &normalized_redirect_uri) {
+        (Some(response_uri), Some(redirect_uri)) if response_uri != redirect_uri => {
+            Err(ApiError::BadRequest(
+                "response_uri and redirect_uri must match when both are provided".to_string(),
+            ))
+        }
+        (Some(response_uri), _) => Ok((response_uri.clone(), normalized_redirect_uri)),
+        (None, Some(redirect_uri)) if legacy_redirect_uri_compat => {
+            Ok((redirect_uri.clone(), Some(redirect_uri.clone())))
+        }
+        (None, Some(_)) => Err(ApiError::BadRequest(
+            "response_uri is required when legacy redirect_uri compatibility is disabled"
+                .to_string(),
+        )),
+        (None, None) => Err(ApiError::BadRequest("response_uri is required".to_string())),
+    }
+}
+
 fn decode_and_verify_jwt(state: &AppState, token: &str) -> Result<serde_json::Value, ApiError> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -3011,11 +3064,14 @@ async fn create_oidc4vp_request_object(
     state.maybe_cleanup_expired_auth_state().await?;
 
     ensure_non_empty("client_id", &request.client_id)?;
-    ensure_non_empty("redirect_uri", &request.redirect_uri)?;
     ensure_non_empty("nonce", &request.nonce)?;
     ensure_non_empty("state", &request.state)?;
     ensure_non_empty("session_id", &request.session_id)?;
-    validate_redirect_uri(&request.redirect_uri)?;
+    let (response_uri, legacy_redirect_uri) = resolve_oidc4vp_response_uri_binding(
+        state.oidc4vp_legacy_redirect_uri_compat,
+        request.response_uri.as_deref(),
+        request.redirect_uri.as_deref(),
+    )?;
     validate_oidc4vp_response_mode(&request.response_mode)?;
 
     let ttl_seconds = request
@@ -3040,7 +3096,8 @@ async fn create_oidc4vp_request_object(
             .clone()
             .unwrap_or_else(|| request.client_id.clone()),
         client_id: request.client_id.clone(),
-        redirect_uri: request.redirect_uri.clone(),
+        response_uri: response_uri.clone(),
+        redirect_uri: legacy_redirect_uri.clone(),
         response_type: "vp_token".to_string(),
         response_mode: request.response_mode.clone(),
         nonce: request.nonce.clone(),
@@ -3060,7 +3117,7 @@ async fn create_oidc4vp_request_object(
         request_object_id: request_object_id.clone(),
         transaction_id: transaction_id.clone(),
         client_id: request.client_id.clone(),
-        redirect_uri: request.redirect_uri.clone(),
+        response_uri: response_uri.clone(),
         response_mode: request.response_mode.clone(),
         nonce: request.nonce.clone(),
         state: request.state.clone(),
@@ -3079,6 +3136,7 @@ async fn create_oidc4vp_request_object(
         request_uri,
         request_object_id,
         transaction_id,
+        response_uri,
         expires_at,
         nonce: request.nonce,
         state: request.state,
@@ -3095,11 +3153,14 @@ async fn validate_oidc4vp_request_object(
     ensure_non_empty("request_object_id", &request.request_object_id)?;
     ensure_non_empty("request_object", &request.request_object)?;
     ensure_non_empty("client_id", &request.client_id)?;
-    ensure_non_empty("redirect_uri", &request.redirect_uri)?;
     ensure_non_empty("nonce", &request.nonce)?;
     ensure_non_empty("state", &request.state)?;
     ensure_non_empty("session_id", &request.session_id)?;
-    validate_redirect_uri(&request.redirect_uri)?;
+    let (response_uri, _) = resolve_oidc4vp_response_uri_binding(
+        state.oidc4vp_legacy_redirect_uri_compat,
+        request.response_uri.as_deref(),
+        request.redirect_uri.as_deref(),
+    )?;
 
     let claims_value = decode_and_verify_jwt(&state, &request.request_object)?;
     let claims: Oidc4VpRequestObjectClaims = serde_json::from_value(claims_value.clone())
@@ -3126,9 +3187,9 @@ async fn validate_oidc4vp_request_object(
             "client_id binding does not match request_object".to_string(),
         ));
     }
-    if claims.redirect_uri != request.redirect_uri {
+    if claims.response_uri != response_uri {
         return Err(ApiError::BadRequest(
-            "redirect_uri binding does not match request_object".to_string(),
+            "response_uri binding does not match request_object".to_string(),
         ));
     }
     if claims.nonce != request.nonce {
@@ -3162,7 +3223,7 @@ async fn validate_oidc4vp_request_object(
         ));
     }
     if record.client_id != request.client_id
-        || record.redirect_uri != request.redirect_uri
+        || record.response_uri != response_uri
         || record.response_mode != claims.response_mode
         || record.nonce != request.nonce
         || record.state != request.state
@@ -3187,7 +3248,9 @@ async fn validate_oidc4vp_request_object(
 struct Oidc4VpDirectPostJwtClaims {
     request_object_id: String,
     client_id: String,
-    redirect_uri: String,
+    response_uri: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
     nonce: String,
     state: String,
     session_id: String,
@@ -3248,12 +3311,15 @@ async fn process_oidc4vp_submission(
 ) -> Result<Oidc4VpPresentationResponse, ApiError> {
     ensure_non_empty("request_object_id", binding.request_object_id)?;
     ensure_non_empty("client_id", binding.client_id)?;
-    ensure_non_empty("redirect_uri", binding.redirect_uri)?;
     ensure_non_empty("nonce", binding.nonce)?;
     ensure_non_empty("state", binding.state_value)?;
     ensure_non_empty("session_id", binding.session_id)?;
     ensure_non_empty("transaction_id", binding.transaction_id)?;
-    validate_redirect_uri(binding.redirect_uri)?;
+    let (response_uri, _) = resolve_oidc4vp_response_uri_binding(
+        state.oidc4vp_legacy_redirect_uri_compat,
+        binding.response_uri,
+        binding.redirect_uri,
+    )?;
     validate_vp_token_semantics(binding.vp_token)?;
     validate_presentation_submission_semantics(binding.presentation_submission)?;
 
@@ -3278,7 +3344,7 @@ async fn process_oidc4vp_submission(
         ));
     }
     if record.client_id != binding.client_id
-        || record.redirect_uri != binding.redirect_uri
+        || record.response_uri != response_uri
         || record.nonce != binding.nonce
         || record.state != binding.state_value
         || record.session_id != binding.session_id
@@ -3376,7 +3442,8 @@ async fn process_oidc4vp_submission(
 struct Oidc4VpSubmissionBinding<'a> {
     request_object_id: &'a str,
     client_id: &'a str,
-    redirect_uri: &'a str,
+    response_uri: Option<&'a str>,
+    redirect_uri: Option<&'a str>,
     nonce: &'a str,
     state_value: &'a str,
     session_id: &'a str,
@@ -3393,7 +3460,8 @@ async fn handle_oidc4vp_direct_post_response(
     let binding = Oidc4VpSubmissionBinding {
         request_object_id: &request.request_object_id,
         client_id: &request.client_id,
-        redirect_uri: &request.redirect_uri,
+        response_uri: request.response_uri.as_deref(),
+        redirect_uri: request.redirect_uri.as_deref(),
         nonce: &request.nonce,
         state_value: &request.state,
         session_id: &request.session_id,
@@ -3492,7 +3560,8 @@ async fn handle_oidc4vp_direct_post_jwt_response(
     let binding = Oidc4VpSubmissionBinding {
         request_object_id: &claims.request_object_id,
         client_id: &claims.client_id,
-        redirect_uri: &claims.redirect_uri,
+        response_uri: claims.response_uri.as_deref(),
+        redirect_uri: claims.redirect_uri.as_deref(),
         nonce: &claims.nonce,
         state_value: &claims.state,
         session_id: &claims.session_id,
@@ -4968,6 +5037,17 @@ fn parse_optional_timestamp_env(key: &str) -> Option<chrono::DateTime<Utc>> {
     let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
         .unwrap_or_else(|_| panic!("{key} must be unix seconds or RFC3339"));
     Some(parsed.with_timezone(&Utc))
+}
+
+fn parse_env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(raw_value) => match raw_value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => panic!("{key} must be a valid boolean (true/false)"),
+        },
+        Err(_) => default,
+    }
 }
 
 fn parse_env_i64_in_range(key: &str, default: i64, min: i64, max: i64) -> i64 {
@@ -6536,7 +6616,8 @@ mod tests {
         let client = Client::new();
         let payload = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: Some("http://localhost:3000/callback".to_string()),
             response_mode: "direct_post".to_string(),
             nonce: "nonce-rl".to_string(),
             state: "state-rl".to_string(),
@@ -6585,7 +6666,8 @@ mod tests {
         );
         let create_request = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: Some("http://localhost:3000/callback".to_string()),
             response_mode: "direct_post".to_string(),
             nonce: "nonce-sub".to_string(),
             state: "state-sub".to_string(),
@@ -6609,6 +6691,7 @@ mod tests {
             Json(Oidc4VpDirectPostResponseRequest {
                 request_object_id: created.request_object_id,
                 client_id: "attacker-ui".to_string(),
+                response_uri: create_request.response_uri,
                 redirect_uri: create_request.redirect_uri,
                 nonce: create_request.nonce,
                 state: create_request.state,
@@ -6770,6 +6853,7 @@ mod tests {
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                oidc4vp_legacy_redirect_uri_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
@@ -6969,7 +7053,8 @@ mod tests {
 
         let create_request = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
             response_mode: "direct_post".to_string(),
             nonce: "nonce-oidc4vp".to_string(),
             state: "state-oidc4vp".to_string(),
@@ -7001,6 +7086,7 @@ mod tests {
             request_object: created.request_object.clone(),
             request_object_id: created.request_object_id.clone(),
             client_id: create_request.client_id.clone(),
+            response_uri: create_request.response_uri.clone(),
             redirect_uri: create_request.redirect_uri.clone(),
             nonce: create_request.nonce.clone(),
             state: create_request.state.clone(),
@@ -7041,7 +7127,8 @@ mod tests {
         );
         let create_request = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: Some("http://localhost:3000/callback".to_string()),
             response_mode: "direct_post.jwt".to_string(),
             nonce: "nonce-oidc4vp".to_string(),
             state: "state-oidc4vp".to_string(),
@@ -7063,6 +7150,7 @@ mod tests {
             request_object: tampered_request_object,
             request_object_id: created.request_object_id.clone(),
             client_id: create_request.client_id.clone(),
+            response_uri: create_request.response_uri.clone(),
             redirect_uri: create_request.redirect_uri.clone(),
             nonce: create_request.nonce.clone(),
             state: create_request.state.clone(),
@@ -7087,6 +7175,7 @@ mod tests {
             request_object: created.request_object,
             request_object_id: created.request_object_id,
             client_id: create_request.client_id,
+            response_uri: create_request.response_uri,
             redirect_uri: create_request.redirect_uri,
             nonce: "wrong-nonce".to_string(),
             state: create_request.state,
@@ -7101,6 +7190,116 @@ mod tests {
                 assert!(message.contains("nonce binding"), "{message}");
             }
             _ => panic!("expected bad request for binding mismatch"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_request_object_rejects_response_uri_binding_mismatch() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-response-uri".to_string(),
+            state: "state-response-uri".to_string(),
+            session_id: "session-response-uri".to_string(),
+            scope: None,
+            audience: None,
+            presentation_definition: None,
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("request_object creation should succeed")
+                .0;
+
+        let mismatch_validation = Oidc4VpValidateRequestObjectRequest {
+            request_object: created.request_object,
+            request_object_id: created.request_object_id,
+            client_id: create_request.client_id,
+            response_uri: Some("http://localhost:3000/attacker-callback".to_string()),
+            redirect_uri: None,
+            nonce: create_request.nonce,
+            state: create_request.state,
+            session_id: create_request.session_id,
+        };
+
+        let mismatch_error =
+            validate_oidc4vp_request_object(State(state), Json(mismatch_validation))
+                .await
+                .expect_err("response_uri mismatch must fail");
+        match mismatch_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("response_uri binding"), "{message}");
+            }
+            _ => panic!("expected bad request for response_uri binding mismatch"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_request_object_legacy_redirect_uri_compat_can_be_toggled() {
+        let redirect_uri = "http://localhost:3000/callback".to_string();
+        let compat_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: None,
+            redirect_uri: Some(redirect_uri.clone()),
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-legacy-compat".to_string(),
+            state: "state-legacy-compat".to_string(),
+            session_id: "session-legacy-compat".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-legacy-compat",
+                "input_descriptors": []
+            })),
+            expires_in_seconds: Some(120),
+        };
+
+        let compat_state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let compat_created =
+            create_oidc4vp_request_object(State(compat_state), Json(compat_request.clone()))
+                .await
+                .expect("legacy compat mode should allow redirect_uri-only payload")
+                .0;
+        assert_eq!(compat_created.response_uri, redirect_uri);
+
+        let mut strict_state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        strict_state.oidc4vp_legacy_redirect_uri_compat = false;
+
+        let strict_error = create_oidc4vp_request_object(State(strict_state), Json(compat_request))
+            .await
+            .expect_err("strict mode should reject redirect_uri-only payload");
+        match strict_error {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains(
+                        "response_uri is required when legacy redirect_uri compatibility is disabled"
+                    ),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request for strict response_uri enforcement"),
         }
     }
 
@@ -7129,7 +7328,8 @@ mod tests {
         );
         let create_request = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
             response_mode: "direct_post".to_string(),
             nonce: "nonce-dp".to_string(),
             state: "state-dp".to_string(),
@@ -7151,6 +7351,7 @@ mod tests {
         let direct_post_request = Oidc4VpDirectPostResponseRequest {
             request_object_id: created.request_object_id.clone(),
             client_id: create_request.client_id.clone(),
+            response_uri: create_request.response_uri.clone(),
             redirect_uri: create_request.redirect_uri.clone(),
             nonce: create_request.nonce.clone(),
             state: create_request.state.clone(),
@@ -7218,7 +7419,8 @@ mod tests {
         );
         let create_request = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: Some("http://localhost:3000/callback".to_string()),
             response_mode: "direct_post".to_string(),
             nonce: "nonce-dp-mm".to_string(),
             state: "state-dp-mm".to_string(),
@@ -7256,6 +7458,7 @@ mod tests {
         let direct_post_request = Oidc4VpDirectPostResponseRequest {
             request_object_id: created.request_object_id,
             client_id: create_request.client_id,
+            response_uri: create_request.response_uri,
             redirect_uri: create_request.redirect_uri,
             nonce: create_request.nonce,
             state: create_request.state,
@@ -7309,7 +7512,8 @@ mod tests {
         );
         let create_request = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
-            redirect_uri: "http://localhost:3000/callback".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
             response_mode: "direct_post.jwt".to_string(),
             nonce: "nonce-dpjwt".to_string(),
             state: "state-dpjwt".to_string(),
@@ -7331,6 +7535,7 @@ mod tests {
         let jwt_claims = Oidc4VpDirectPostJwtClaims {
             request_object_id: created.request_object_id.clone(),
             client_id: create_request.client_id.clone(),
+            response_uri: create_request.response_uri.clone(),
             redirect_uri: create_request.redirect_uri.clone(),
             nonce: create_request.nonce.clone(),
             state: create_request.state.clone(),
@@ -8045,6 +8250,7 @@ mod tests {
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                oidc4vp_legacy_redirect_uri_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 rate_limit_window_seconds: 60,
@@ -8096,6 +8302,7 @@ mod tests {
                 challenge_ttl_seconds: 300,
                 auth_code_ttl_seconds: 120,
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
+                oidc4vp_legacy_redirect_uri_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 rate_limit_window_seconds: 60,

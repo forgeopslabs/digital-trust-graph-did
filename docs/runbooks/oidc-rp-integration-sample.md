@@ -25,8 +25,12 @@ RESOLVER_BACKEND=runtime cargo run -p resolver-service
 RESOLVER_BASE_URL=http://127.0.0.1:8081 \
 OIDC_AUTH_STATE_BACKEND=redis \
 OIDC_AUTH_STATE_REDIS_URL=redis://127.0.0.1:6379/ \
+OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true \
 cargo run -p oidc-bridge-service
 ```
+
+- `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=true` keeps temporary `redirectUri` fallback for older OIDC4VP clients.
+- Set `OIDC4VP_LEGACY_REDIRECT_URI_COMPAT=false` to enforce strict `responseUri` bindings (recommended once all clients are migrated).
 
 3. Start VC service:
 ```bash

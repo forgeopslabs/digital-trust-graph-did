@@ -1002,6 +1002,7 @@ mod tests {
                             "requestUri": "urn:request:oidc4vp:req-1",
                             "requestObjectId": "req-1",
                             "transactionId": "tx-1",
+                            "responseUri": "http://localhost:3000/callback",
                             "expiresAt": "2026-02-16T00:10:00Z",
                             "nonce": "nonce-1",
                             "state": "state-1",
@@ -1142,7 +1143,8 @@ mod tests {
         let request_object = client
             .oidc4vp_create_request_object(&Oidc4VpRequestObjectRequest {
                 client_id: "wallet-ui".to_string(),
-                redirect_uri: "http://localhost:3000/callback".to_string(),
+                response_uri: Some("http://localhost:3000/callback".to_string()),
+                redirect_uri: None,
                 response_mode: "direct_post".to_string(),
                 nonce: "nonce-1".to_string(),
                 state: "state-1".to_string(),
@@ -1164,7 +1166,8 @@ mod tests {
                 request_object: request_object.request_object.clone(),
                 request_object_id: request_object.request_object_id.clone(),
                 client_id: "wallet-ui".to_string(),
-                redirect_uri: "http://localhost:3000/callback".to_string(),
+                response_uri: Some("http://localhost:3000/callback".to_string()),
+                redirect_uri: None,
                 nonce: "nonce-1".to_string(),
                 state: "state-1".to_string(),
                 session_id: "session-1".to_string(),
@@ -1177,7 +1180,8 @@ mod tests {
             .oidc4vp_submit_direct_post(&Oidc4VpDirectPostResponseRequest {
                 request_object_id: "req-1".to_string(),
                 client_id: "wallet-ui".to_string(),
-                redirect_uri: "http://localhost:3000/callback".to_string(),
+                response_uri: Some("http://localhost:3000/callback".to_string()),
+                redirect_uri: None,
                 nonce: "nonce-1".to_string(),
                 state: "state-1".to_string(),
                 session_id: "session-1".to_string(),
