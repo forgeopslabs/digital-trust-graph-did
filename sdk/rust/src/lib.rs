@@ -1253,7 +1253,7 @@ mod tests {
                     (
                         StatusCode::OK,
                         Json(json!({
-                            "format": "vc+sd-jwt",
+                            "format": "dc+sd-jwt",
                             "credential": "header.payload.signature",
                             "deferred": false,
                             "transactionId": null,
@@ -1290,11 +1290,12 @@ mod tests {
                 session_id: "session-1".to_string(),
                 scope: Some("openid did_auth".to_string()),
                 audience: Some("wallet-ui".to_string()),
-                presentation_definition: Some(json!({
-                    "id": "pd-1",
-                    "input_descriptors": []
+                presentation_definition: None,
+                dcql: Some(json!({
+                    "credentials": [{
+                        "id": "descriptor-1"
+                    }]
                 })),
-                dcql: None,
                 expires_in_seconds: Some(300),
             })
             .await
@@ -1369,16 +1370,15 @@ mod tests {
             .oidc4vci_issue_credential(
                 "access-token-1",
                 &Oidc4VciCredentialRequest {
-                    format: "vc+sd-jwt".to_string(),
+                    format: "dc+sd-jwt".to_string(),
                     credential_configuration_id: Some("IdentityCredential".to_string()),
                     credential_configuration_ids: None,
                     credential_identifier: None,
                     credential_identifiers: None,
-                    proof: did_api_types::Oidc4VciCredentialProof {
-                        proof_type: "jwt".to_string(),
-                        jwt: "proof.jwt.value".to_string(),
-                    },
-                    proofs: None,
+                    proof: did_api_types::Oidc4VciCredentialProof::default(),
+                    proofs: Some(did_api_types::Oidc4VciCredentialProofSet {
+                        jwt: vec!["proof.jwt.value".to_string()],
+                    }),
                     credential_subject: Some(json!({"id": "did:dtg:dev:alice"})),
                     deferred: Some(false),
                 },
@@ -1411,16 +1411,15 @@ mod tests {
             .oidc4vci_issue_credential(
                 "bad-token",
                 &Oidc4VciCredentialRequest {
-                    format: "vc+sd-jwt".to_string(),
+                    format: "dc+sd-jwt".to_string(),
                     credential_configuration_id: Some("IdentityCredential".to_string()),
                     credential_configuration_ids: None,
                     credential_identifier: None,
                     credential_identifiers: None,
-                    proof: did_api_types::Oidc4VciCredentialProof {
-                        proof_type: "jwt".to_string(),
-                        jwt: "proof.jwt.value".to_string(),
-                    },
-                    proofs: None,
+                    proof: did_api_types::Oidc4VciCredentialProof::default(),
+                    proofs: Some(did_api_types::Oidc4VciCredentialProofSet {
+                        jwt: vec!["proof.jwt.value".to_string()],
+                    }),
                     credential_subject: None,
                     deferred: Some(false),
                 },

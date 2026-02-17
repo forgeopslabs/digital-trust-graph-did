@@ -199,9 +199,8 @@ REQUEST_OBJECT_RESPONSE="$(
           sessionId: $sessionId,
           scope: $scope,
           audience: $audience,
-          presentationDefinition: {
-            id: "sample-pd",
-            input_descriptors: [{ id: "descriptor-1", constraints: {} }]
+          dcql: {
+            credentials: [{ id: "descriptor-1" }]
           }
         }'
     )"
@@ -479,7 +478,7 @@ curl -sS "${BASE_AUTH}/token" \
 
 For this step, the wallet must sign a proof JWT that includes:
 - `iss`/`sub`: subject DID
-- `aud`: issuer URL (OIDC bridge issuer)
+- `aud`: `credential_issuer` from OIDC4VCI metadata
 - `nonce`: latest `c_nonce` from token response
 
 Example request (using placeholder proof JWT):
@@ -487,6 +486,8 @@ Example request (using placeholder proof JWT):
 ```bash
 ACCESS_TOKEN="$(printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq -r '.accessToken')"
 LATEST_C_NONCE="$(printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq -r '.cNonce')"
+PROOF_AUD="$(printf '%s' "${OIDC4VCI_METADATA}" | jq -r '.credential_issuer')"
+# Build PROOF_JWT so its aud claim equals ${PROOF_AUD}.
 PROOF_JWT="REPLACE_WITH_WALLET_SIGNED_PROOF_JWT"
 
 CREDENTIAL_RESPONSE="$(
@@ -495,16 +496,15 @@ CREDENTIAL_RESPONSE="$(
     -H "authorization: Bearer ${ACCESS_TOKEN}" \
     --data "$(
       jq -n \
-        --arg format "vc+sd-jwt" \
+        --arg format "dc+sd-jwt" \
         --arg credentialConfigurationId "IdentityCredential" \
         --arg proofJwt "${PROOF_JWT}" \
         --arg did "${DID}" \
         '{
           format: $format,
           credentialConfigurationId: $credentialConfigurationId,
-          proof: {
-            proofType: "jwt",
-            jwt: $proofJwt
+          proofs: {
+            jwt: [$proofJwt]
           },
           credentialSubject: {
             id: $did,

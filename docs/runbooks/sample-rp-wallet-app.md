@@ -95,7 +95,8 @@ OIDC4VP compatibility mode:
 - `SAMPLE_APP_PORT` (default `3000`)
 - `GATEWAY_BASE_URL` (default `http://127.0.0.1:8080`)
 - `RESOLVER_BASE_URL` (default `http://127.0.0.1:8081`)
-- `OIDC_ISSUER` (default `http://127.0.0.1:8082`) used as OIDC4VCI proof JWT `aud`
+- `OIDC_ISSUER` (default `http://127.0.0.1:8082`) used as OIDC issuer base for metadata discovery
+- `OIDC4VCI_PROOF_AUD_OVERRIDE` (default empty) optional test-only override for proof JWT `aud`; when set, app logs a warning
 - `DID` (default `did:dtg:dev:alice`)
 - `VERIFICATION_METHOD_ID` (default `<DID>#key-1`)
 - `CLIENT_ID` (default `wallet-ui`)
@@ -119,7 +120,9 @@ pnpm --dir apps/sample-rp-wallet start
 ## Troubleshooting
 
 - `proof.jwt audience does not match issuer`
+  - By default, proof `aud` is derived from metadata `credential_issuer`.
   - Set `OIDC_ISSUER` to the OIDC bridge issuer URL (usually `http://127.0.0.1:8082` locally).
+  - If using `OIDC4VCI_PROOF_AUD_OVERRIDE`, ensure it matches `credential_issuer` unless you are intentionally testing mismatch behavior.
 - `proof.jwt nonce does not match c_nonce`
   - Ensure credential issuance uses the latest `cNonce` returned by `/v1/auth/token`.
 - `verification method not found for did`

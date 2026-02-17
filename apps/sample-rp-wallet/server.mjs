@@ -33,6 +33,7 @@ const config = {
   scope: process.env.SCOPE ?? "openid did_auth",
   oidc4vpMode,
   credentialConfigurationId: process.env.CREDENTIAL_CONFIGURATION_ID ?? "IdentityCredential",
+  oidc4vciProofAudOverride: (process.env.OIDC4VCI_PROOF_AUD_OVERRIDE ?? "").trim(),
   signingKeyPath: process.env.SIGNING_KEY_PATH ?? ".local/keys/alice/did_ed25519_private.pem"
 };
 
@@ -289,7 +290,7 @@ async function runDidLoginFlow() {
   };
 }
 
-function buildOidc4VciProofJwt(privateKeyPem, cNonce) {
+function buildOidc4VciProofJwt(privateKeyPem, cNonce, audience) {
   const now = Math.floor(Date.now() / 1000);
   return signEd25519CompactJwt({
     privateKeyPem,
@@ -298,13 +299,42 @@ function buildOidc4VciProofJwt(privateKeyPem, cNonce) {
     claims: {
       iss: config.did,
       sub: config.did,
-      aud: config.oidcIssuer,
+      aud: audience,
       nonce: cNonce,
       iat: now,
       exp: now + 300,
       jti: `proof-${randomUUID()}`
     }
   });
+}
+
+function resolveOidc4VciProofAudience(oidc4vciMetadata) {
+  const credentialIssuer = typeof oidc4vciMetadata?.credential_issuer === "string"
+    ? oidc4vciMetadata.credential_issuer.trim()
+    : "";
+  if (credentialIssuer.length === 0) {
+    throw new Error(`oidc4vci metadata missing credential_issuer: ${JSON.stringify(oidc4vciMetadata)}`);
+  }
+
+  const audienceOverride = config.oidc4vciProofAudOverride;
+  if (audienceOverride.length > 0) {
+    if (audienceOverride !== credentialIssuer) {
+      console.warn(
+        `[sample-rp-wallet] WARNING: using OIDC4VCI proof aud override (${audienceOverride}) instead of credential_issuer (${credentialIssuer}).`
+      );
+    }
+    return {
+      credentialIssuer,
+      proofAudience: audienceOverride,
+      overrideApplied: true
+    };
+  }
+
+  return {
+    credentialIssuer,
+    proofAudience: credentialIssuer,
+    overrideApplied: false
+  };
 }
 
 async function runOidc4Flow() {
@@ -329,15 +359,22 @@ async function runOidc4Flow() {
     sessionId,
     scope: config.scope,
     audience: config.clientId,
-    presentationDefinition: {
-      id: "sample-presentation-definition",
-      input_descriptors: [
-        {
-          id: "descriptor-1",
-          constraints: {}
+    presentationDefinition: useCompatibilityMode
+      ? {
+          id: "sample-presentation-definition",
+          input_descriptors: [
+            {
+              id: "descriptor-1",
+              constraints: {}
+            }
+          ]
         }
-      ]
-    }
+      : undefined,
+    dcql: useCompatibilityMode
+      ? undefined
+      : {
+          credentials: [{ id: "descriptor-1" }]
+        }
   };
   const requestObjectResult = await requestJson(
     `${config.gatewayBaseUrl}/v1/auth/oidc4vp/request-object`,
@@ -431,6 +468,7 @@ async function runOidc4Flow() {
   if (!oidc4vciMetadataResult.ok) {
     throw new Error(errorDetails("oidc4vci metadata", oidc4vciMetadataResult));
   }
+  const proofAudienceConfig = resolveOidc4VciProofAudience(oidc4vciMetadataResult.body);
 
   const credentialOfferResult = await requestJson(
     `${config.gatewayBaseUrl}/v1/auth/oidc4vci/credential-offers`,
@@ -480,25 +518,46 @@ async function runOidc4Flow() {
     throw new Error(`token exchange missing cNonce: ${JSON.stringify(tokenResult.body)}`);
   }
 
-  const proofJwt = buildOidc4VciProofJwt(privateKeyPem, cNonce);
+  if (
+    !proofAudienceConfig.overrideApplied
+    && proofAudienceConfig.proofAudience !== proofAudienceConfig.credentialIssuer
+  ) {
+    throw new Error(
+      `proof audience preflight mismatch: aud=${proofAudienceConfig.proofAudience} credential_issuer=${proofAudienceConfig.credentialIssuer}`
+    );
+  }
+  const proofJwt = buildOidc4VciProofJwt(privateKeyPem, cNonce, proofAudienceConfig.proofAudience);
+  const credentialIssuePayload = useCompatibilityMode
+    ? {
+        format: "vc+sd-jwt",
+        credentialConfigurationId: config.credentialConfigurationId,
+        proof: {
+          proofType: "jwt",
+          jwt: proofJwt
+        },
+        credentialSubject: {
+          id: config.did,
+          givenName: "Alice"
+        }
+      }
+    : {
+        format: "dc+sd-jwt",
+        credentialConfigurationId: config.credentialConfigurationId,
+        proofs: {
+          jwt: [proofJwt]
+        },
+        credentialSubject: {
+          id: config.did,
+          givenName: "Alice"
+        }
+      };
   const credentialIssueResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/oidc4vci/credentials`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${accessToken}`
     },
-    body: JSON.stringify({
-      format: "vc+sd-jwt",
-      credentialConfigurationId: config.credentialConfigurationId,
-      proof: {
-        proofType: "jwt",
-        jwt: proofJwt
-      },
-      credentialSubject: {
-        id: config.did,
-        givenName: "Alice"
-      }
-    })
+    body: JSON.stringify(credentialIssuePayload)
   });
   if (!credentialIssueResult.ok) {
     throw new Error(errorDetails("oidc4vci credential issue", credentialIssueResult));
@@ -522,6 +581,8 @@ async function runOidc4Flow() {
     requestObjectValidation: validateResult.body,
     directPost: directPostResult.body,
     oidc4vciMetadata: oidc4vciMetadataResult.body,
+    oidc4vciProofAudience: proofAudienceConfig.proofAudience,
+    oidc4vciCredentialIssuer: proofAudienceConfig.credentialIssuer,
     credentialOffer: credentialOfferResult.body,
     credentialOfferDocument: credentialOfferDocumentResult.body,
     token: tokenResult.body,
@@ -806,6 +867,7 @@ const server = http.createServer(async (request, response) => {
         scope: config.scope,
         oidc4vpMode: config.oidc4vpMode,
         credentialConfigurationId: config.credentialConfigurationId,
+        oidc4vciProofAudOverride: config.oidc4vciProofAudOverride,
         signingKeyPath: config.signingKeyPath
       });
       return;
