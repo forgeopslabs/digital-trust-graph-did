@@ -21,10 +21,11 @@ use chrono::{Duration, Utc};
 use did_api_types::{
     ChallengeRequest, ChallengeResponse, ErrorResponse, Oidc4VciCreateCredentialOfferRequest,
     Oidc4VciCredentialOfferResponse, Oidc4VciCredentialRequest, Oidc4VciCredentialResponse,
-    Oidc4VciTxCode, Oidc4VpDirectPostJwtResponseRequest, Oidc4VpDirectPostResponseRequest,
-    Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest, Oidc4VpRequestObjectResponse,
-    Oidc4VpValidateRequestObjectRequest, Oidc4VpValidateRequestObjectResponse, TokenRequest,
-    TokenResponse, VerifyRequest, VerifyResponse,
+    Oidc4VciIssuedCredential, Oidc4VciTxCode, Oidc4VpDirectPostJwtResponseRequest,
+    Oidc4VpDirectPostResponseRequest, Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest,
+    Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
+    Oidc4VpValidateRequestObjectResponse, TokenRequest, TokenResponse, VerifyRequest,
+    VerifyResponse,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use reqwest::Client;
@@ -154,6 +155,7 @@ struct AppRuntimeConfig {
     oidc4vp_legacy_transport_json_compat: bool,
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
+    oidc4vci_legacy_contract_compat: bool,
     rate_limit_window_seconds: i64,
     rate_limit_max_requests: u32,
     auth_state_cleanup_interval_seconds: i64,
@@ -211,6 +213,10 @@ impl AppRuntimeConfig {
                 DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 1,
                 MAX_OIDC4VCI_C_NONCE_TTL_SECONDS,
+            ),
+            oidc4vci_legacy_contract_compat: parse_env_bool(
+                "OIDC4VCI_LEGACY_CONTRACT_COMPAT",
+                true,
             ),
             rate_limit_window_seconds: parse_env_i64_in_range(
                 "RATE_LIMIT_WINDOW_SECONDS",
@@ -299,6 +305,7 @@ struct AppState {
     oidc4vp_legacy_transport_json_compat: bool,
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
+    oidc4vci_legacy_contract_compat: bool,
     auth_state_cleanup_interval_seconds: i64,
     last_auth_state_cleanup_at: Arc<RwLock<chrono::DateTime<Utc>>>,
     oidc4vp_request_objects: Arc<RwLock<HashMap<String, Oidc4VpRequestObjectRecord>>>,
@@ -1400,6 +1407,7 @@ impl AppState {
                 oidc4vp_legacy_transport_json_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
+                oidc4vci_legacy_contract_compat: true,
                 rate_limit_window_seconds: rate_limit_window_seconds.max(1),
                 rate_limit_max_requests: rate_limit_max_requests.max(1),
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -1450,6 +1458,7 @@ impl AppState {
             oidc4vp_legacy_transport_json_compat: config.oidc4vp_legacy_transport_json_compat,
             oidc4vci_offer_ttl_seconds: config.oidc4vci_offer_ttl_seconds,
             oidc4vci_c_nonce_ttl_seconds: config.oidc4vci_c_nonce_ttl_seconds,
+            oidc4vci_legacy_contract_compat: config.oidc4vci_legacy_contract_compat,
             auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
             last_auth_state_cleanup_at: Arc::new(RwLock::new(Utc::now())),
             oidc4vp_request_objects: Arc::new(RwLock::new(HashMap::new())),
@@ -1841,6 +1850,9 @@ const RESOLVER_ANCHOR_ARTIFACT_VP: u8 = 1;
 const RESOLVER_ANCHOR_STATUS_ACTIVE: u8 = 0;
 const RESOLVER_ANCHOR_STATUS_VERIFIED: u8 = 2;
 const PRE_AUTHORIZED_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
+const OIDC4VCI_FORMAT_FINAL: &str = "dc+sd-jwt";
+const OIDC4VCI_FORMAT_LEGACY: &str = "vc+sd-jwt";
+const OIDC4VCI_PROOF_TYPE_JWT: &str = "jwt";
 const PKCE_CODE_CHALLENGE_METHOD_S256: &str = "S256";
 const PKCE_CODE_MIN_LENGTH: usize = 43;
 const PKCE_CODE_MAX_LENGTH: usize = 128;
@@ -1918,6 +1930,7 @@ async fn main() {
         oidc4vp_legacy_transport_json_compat = config.oidc4vp_legacy_transport_json_compat,
         oidc4vci_offer_ttl_seconds = config.oidc4vci_offer_ttl_seconds,
         oidc4vci_c_nonce_ttl_seconds = config.oidc4vci_c_nonce_ttl_seconds,
+        oidc4vci_legacy_contract_compat = config.oidc4vci_legacy_contract_compat,
         rate_limit_window_seconds = config.rate_limit_window_seconds,
         rate_limit_max_requests = config.rate_limit_max_requests,
         auth_state_backend = auth_state_backend.name(),
@@ -2052,6 +2065,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "oidc4vpLegacyTransportJsonCompat": state.oidc4vp_legacy_transport_json_compat,
         "oidc4vciOfferTtlSeconds": state.oidc4vci_offer_ttl_seconds,
         "oidc4vciCNonceTtlSeconds": state.oidc4vci_c_nonce_ttl_seconds,
+        "oidc4vciLegacyContractCompat": state.oidc4vci_legacy_contract_compat,
         "oidc4vciSupportedCredentialConfigurations": oidc4vci_supported_credentials,
         "authStateCleanupIntervalSeconds": state.auth_state_cleanup_interval_seconds,
         "rateLimitWindowSeconds": state.rate_limiter.window_seconds,
@@ -2163,13 +2177,25 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
         .oidc4vci_supported_credentials
         .iter()
         .map(|(id, config)| {
+            let mut formats_supported = vec![config.format.clone()];
+            if state.oidc4vci_legacy_contract_compat
+                && config.format.as_str() != OIDC4VCI_FORMAT_LEGACY
+            {
+                formats_supported.push(OIDC4VCI_FORMAT_LEGACY.to_string());
+            }
             (
                 id.clone(),
                 json!({
                     "format": config.format,
+                    "formats_supported": formats_supported,
                     "scope": config.scope,
                     "cryptographic_binding_methods_supported": config.cryptographic_binding_methods_supported,
-                    "credential_signing_alg_values_supported": config.credential_signing_alg_values_supported
+                    "credential_signing_alg_values_supported": config.credential_signing_alg_values_supported,
+                    "proof_types_supported": {
+                        "jwt": {
+                            "proof_signing_alg_values_supported": config.credential_signing_alg_values_supported
+                        }
+                    }
                 }),
             )
         })
@@ -2185,6 +2211,7 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
         "credential_endpoint": format!("{}/oidc4vci/credentials", state.issuer),
         "credential_offer_endpoint": format!("{}/oidc4vci/credential-offers", state.issuer),
         "credential_configurations_supported": credential_configurations_supported,
+        "legacy_contract_compat": state.oidc4vci_legacy_contract_compat,
         "grant_types_supported": ["authorization_code", PRE_AUTHORIZED_CODE_GRANT_TYPE],
         "code_challenge_methods_supported": [PKCE_CODE_CHALLENGE_METHOD_S256],
         "pre-authorized_grant_anonymous_access_supported": true,
@@ -2377,6 +2404,112 @@ struct Oidc4VciCredentialJwtClaims {
     sd_alg: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Oidc4VciContractMode {
+    Legacy,
+    Final,
+}
+
+#[derive(Debug, Clone)]
+struct Oidc4VciResolvedCredentialRequest {
+    contract_mode: Oidc4VciContractMode,
+    format: String,
+    proof_jwt: String,
+}
+
+fn requested_oidc4vci_proof_type(request: &Oidc4VciCredentialRequest) -> String {
+    if !request.proof.proof_type.trim().is_empty() {
+        request.proof.proof_type.clone()
+    } else if request.proofs.as_ref().is_some_and(|proofs| !proofs.jwt.is_empty()) {
+        OIDC4VCI_PROOF_TYPE_JWT.to_string()
+    } else {
+        "none".to_string()
+    }
+}
+
+fn resolve_oidc4vci_credential_request(
+    request: &Oidc4VciCredentialRequest,
+    legacy_contract_compat: bool,
+) -> Result<Oidc4VciResolvedCredentialRequest, ApiError> {
+    let format = request.format.trim();
+    let legacy_proof_type = request.proof.proof_type.trim();
+    let legacy_proof_jwt = request.proof.jwt.trim();
+    let legacy_proof_present = !legacy_proof_type.is_empty() || !legacy_proof_jwt.is_empty();
+    let proofs_jwt = request.proofs.as_ref().map(|proofs| {
+        proofs
+            .jwt
+            .iter()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    let has_final_proofs = proofs_jwt
+        .as_ref()
+        .is_some_and(|proofs| !proofs.is_empty());
+
+    if legacy_proof_present && has_final_proofs {
+        return Err(ApiError::BadRequest(
+            "proof and proofs are mutually exclusive".to_string(),
+        ));
+    }
+
+    match format {
+        OIDC4VCI_FORMAT_FINAL => {
+            let Some(jwt_proofs) = proofs_jwt else {
+                return Err(ApiError::BadRequest(
+                    "proofs.jwt is required for dc+sd-jwt".to_string(),
+                ));
+            };
+            if jwt_proofs.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "proofs.jwt must include at least one JWT proof".to_string(),
+                ));
+            }
+            if jwt_proofs.len() > 1 {
+                return Err(ApiError::BadRequest(
+                    "multiple proofs in proofs.jwt are not enabled in phase1".to_string(),
+                ));
+            }
+            Ok(Oidc4VciResolvedCredentialRequest {
+                contract_mode: Oidc4VciContractMode::Final,
+                format: OIDC4VCI_FORMAT_FINAL.to_string(),
+                proof_jwt: jwt_proofs[0].clone(),
+            })
+        }
+        OIDC4VCI_FORMAT_LEGACY => {
+            if !legacy_contract_compat {
+                return Err(ApiError::BadRequest(
+                    "legacy vc+sd-jwt request contract is disabled".to_string(),
+                ));
+            }
+            if request.proofs.is_some() {
+                return Err(ApiError::BadRequest(
+                    "proofs is not supported with vc+sd-jwt legacy format".to_string(),
+                ));
+            }
+            if legacy_proof_type != OIDC4VCI_PROOF_TYPE_JWT {
+                return Err(ApiError::BadRequest(
+                    "unsupported proof_type, expected jwt".to_string(),
+                ));
+            }
+            ensure_non_empty("proof.jwt", &request.proof.jwt)?;
+            Ok(Oidc4VciResolvedCredentialRequest {
+                contract_mode: Oidc4VciContractMode::Legacy,
+                format: OIDC4VCI_FORMAT_LEGACY.to_string(),
+                proof_jwt: request.proof.jwt.clone(),
+            })
+        }
+        _ if legacy_contract_compat => Err(ApiError::BadRequest(
+            "unsupported format, expected dc+sd-jwt (or vc+sd-jwt in compatibility mode)"
+                .to_string(),
+        )),
+        _ => Err(ApiError::BadRequest(
+            "unsupported format, expected dc+sd-jwt".to_string(),
+        )),
+    }
+}
+
 fn select_oidc4vci_credential_configuration_id(
     request: &Oidc4VciCredentialRequest,
 ) -> Result<String, ApiError> {
@@ -2522,7 +2655,8 @@ async fn issue_oidc4vci_credential(
 ) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
     let credential_configuration_id = request.credential_configuration_id.clone();
     let credential_configuration_ids = request.credential_configuration_ids.clone();
-    let proof_type = request.proof.proof_type.clone();
+    let proof_type = requested_oidc4vci_proof_type(&request);
+    let request_format = request.format.clone();
     let deferred = request.deferred;
     let has_authorization = headers.contains_key(axum::http::header::AUTHORIZATION);
 
@@ -2534,6 +2668,7 @@ async fn issue_oidc4vci_credential(
             reason = %api_error_message(error),
             credential_configuration_id = ?credential_configuration_id,
             credential_configuration_ids = ?credential_configuration_ids,
+            request_format = %request_format,
             proof_type = %proof_type,
             deferred = ?deferred,
             has_authorization = has_authorization,
@@ -2555,17 +2690,16 @@ async fn issue_oidc4vci_credential_internal(
             "deferred issuance is not enabled in phase1".to_string(),
         ));
     }
-    if request.format != "vc+sd-jwt" {
-        return Err(ApiError::BadRequest(
-            "unsupported format, expected vc+sd-jwt".to_string(),
-        ));
+    let resolved_request =
+        resolve_oidc4vci_credential_request(&request, state.oidc4vci_legacy_contract_compat)?;
+    if resolved_request.contract_mode == Oidc4VciContractMode::Legacy {
+        warn!(
+            event = "oidc4vci_legacy_contract",
+            result = "accepted",
+            message = "legacy vc+sd-jwt credential request contract is deprecated; migrate to dc+sd-jwt + proofs.jwt",
+            "received legacy oidc4vci credential issuance request"
+        );
     }
-    if request.proof.proof_type != "jwt" {
-        return Err(ApiError::BadRequest(
-            "unsupported proof_type, expected jwt".to_string(),
-        ));
-    }
-    ensure_non_empty("proof.jwt", &request.proof.jwt)?;
 
     let credential_configuration_id = select_oidc4vci_credential_configuration_id(&request)?;
     if !state
@@ -2625,7 +2759,7 @@ async fn issue_oidc4vci_credential_internal(
 
     let proof_verification_method_id = verify_oidc4vci_proof_jwt(
         &state,
-        &request.proof.jwt,
+        &resolved_request.proof_jwt,
         &access_token_claims.sub,
         &nonce_record.c_nonce,
     )
@@ -2666,7 +2800,7 @@ async fn issue_oidc4vci_credential_internal(
             credential_subject,
             sd_alg: "sha-256".to_string(),
         },
-        "vc+sd-jwt",
+        &resolved_request.format,
         state.active_signing_key()?,
     )?;
     let anchor_reference = format!(
@@ -2713,8 +2847,20 @@ async fn issue_oidc4vci_credential_internal(
     );
 
     Ok(Json(Oidc4VciCredentialResponse {
-        format: request.format,
-        credential: Some(credential_jwt),
+        format: resolved_request.format.clone(),
+        credential: if resolved_request.contract_mode == Oidc4VciContractMode::Legacy {
+            Some(credential_jwt.clone())
+        } else {
+            None
+        },
+        credentials: if resolved_request.contract_mode == Oidc4VciContractMode::Final {
+            Some(vec![Oidc4VciIssuedCredential {
+                format: resolved_request.format,
+                credential: credential_jwt,
+            }])
+        } else {
+            None
+        },
         deferred: false,
         transaction_id: None,
         acceptance_token: None,
@@ -5589,7 +5735,7 @@ fn load_oidc4vci_supported_credentials() -> HashMap<String, Oidc4VciCredentialCo
                 id.to_string(),
                 Oidc4VciCredentialConfiguration {
                     id: id.to_string(),
-                    format: "vc+sd-jwt".to_string(),
+                    format: OIDC4VCI_FORMAT_FINAL.to_string(),
                     scope: format!("credential:{id}"),
                     cryptographic_binding_methods_supported: vec!["did:dtg".to_string()],
                     credential_signing_alg_values_supported: vec!["EdDSA".to_string()],
@@ -7292,6 +7438,7 @@ mod tests {
                     proof_type: "jwt".to_string(),
                     jwt: substituted_proof,
                 },
+                proofs: None,
                 credential_subject: None,
                 deferred: None,
             }),
@@ -7347,6 +7494,7 @@ mod tests {
                 oidc4vp_legacy_transport_json_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
+                oidc4vci_legacy_contract_compat: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -7529,6 +7677,17 @@ mod tests {
             oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]
                 .is_object()
         );
+        assert_eq!(
+            oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]
+                ["format"],
+            json!("dc+sd-jwt")
+        );
+        assert_eq!(
+            oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]
+                ["proof_types_supported"]["jwt"]["proof_signing_alg_values_supported"],
+            json!(["EdDSA"])
+        );
+        assert_eq!(oidc4vci_metadata["legacy_contract_compat"], json!(true));
         resolver_handle.abort();
     }
 
@@ -9108,6 +9267,7 @@ mod tests {
                     proof_type: "jwt".to_string(),
                     jwt: proof_jwt,
                 },
+                proofs: None,
                 credential_subject: Some(json!({
                     "id": did,
                     "givenName": "Alice"
@@ -9166,6 +9326,203 @@ mod tests {
         assert_eq!(nonce_record.client_id, "wallet-ui");
 
         resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_credential_issue_succeeds_with_final_contract_shape() {
+        let did = "did:dtg:dev:issuer-flow-final";
+        let verification_method_id = format!("{did}#key-1");
+        let did_signing_key = SigningKey::from_bytes(&[78u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                did_signing_key.verifying_key().to_bytes(),
+            ),
+            resolver_metadata(1, 224, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let _offer = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: did.to_string(),
+                pre_authorized_code: Some("pre-auth-issue-final".to_string()),
+                issuer_state: Some("issuer-state-issue-final".to_string()),
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("offer should be created");
+
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-issue-final".to_string()),
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("pre-authorized token should be issued");
+        let current_nonce = token.c_nonce.clone().expect("token should carry c_nonce");
+        let proof_jwt = sign_compact_jwt_with_did_key(
+            &did_signing_key,
+            &verification_method_id,
+            "openid4vci-proof+jwt",
+            json!({
+                "iss": did,
+                "sub": did,
+                "aud": state.issuer,
+                "nonce": current_nonce,
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp()
+            }),
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("authorization header"),
+        );
+        let issued = issue_oidc4vci_credential(
+            State(state),
+            headers,
+            Json(Oidc4VciCredentialRequest {
+                format: "dc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof::default(),
+                proofs: Some(did_api_types::Oidc4VciCredentialProofSet {
+                    jwt: vec![proof_jwt],
+                }),
+                credential_subject: Some(json!({
+                    "id": did,
+                    "givenName": "Alice"
+                })),
+                deferred: None,
+            }),
+        )
+        .await
+        .expect("final contract credential issuance should succeed")
+        .0;
+
+        assert_eq!(issued.format, "dc+sd-jwt");
+        assert!(issued.credential.is_none());
+        let credentials = issued
+            .credentials
+            .expect("final response should include credentials[]");
+        assert_eq!(credentials.len(), 1);
+        assert_eq!(credentials[0].format, "dc+sd-jwt");
+        let (_, claims, _, _) = decode_jwt(&credentials[0].credential);
+        assert_eq!(claims["vct"], json!("IdentityCredential"));
+        assert_eq!(claims["credential_subject"]["givenName"], json!("Alice"));
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_credential_contract_validation_enforces_migration_rules() {
+        let mut strict_state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        strict_state.oidc4vci_legacy_contract_compat = false;
+        let legacy_disabled_error = issue_oidc4vci_credential(
+            State(strict_state),
+            HeaderMap::new(),
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: "a.b.c".to_string(),
+                },
+                proofs: None,
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("legacy contract must be rejected when compatibility is disabled");
+        match legacy_disabled_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("legacy vc+sd-jwt"), "{message}");
+            }
+            _ => panic!("expected bad request for legacy contract disablement"),
+        }
+
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let missing_proofs_error = issue_oidc4vci_credential(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(Oidc4VciCredentialRequest {
+                format: "dc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof::default(),
+                proofs: None,
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("final contract without proofs must be rejected");
+        match missing_proofs_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("proofs.jwt"), "{message}");
+            }
+            _ => panic!("expected bad request for missing final proofs"),
+        }
+
+        let multi_proofs_error = issue_oidc4vci_credential(
+            State(state),
+            HeaderMap::new(),
+            Json(Oidc4VciCredentialRequest {
+                format: "dc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                proof: did_api_types::Oidc4VciCredentialProof::default(),
+                proofs: Some(did_api_types::Oidc4VciCredentialProofSet {
+                    jwt: vec!["proof-1".to_string(), "proof-2".to_string()],
+                }),
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("multiple final proofs must be rejected in phase1");
+        match multi_proofs_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("multiple proofs"), "{message}");
+            }
+            _ => panic!("expected bad request for unsupported multi-proof request"),
+        }
     }
 
     #[tokio::test]
@@ -9250,6 +9607,7 @@ mod tests {
                     proof_type: "jwt".to_string(),
                     jwt: invalid_nonce_proof,
                 },
+                proofs: None,
                 credential_subject: None,
                 deferred: None,
             }),
@@ -9274,6 +9632,7 @@ mod tests {
                     proof_type: "jwt".to_string(),
                     jwt: "a.b.c".to_string(),
                 },
+                proofs: None,
                 credential_subject: None,
                 deferred: None,
             }),
@@ -9310,6 +9669,7 @@ mod tests {
                     proof_type: "jwt".to_string(),
                     jwt: "a.b.c".to_string(),
                 },
+                proofs: None,
                 credential_subject: None,
                 deferred: Some(true),
             }),
@@ -9337,6 +9697,7 @@ mod tests {
                     proof_type: "jwt".to_string(),
                     jwt: "a.b.c".to_string(),
                 },
+                proofs: None,
                 credential_subject: None,
                 deferred: Some(false),
             }),
@@ -9382,6 +9743,7 @@ mod tests {
                 oidc4vp_legacy_transport_json_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
+                oidc4vci_legacy_contract_compat: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,
@@ -9435,6 +9797,7 @@ mod tests {
                 oidc4vp_legacy_transport_json_compat: true,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
+                oidc4vci_legacy_contract_compat: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
                 auth_state_cleanup_interval_seconds: DEFAULT_AUTH_STATE_CLEANUP_INTERVAL_SECONDS,

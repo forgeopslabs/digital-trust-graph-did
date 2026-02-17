@@ -2513,11 +2513,10 @@ mod tests {
             .post(format!("{gateway_url}/v1/auth/oidc4vci/credentials"))
             .header("authorization", "Bearer access-token-1")
             .json(&json!({
-                "format": "vc+sd-jwt",
+                "format": "dc+sd-jwt",
                 "credentialConfigurationId": "IdentityCredential",
-                "proof": {
-                    "proofType": "jwt",
-                    "jwt": "a.b.c"
+                "proofs": {
+                    "jwt": ["a.b.c"]
                 },
                 "credentialSubject": {
                     "givenName": "Alice"
@@ -2531,9 +2530,17 @@ mod tests {
             .json()
             .await
             .expect("issue credential payload");
-        assert_eq!(credential_issue_payload["format"], json!("vc+sd-jwt"));
+        assert_eq!(credential_issue_payload["format"], json!("dc+sd-jwt"));
         assert_eq!(credential_issue_payload["deferred"], json!(false));
-        assert_eq!(credential_issue_payload["credential"], json!("stub-sd-jwt"));
+        assert_eq!(credential_issue_payload["credential"], Value::Null);
+        assert_eq!(
+            credential_issue_payload["credentials"][0]["format"],
+            json!("dc+sd-jwt")
+        );
+        assert_eq!(
+            credential_issue_payload["credentials"][0]["credential"],
+            json!("stub-sd-jwt")
+        );
         assert_eq!(credential_issue_payload["cNonce"], json!("nonce-next-1"));
 
         let create_payload = Oidc4VpRequestObjectRequest {
@@ -3052,9 +3059,14 @@ mod tests {
                             "credential_offer_endpoint": "https://issuer.wallet.example/oidc4vci/credential-offers",
                             "credential_configurations_supported": {
                                 "IdentityCredential": {
-                                    "format": "vc+sd-jwt",
+                                    "format": "dc+sd-jwt",
                                     "scope": "credential:IdentityCredential",
-                                    "credential_signing_alg_values_supported": ["EdDSA"]
+                                    "credential_signing_alg_values_supported": ["EdDSA"],
+                                    "proof_types_supported": {
+                                        "jwt": {
+                                            "proof_signing_alg_values_supported": ["EdDSA"]
+                                        }
+                                    }
                                 }
                             }
                         })),
@@ -3126,8 +3138,12 @@ mod tests {
                     (
                         StatusCode::OK,
                         Json(json!({
-                            "format": "vc+sd-jwt",
-                            "credential": "stub-sd-jwt",
+                            "format": "dc+sd-jwt",
+                            "credential": null,
+                            "credentials": [{
+                                "format": "dc+sd-jwt",
+                                "credential": "stub-sd-jwt"
+                            }],
                             "deferred": false,
                             "transactionId": null,
                             "acceptanceToken": null,

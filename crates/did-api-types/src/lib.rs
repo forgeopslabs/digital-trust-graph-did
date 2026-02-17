@@ -293,12 +293,26 @@ pub struct Oidc4VciCredentialOfferResponse {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Oidc4VciCredentialProof {
     #[serde(alias = "proof_type")]
     pub proof_type: String,
     pub jwt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciCredentialProofSet {
+    #[serde(default)]
+    pub jwt: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciIssuedCredential {
+    pub format: String,
+    pub credential: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -309,7 +323,10 @@ pub struct Oidc4VciCredentialRequest {
     pub credential_configuration_id: Option<String>,
     #[serde(alias = "credential_configuration_ids")]
     pub credential_configuration_ids: Option<Vec<String>>,
+    #[serde(default)]
     pub proof: Oidc4VciCredentialProof,
+    #[serde(default)]
+    pub proofs: Option<Oidc4VciCredentialProofSet>,
     #[serde(alias = "credential_subject")]
     pub credential_subject: Option<Value>,
     pub deferred: Option<bool>,
@@ -320,6 +337,8 @@ pub struct Oidc4VciCredentialRequest {
 pub struct Oidc4VciCredentialResponse {
     pub format: String,
     pub credential: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Vec<Oidc4VciIssuedCredential>>,
     pub deferred: bool,
     pub transaction_id: Option<String>,
     pub acceptance_token: Option<String>,
@@ -746,7 +765,39 @@ mod tests {
         );
         assert_eq!(request.proof.proof_type, "jwt");
         assert_eq!(request.proof.jwt, "a.b.c");
+        assert!(request.proofs.is_none());
         assert_eq!(request.deferred, Some(false));
         assert!(request.credential_subject.is_some());
+    }
+
+    #[test]
+    fn oidc4vci_credential_request_accepts_final_model_proofs_shape() {
+        let payload = json!({
+            "format": "dc+sd-jwt",
+            "credentialConfigurationId": "IdentityCredential",
+            "proofs": {
+                "jwt": ["proof-1.jwt", "proof-2.jwt"]
+            },
+            "credentialSubject": {
+                "givenName": "Alice"
+            },
+            "deferred": false
+        });
+
+        let request: Oidc4VciCredentialRequest =
+            serde_json::from_value(payload).expect("oidc4vci final-model credential request");
+        assert_eq!(request.format, "dc+sd-jwt");
+        assert_eq!(
+            request.credential_configuration_id.as_deref(),
+            Some("IdentityCredential")
+        );
+        assert!(request.proof.proof_type.is_empty());
+        assert!(request.proof.jwt.is_empty());
+        assert_eq!(
+            request.proofs,
+            Some(Oidc4VciCredentialProofSet {
+                jwt: vec!["proof-1.jwt".to_string(), "proof-2.jwt".to_string()]
+            })
+        );
     }
 }

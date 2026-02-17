@@ -140,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     proof_type: "jwt".to_string(),
                     jwt: proof_jwt,
                 },
+                proofs: None,
                 credential_subject: Some(json!({ "id": did })),
                 deferred: Some(false),
             },
