@@ -2209,7 +2209,12 @@ async fn oidc4vp_configuration(State(state): State<AppState>) -> Json<serde_json
     }))
 }
 
+fn oidc4vci_authorization_servers(state: &AppState) -> Vec<String> {
+    vec![state.issuer.clone()]
+}
+
 async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let authorization_servers = oidc4vci_authorization_servers(&state);
     let credential_configurations_supported = state
         .oidc4vci_supported_credentials
         .iter()
@@ -2241,7 +2246,7 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
     Json(json!({
         "credential_issuer": state.issuer,
         "issuer": state.issuer,
-        "authorization_servers": [state.issuer],
+        "authorization_servers": authorization_servers,
         "authorization_endpoint": format!("{}/authorize", state.issuer),
         "token_endpoint": format!("{}/token", state.issuer),
         "jwks_uri": format!("{}/jwks.json", state.issuer),
@@ -2656,10 +2661,25 @@ fn select_oidc4vci_credential_identifier(
     }
 }
 
+fn normalize_authorization_server_location(
+    field_name: &str,
+    value: &str,
+) -> Result<String, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    validate_redirect_uri(trimmed)?;
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
 fn normalize_authorization_details(
     authorization_details: Option<Vec<OidcAuthorizationDetail>>,
     supported_credentials: &HashMap<String, Oidc4VciCredentialConfiguration>,
     legacy_contract_compat: bool,
+    authorization_servers: &[String],
 ) -> Result<Option<Vec<OidcAuthorizationDetail>>, ApiError> {
     let Some(authorization_details) = authorization_details else {
         return Ok(None);
@@ -2670,6 +2690,11 @@ fn normalize_authorization_details(
             "authorization_details must include at least one item".to_string(),
         ));
     }
+
+    let allowed_authorization_servers = authorization_servers
+        .iter()
+        .map(|value| normalize_authorization_server_location("authorization_servers", value))
+        .collect::<Result<HashSet<_>, _>>()?;
 
     let mut normalized = Vec::with_capacity(authorization_details.len());
     for detail in authorization_details {
@@ -2723,10 +2748,38 @@ fn normalize_authorization_details(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToString::to_string);
+        let locations = match detail.locations {
+            Some(locations) => {
+                if locations.is_empty() {
+                    return Err(ApiError::BadRequest(
+                        "authorization_details locations must include at least one URL".to_string(),
+                    ));
+                }
+                let mut seen_locations = HashSet::new();
+                let mut normalized_locations = Vec::with_capacity(locations.len());
+                for location in locations {
+                    let normalized_location = normalize_authorization_server_location(
+                        "authorization_details locations",
+                        &location,
+                    )?;
+                    if !allowed_authorization_servers.contains(&normalized_location) {
+                        return Err(ApiError::BadRequest(format!(
+                            "authorization_details locations includes unsupported authorization server: {normalized_location}"
+                        )));
+                    }
+                    if seen_locations.insert(normalized_location.clone()) {
+                        normalized_locations.push(normalized_location);
+                    }
+                }
+                Some(normalized_locations)
+            }
+            None => None,
+        };
 
         normalized.push(OidcAuthorizationDetail {
             authorization_type: OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL.to_string(),
             format,
+            locations,
             credential_configuration_id: Some(configuration_id.to_string()),
             credential_identifier,
         });
@@ -2739,6 +2792,7 @@ fn parse_authorization_details_query(
     raw_authorization_details: Option<&str>,
     supported_credentials: &HashMap<String, Oidc4VciCredentialConfiguration>,
     legacy_contract_compat: bool,
+    authorization_servers: &[String],
 ) -> Result<Option<Vec<OidcAuthorizationDetail>>, ApiError> {
     let Some(raw_authorization_details) = raw_authorization_details else {
         return Ok(None);
@@ -2754,7 +2808,12 @@ fn parse_authorization_details_query(
             "authorization_details must be valid JSON array: {error}"
         ))
     })?;
-    normalize_authorization_details(Some(parsed), supported_credentials, legacy_contract_compat)
+    normalize_authorization_details(
+        Some(parsed),
+        supported_credentials,
+        legacy_contract_compat,
+        authorization_servers,
+    )
 }
 
 fn merge_scopes_with_authorization_details(
@@ -3380,10 +3439,12 @@ async fn authorize(
         query.code_challenge.as_deref(),
         query.code_challenge_method.as_deref(),
     )?;
+    let authorization_servers = oidc4vci_authorization_servers(&state);
     let authorization_details = parse_authorization_details_query(
         query.authorization_details.as_deref(),
         state.oidc4vci_supported_credentials.as_ref(),
         state.oidc4vci_legacy_contract_compat,
+        authorization_servers.as_slice(),
     )?;
 
     if let Some(code) = query.code.as_deref() {
@@ -4827,10 +4888,12 @@ async fn create_challenge(
         request.code_challenge.as_deref(),
         request.code_challenge_method.as_deref(),
     )?;
+    let authorization_servers = oidc4vci_authorization_servers(&state);
     let authorization_details = normalize_authorization_details(
         request.authorization_details.clone(),
         state.oidc4vci_supported_credentials.as_ref(),
         state.oidc4vci_legacy_contract_compat,
+        authorization_servers.as_slice(),
     )?;
 
     if request
@@ -6818,6 +6881,7 @@ mod tests {
                     authorization_type: OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL
                         .to_string(),
                     format: Some(OIDC4VCI_FORMAT_FINAL.to_string()),
+                    locations: None,
                     credential_configuration_id: Some("UnknownCredential".to_string()),
                     credential_identifier: None,
                 }]),
@@ -6832,6 +6896,96 @@ mod tests {
                     message.contains(
                         "authorization_details includes unsupported credential_configuration_id"
                     ),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_challenge_accepts_authorization_details_locations_for_known_authorization_server()
+    {
+        let did = "did:dtg:dev:locations-ok";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
+        let state = AppState::new(resolver_base_url, 300, 120, 60, 120);
+        let response = create_challenge(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                did: did.to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: Some("wallet-ui".to_string()),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: Some("state-locations-ok".to_string()),
+                scope: Some("openid".to_string()),
+                nonce: Some("nonce-locations-ok".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
+                authorization_details: Some(vec![OidcAuthorizationDetail {
+                    authorization_type: OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL
+                        .to_string(),
+                    format: Some(OIDC4VCI_FORMAT_FINAL.to_string()),
+                    locations: Some(vec![state.issuer.clone()]),
+                    credential_configuration_id: Some("IdentityCredential".to_string()),
+                    credential_identifier: Some("IdentityCredential:alice".to_string()),
+                }]),
+            }),
+        )
+        .await
+        .expect("authorization_details locations matching authorization_servers should succeed")
+        .0;
+
+        assert!(!response.challenge_id.to_string().is_empty());
+        assert!(!response.message.is_empty());
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn create_challenge_rejects_authorization_details_location_mismatch() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
+        let error = create_challenge(
+            State(state),
+            Json(ChallengeRequest {
+                did: "did:dtg:dev:alice".to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: Some("wallet-ui".to_string()),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: Some("state-locations-mismatch".to_string()),
+                scope: Some("openid".to_string()),
+                nonce: Some("nonce-locations-mismatch".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
+                authorization_details: Some(vec![OidcAuthorizationDetail {
+                    authorization_type: OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL
+                        .to_string(),
+                    format: Some(OIDC4VCI_FORMAT_FINAL.to_string()),
+                    locations: Some(vec!["https://auth.other.example".to_string()]),
+                    credential_configuration_id: Some("IdentityCredential".to_string()),
+                    credential_identifier: Some("IdentityCredential:alice".to_string()),
+                }]),
+            }),
+        )
+        .await
+        .expect_err("mismatched authorization_details locations should fail");
+
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("unsupported authorization server"),
                     "{message}"
                 );
             }
@@ -8584,6 +8738,7 @@ mod tests {
                         authorization_type: OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL
                             .to_string(),
                         format: Some(OIDC4VCI_FORMAT_FINAL.to_string()),
+                        locations: Some(vec![state.issuer.clone()]),
                         credential_configuration_id: Some("IdentityCredential".to_string()),
                         credential_identifier: Some("IdentityCredential:alice".to_string()),
                     }]),
@@ -8639,6 +8794,10 @@ mod tests {
         assert_eq!(
             access_claims["authorization_details"][0]["credentialIdentifier"],
             json!("IdentityCredential:alice")
+        );
+        assert_eq!(
+            access_claims["authorization_details"][0]["locations"],
+            json!([state.issuer.clone()])
         );
 
         let c_nonce = token.c_nonce.clone().expect("token should include c_nonce");

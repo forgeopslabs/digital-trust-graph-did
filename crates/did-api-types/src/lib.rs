@@ -81,6 +81,8 @@ pub struct OidcAuthorizationDetail {
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
+    pub locations: Option<Vec<String>>,
+    #[serde(default)]
     #[serde(alias = "credential_configuration_id")]
     pub credential_configuration_id: Option<String>,
     #[serde(default)]
@@ -737,6 +739,7 @@ mod tests {
             "domain": "wallet.local",
             "authorization_details": [{
                 "type": "openid_credential",
+                "locations": ["http://127.0.0.1:8082"],
                 "credential_configuration_id": "IdentityCredential",
                 "credential_identifier": "IdentityCredential:alice",
                 "format": "dc+sd-jwt"
@@ -759,6 +762,10 @@ mod tests {
             Some("IdentityCredential:alice")
         );
         assert_eq!(details[0].format.as_deref(), Some("dc+sd-jwt"));
+        assert_eq!(
+            details[0].locations,
+            Some(vec!["http://127.0.0.1:8082".to_string()])
+        );
     }
 
     #[test]

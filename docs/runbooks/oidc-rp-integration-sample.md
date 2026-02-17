@@ -603,12 +603,15 @@ export SCOPE="openid did_auth"
 export STATE="state-123"
 export NONCE="nonce-123"
 export CREDENTIAL_IDENTIFIER="IdentityCredential:alice"
+export OIDC_ISSUER="http://127.0.0.1:8082"
 export AUTHORIZATION_DETAILS="$(
   jq -c -n \
     --arg credentialConfigurationId "IdentityCredential" \
     --arg credentialIdentifier "${CREDENTIAL_IDENTIFIER}" \
+    --arg oidcIssuer "${OIDC_ISSUER}" \
     '[{
       type: "openid_credential",
+      locations: [$oidcIssuer],
       credential_configuration_id: $credentialConfigurationId,
       credential_identifier: $credentialIdentifier
     }]'
@@ -817,7 +820,7 @@ curl -sS "${BASE_AUTH}/token" \
   --data-urlencode "code_verifier=${CODE_VERIFIER}" | jq .
 ```
 
-When `authorization_details` is used in the auth-code flow, the access token is policy-bound for credential issuance. If a detail entry includes `credential_identifier`, include the same identifier in `/oidc4vci/credentials`.
+When `authorization_details` is used in the auth-code flow, the access token is policy-bound for credential issuance. If a detail entry includes `credential_identifier`, include the same identifier in `/oidc4vci/credentials`. If `locations` is provided, use issuer metadata `authorization_servers` values.
 
 Alternative JSON request (also supported):
 
