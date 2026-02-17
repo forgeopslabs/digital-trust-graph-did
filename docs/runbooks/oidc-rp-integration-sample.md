@@ -366,8 +366,12 @@ curl -sS "${BASE_AUTH}/oidc4vci/metadata" | jq .
 Expected fields:
 - `credential_issuer`
 - `credential_endpoint`
+- `deferred_credential_endpoint`
 - `credential_offer_endpoint`
 - `credential_configurations_supported`
+- `batch_credential_issuance_supported`
+- `deferred_credential_supported`
+- `multi_proof_supported`
 
 ### 2. Create a credential offer
 
@@ -504,14 +508,14 @@ curl -sS "${BASE_AUTH}/token" \
   --data-urlencode "client_secret=not-supported" | jq .
 ```
 
-### 8. Submit credential proof and issue SD-JWT VC
+### 8. Submit credential proof(s) and issue SD-JWT VC(s)
 
 For this step, the wallet must sign a proof JWT that includes:
 - `iss`/`sub`: subject DID
 - `aud`: `credential_issuer` from OIDC4VCI metadata
 - `nonce`: latest `c_nonce` from token response
 
-Example request (using placeholder proof JWT):
+Example immediate request (single credential, using placeholder proof JWT):
 
 ```bash
 ACCESS_TOKEN="$(printf '%s' "${ROTATED_TOKEN_RESPONSE}" | jq -r '.accessToken')"
@@ -546,6 +550,54 @@ CREDENTIAL_RESPONSE="$(
 printf '%s' "${CREDENTIAL_RESPONSE}" | jq .
 ```
 
+Optional deferred batch request (two credential identifiers, two proofs):
+
+```bash
+PROOF_JWT_1="REPLACE_WITH_WALLET_SIGNED_PROOF_JWT_1"
+PROOF_JWT_2="REPLACE_WITH_WALLET_SIGNED_PROOF_JWT_2"
+
+DEFERRED_BATCH_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/oidc4vci/credentials" \
+    -H 'content-type: application/json' \
+    -H "authorization: Bearer ${ACCESS_TOKEN}" \
+    --data "$(
+      jq -n \
+        --arg format "dc+sd-jwt" \
+        --arg credentialConfigurationId "IdentityCredential" \
+        --arg proofJwt1 "${PROOF_JWT_1}" \
+        --arg proofJwt2 "${PROOF_JWT_2}" \
+        --arg did "${DID}" \
+        '{
+          format: $format,
+          credentialConfigurationId: $credentialConfigurationId,
+          credentialIdentifiers: [
+            "IdentityCredential:alice:1",
+            "IdentityCredential:alice:2"
+          ],
+          proofs: {
+            jwt: [$proofJwt1, $proofJwt2]
+          },
+          credentialSubject: {
+            id: $did,
+            givenName: "Alice"
+          },
+          deferred: true
+        }'
+    )"
+)"
+printf '%s' "${DEFERRED_BATCH_RESPONSE}" | jq .
+
+DEFERRED_TRANSACTION_ID="$(printf '%s' "${DEFERRED_BATCH_RESPONSE}" | jq -r '.transactionId')"
+DEFERRED_ACCEPTANCE_TOKEN="$(printf '%s' "${DEFERRED_BATCH_RESPONSE}" | jq -r '.acceptanceToken')"
+
+DEFERRED_COMPLETED_RESPONSE="$(
+  curl -sS \
+    "${BASE_AUTH}/oidc4vci/deferred-credentials?transaction_id=${DEFERRED_TRANSACTION_ID}" \
+    -H "authorization: Bearer ${DEFERRED_ACCEPTANCE_TOKEN}"
+)"
+printf '%s' "${DEFERRED_COMPLETED_RESPONSE}" | jq .
+```
+
 Deterministic error behavior:
 - unsupported `credentialConfigurationId` returns HTTP `400`
 - unknown offer ID returns HTTP `404`
@@ -553,14 +605,18 @@ Deterministic error behavior:
 - replaying pre-authorized token grant without `c_nonce` rotation returns HTTP `409`
 - form-urlencoded token failures return OAuth-style payload (`error`, `error_description`)
 - credential proof nonce mismatch or signature mismatch returns HTTP `400`
-- deferred issuance (`deferred=true`) and multi-credential batch in one request are rejected in phase 1 (HTTP `400`)
+- proof/item cardinality mismatches return HTTP `400`
+- deferred transaction mismatches/replay are rejected with deterministic HTTP `400` or `409`
 
 ### 9. Verify VC anchor persisted
 
 Extract the credential `jti` (used as `anchorId`) from returned credential JWT and query resolver anchor API:
 
 ```bash
-CREDENTIAL_JWT="$(printf '%s' "${CREDENTIAL_RESPONSE}" | jq -r '.credential')"
+CREDENTIAL_JWT="$(
+  printf '%s' "${CREDENTIAL_RESPONSE}" \
+    | jq -r '.credential // (.credentials[0].credential // empty)'
+)"
 JTI_SEGMENT="$(printf '%s' "${CREDENTIAL_JWT}" | cut -d'.' -f2)"
 CREDENTIAL_CLAIMS="$(printf '%s' "${JTI_SEGMENT}" | tr '_-' '/+' | base64 -d 2>/dev/null || true)"
 CREDENTIAL_ID="$(printf '%s' "${CREDENTIAL_CLAIMS}" | jq -r '.jti')"
@@ -584,7 +640,8 @@ Treat the flow as successful only when all checks pass:
 - OIDC4VCI:
   - credential-offer response contains `offerId` and `preAuthorizedCode`.
   - pre-authorized token exchange returns `accessToken` and `cNonce`.
-  - credential issuance returns compact JWT in `credential`.
+  - immediate credential issuance returns compact JWT in `credential` or `credentials[0].credential`.
+  - deferred issuance (when used) returns `transactionId` + `acceptanceToken`, then returns issued `credentials[]` from `/oidc4vci/deferred-credentials`.
 - Anchoring:
   - extracted credential `jti` resolves at `/v1/anchors/{jti}`.
   - anchor `owner` equals subject DID used for issuance.
