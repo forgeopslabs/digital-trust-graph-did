@@ -189,7 +189,6 @@ REQUEST_OBJECT_RESPONSE="$(
         --arg state "${OIDC4VP_STATE}" \
         --arg sessionId "${OIDC4VP_SESSION_ID}" \
         --arg scope "${SCOPE}" \
-        --arg audience "${CLIENT_ID}" \
         '{
           clientId: $clientId,
           responseUri: $responseUri,
@@ -198,7 +197,6 @@ REQUEST_OBJECT_RESPONSE="$(
           state: $state,
           sessionId: $sessionId,
           scope: $scope,
-          audience: $audience,
           dcql: {
             credentials: [{ id: "descriptor-1" }]
           }
@@ -207,6 +205,8 @@ REQUEST_OBJECT_RESPONSE="$(
 )"
 printf '%s' "${REQUEST_OBJECT_RESPONSE}" | jq .
 ```
+
+Note: request-object `aud` is derived from `clientId` (custom audience override is rejected in final profile mode).
 
 Capture values:
 

@@ -92,7 +92,6 @@ struct Oidc4VpRequestObjectRecord {
     request_object_id: String,
     transaction_id: String,
     client_id: String,
-    audience: String,
     response_uri: String,
     response_mode: String,
     nonce: String,
@@ -2173,6 +2172,7 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "id_token_signing_alg_values_supported": ["EdDSA"],
         "request_object_endpoint": format!("{}/oidc4vp/request-object", state.issuer),
         "request_object_signing_alg_values_supported": ["EdDSA"],
+        "client_id_schemes_supported": ["pre-registered"],
         "credential_issuer": state.issuer,
         "credential_endpoint": format!("{}/oidc4vci/credentials", state.issuer),
         "nonce_endpoint": format!("{}/oidc4vci/nonce", state.issuer),
@@ -2200,6 +2200,7 @@ async fn oidc4vp_configuration(State(state): State<AppState>) -> Json<serde_json
         "request_parameter_supported": true,
         "request_uri_parameter_supported": true,
         "request_object_signing_alg_values_supported": ["EdDSA"],
+        "client_id_schemes_supported": ["pre-registered"],
         "subject_syntax_types_supported": ["did:dtg"],
         "vp_formats_supported": {
             "jwt_vp_json": {
@@ -3853,14 +3854,19 @@ async fn create_oidc4vp_request_object(
     let expires_at = now + Duration::seconds(ttl_seconds);
     let request_object_id = Uuid::new_v4().to_string();
     let transaction_id = Uuid::new_v4().to_string();
-    let audience = request
-        .audience
-        .clone()
-        .unwrap_or_else(|| request.client_id.clone());
+    if let Some(audience_override) = request.audience.as_deref() {
+        ensure_non_empty("audience", audience_override)?;
+        if audience_override != request.client_id {
+            return Err(ApiError::BadRequest(
+                "audience override is not supported; request_object aud is derived from client_id"
+                    .to_string(),
+            ));
+        }
+    }
     let signing_key = state.active_signing_key()?;
     let claims = Oidc4VpRequestObjectClaims {
         iss: state.issuer.clone(),
-        aud: audience.clone(),
+        aud: request.client_id.clone(),
         client_id: request.client_id.clone(),
         response_uri: response_uri.clone(),
         redirect_uri: legacy_redirect_uri.clone(),
@@ -3884,7 +3890,6 @@ async fn create_oidc4vp_request_object(
         request_object_id: request_object_id.clone(),
         transaction_id: transaction_id.clone(),
         client_id: request.client_id.clone(),
-        audience,
         response_uri: response_uri.clone(),
         response_mode: request.response_mode.clone(),
         nonce: request.nonce.clone(),
@@ -3959,6 +3964,11 @@ async fn validate_oidc4vp_request_object(
     if claims.client_id != request.client_id {
         return Err(ApiError::BadRequest(
             "client_id binding does not match request_object".to_string(),
+        ));
+    }
+    if claims.aud != request.client_id {
+        return Err(ApiError::BadRequest(
+            "aud binding does not match request_object client_id".to_string(),
         ));
     }
     if claims.response_uri != response_uri {
@@ -4568,7 +4578,7 @@ async fn process_oidc4vp_submission(
         record.dcql.as_ref(),
         binding.presentation_submission,
     )?;
-    let expected_audience = record.audience.clone();
+    let expected_audience = record.client_id.clone();
     drop(records);
 
     let (holder_did, verification_method_id) =
@@ -9119,6 +9129,116 @@ mod tests {
             .expect("re-validation should not consume request object")
             .0;
         assert!(revalidated.valid);
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_request_object_rejects_custom_audience_override() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+
+        let error = create_oidc4vp_request_object(
+            State(state),
+            Json(Oidc4VpRequestObjectRequest {
+                client_id: "wallet-ui".to_string(),
+                response_uri: Some("http://localhost:3000/callback".to_string()),
+                redirect_uri: None,
+                response_mode: "direct_post".to_string(),
+                nonce: "nonce-oidc4vp-aud".to_string(),
+                state: "state-oidc4vp-aud".to_string(),
+                session_id: "session-oidc4vp-aud".to_string(),
+                scope: Some("openid".to_string()),
+                audience: Some("wallet-audience".to_string()),
+                presentation_definition: Some(json!({
+                    "id": "pd-1",
+                    "input_descriptors": []
+                })),
+                dcql: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect_err("custom audience override should be rejected");
+
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("audience override"), "{message}");
+            }
+            _ => panic!("expected bad request for custom audience override"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_request_object_validation_rejects_aud_client_id_mismatch() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post".to_string(),
+            nonce: "nonce-oidc4vp-aud-mismatch".to_string(),
+            state: "state-oidc4vp-aud-mismatch".to_string(),
+            session_id: "session-aud-mismatch".to_string(),
+            scope: Some("openid".to_string()),
+            audience: None,
+            presentation_definition: Some(json!({
+                "id": "pd-1",
+                "input_descriptors": []
+            })),
+            dcql: None,
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("request_object creation should succeed")
+                .0;
+
+        let mut tampered_claims: Oidc4VpRequestObjectClaims = serde_json::from_value(
+            decode_and_verify_jwt(&state, &created.request_object)
+                .expect("decode created request object"),
+        )
+        .expect("parse request-object claims");
+        tampered_claims.aud = "attacker-client".to_string();
+        let tampered_request_object = sign_jwt(
+            &tampered_claims,
+            "oauth-authz-req+jwt",
+            state.active_signing_key().expect("active signing key"),
+        )
+        .expect("sign tampered request-object");
+
+        let error = validate_oidc4vp_request_object(
+            State(state),
+            Json(Oidc4VpValidateRequestObjectRequest {
+                request_object: tampered_request_object,
+                request_object_id: created.request_object_id,
+                client_id: create_request.client_id,
+                response_uri: create_request.response_uri,
+                redirect_uri: create_request.redirect_uri,
+                nonce: create_request.nonce,
+                state: create_request.state,
+                session_id: create_request.session_id,
+            }),
+        )
+        .await
+        .expect_err("aud/client_id mismatch must fail validation");
+
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("aud binding"), "{message}");
+            }
+            _ => panic!("expected bad request for aud/client_id mismatch"),
+        }
     }
 
     #[tokio::test]

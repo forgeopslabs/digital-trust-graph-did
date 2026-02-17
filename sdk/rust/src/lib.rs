@@ -1289,7 +1289,7 @@ mod tests {
                 state: "state-1".to_string(),
                 session_id: "session-1".to_string(),
                 scope: Some("openid did_auth".to_string()),
-                audience: Some("wallet-ui".to_string()),
+                audience: None,
                 presentation_definition: None,
                 dcql: Some(json!({
                     "credentials": [{

@@ -197,6 +197,7 @@ pub struct Oidc4VpRequestObjectRequest {
     #[serde(alias = "session_id")]
     pub session_id: String,
     pub scope: Option<String>,
+    // Compatibility-only field. OIDC4VP final profile derives request-object aud from client_id.
     pub audience: Option<String>,
     #[serde(alias = "presentation_definition")]
     pub presentation_definition: Option<Value>,

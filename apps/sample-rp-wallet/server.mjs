@@ -358,7 +358,6 @@ async function runOidc4Flow() {
     state,
     sessionId,
     scope: config.scope,
-    audience: config.clientId,
     presentationDefinition: useCompatibilityMode
       ? {
           id: "sample-presentation-definition",
