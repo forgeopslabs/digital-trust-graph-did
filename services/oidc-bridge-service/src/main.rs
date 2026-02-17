@@ -10921,6 +10921,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_endpoint_accepts_hyphenated_pre_authorized_code_parameter() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind hyphenated-token test listener");
+        let addr = listener
+            .local_addr()
+            .expect("hyphenated-token test local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("hyphenated-token test server should run");
+        });
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/token"))
+            .form(&[
+                ("grant_type", PRE_AUTHORIZED_CODE_GRANT_TYPE),
+                ("pre-authorized_code", "missing-offer"),
+                ("client_id", "wallet-ui"),
+            ])
+            .send()
+            .await
+            .expect("token request should return response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = response.json().await.expect("token error body");
+        assert_eq!(body["error"], json!("invalid_grant"));
+        assert!(
+            body["error_description"]
+                .as_str()
+                .is_some_and(|value| value.contains("invalid pre-authorized code"))
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn token_endpoint_rejects_client_secret_auth_mode_for_pre_authorized_grant() {
         let state = AppState::new(
             "http://127.0.0.1:1".to_string(),

@@ -396,18 +396,10 @@ Expected policy fields:
 ```bash
 TOKEN_RESPONSE_IDENTIFIED="$(
   curl -sS "${BASE_AUTH}/token" \
-    -H 'content-type: application/json' \
-    --data "$(
-      jq -n \
-        --arg grantType "urn:ietf:params:oauth:grant-type:pre-authorized_code" \
-        --arg preAuthorizedCode "${PRE_AUTHORIZED_CODE}" \
-        --arg clientId "${CLIENT_ID}" \
-        '{
-          grantType: $grantType,
-          preAuthorizedCode: $preAuthorizedCode,
-          clientId: $clientId
-        }'
-    )"
+    -H 'content-type: application/x-www-form-urlencoded' \
+    --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+    --data-urlencode "pre-authorized_code=${PRE_AUTHORIZED_CODE}" \
+    --data-urlencode "client_id=${CLIENT_ID}"
 )"
 printf '%s' "${TOKEN_RESPONSE_IDENTIFIED}" | jq .
 ```
@@ -417,19 +409,16 @@ printf '%s' "${TOKEN_RESPONSE_IDENTIFIED}" | jq .
 ```bash
 TOKEN_RESPONSE_ANONYMOUS="$(
   curl -sS "${BASE_AUTH}/token" \
-    -H 'content-type: application/json' \
-    --data "$(
-      jq -n \
-        --arg grantType "urn:ietf:params:oauth:grant-type:pre-authorized_code" \
-        --arg preAuthorizedCode "${PRE_AUTHORIZED_CODE}" \
-        '{
-          grantType: $grantType,
-          preAuthorizedCode: $preAuthorizedCode
-        }'
-    )"
+    -H 'content-type: application/x-www-form-urlencoded' \
+    --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+    --data-urlencode "pre-authorized_code=${PRE_AUTHORIZED_CODE}"
 )"
 printf '%s' "${TOKEN_RESPONSE_ANONYMOUS}" | jq .
 ```
+
+Compatibility note:
+- Standard parameter name is `pre-authorized_code`.
+- Temporary migration alias `pre_authorized_code` is still accepted.
 
 If metadata reports `pre_authorized_grant_anonymous_access_supported: false`, the anonymous request above is rejected with `invalid_request`.
 
@@ -447,20 +436,11 @@ Client-identified rotation:
 ```bash
 ROTATED_TOKEN_RESPONSE_IDENTIFIED="$(
   curl -sS "${BASE_AUTH}/token" \
-    -H 'content-type: application/json' \
-    --data "$(
-      jq -n \
-        --arg grantType "urn:ietf:params:oauth:grant-type:pre-authorized_code" \
-        --arg preAuthorizedCode "${PRE_AUTHORIZED_CODE}" \
-        --arg clientId "${CLIENT_ID}" \
-        --arg cNonce "${C_NONCE}" \
-        '{
-          grantType: $grantType,
-          preAuthorizedCode: $preAuthorizedCode,
-          clientId: $clientId,
-          cNonce: $cNonce
-        }'
-    )"
+    -H 'content-type: application/x-www-form-urlencoded' \
+    --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+    --data-urlencode "pre-authorized_code=${PRE_AUTHORIZED_CODE}" \
+    --data-urlencode "client_id=${CLIENT_ID}" \
+    --data-urlencode "c_nonce=${C_NONCE}"
 )"
 printf '%s' "${ROTATED_TOKEN_RESPONSE_IDENTIFIED}" | jq .
 ```
@@ -470,18 +450,10 @@ Anonymous rotation (only when anonymous mode is enabled by metadata):
 ```bash
 ROTATED_TOKEN_RESPONSE_ANONYMOUS="$(
   curl -sS "${BASE_AUTH}/token" \
-    -H 'content-type: application/json' \
-    --data "$(
-      jq -n \
-        --arg grantType "urn:ietf:params:oauth:grant-type:pre-authorized_code" \
-        --arg preAuthorizedCode "${PRE_AUTHORIZED_CODE}" \
-        --arg cNonce "${C_NONCE}" \
-        '{
-          grantType: $grantType,
-          preAuthorizedCode: $preAuthorizedCode,
-          cNonce: $cNonce
-        }'
-    )"
+    -H 'content-type: application/x-www-form-urlencoded' \
+    --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:pre-authorized_code" \
+    --data-urlencode "pre-authorized_code=${PRE_AUTHORIZED_CODE}" \
+    --data-urlencode "c_nonce=${C_NONCE}"
 )"
 printf '%s' "${ROTATED_TOKEN_RESPONSE_ANONYMOUS}" | jq .
 ```
@@ -498,7 +470,7 @@ Unsupported auth-mode check (`client_secret`) should fail with OAuth error `unau
 curl -sS "${BASE_AUTH}/token" \
   -H 'content-type: application/x-www-form-urlencoded' \
   --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:pre-authorized_code" \
-  --data-urlencode "pre_authorized_code=${PRE_AUTHORIZED_CODE}" \
+  --data-urlencode "pre-authorized_code=${PRE_AUTHORIZED_CODE}" \
   --data-urlencode "client_id=${CLIENT_ID}" \
   --data-urlencode "client_secret=not-supported" | jq .
 ```

@@ -457,14 +457,15 @@ async function runOidc4Flow() {
     throw new Error(errorDetails("oidc4vci credential-offer get", credentialOfferDocumentResult));
   }
 
+  const tokenForm = new URLSearchParams({
+    grant_type: "urn:ietf:params:oauth:grant-type:pre-authorized_code",
+    "pre-authorized_code": offer.preAuthorizedCode,
+    client_id: config.clientId
+  });
   const tokenResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/token`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      grantType: "urn:ietf:params:oauth:grant-type:pre-authorized_code",
-      preAuthorizedCode: offer.preAuthorizedCode,
-      clientId: config.clientId
-    })
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: tokenForm.toString()
   });
   if (!tokenResult.ok) {
     throw new Error(errorDetails("oidc4vci token exchange", tokenResult));

@@ -136,24 +136,33 @@ pub struct VerifyResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRequest {
-    #[serde(alias = "grant_type")]
+    #[serde(rename = "grant_type")]
+    #[serde(alias = "grantType")]
     pub grant_type: String,
     pub code: Option<String>,
+    #[serde(rename = "pre-authorized_code")]
     #[serde(alias = "pre_authorized_code")]
+    #[serde(alias = "preAuthorizedCode")]
     pub pre_authorized_code: Option<String>,
-    #[serde(alias = "tx_code")]
+    #[serde(rename = "tx_code")]
+    #[serde(alias = "txCode")]
     pub tx_code: Option<String>,
     #[serde(default)]
-    #[serde(alias = "client_id")]
+    #[serde(rename = "client_id")]
+    #[serde(alias = "clientId")]
     pub client_id: String,
     #[serde(default)]
-    #[serde(alias = "client_secret")]
+    #[serde(rename = "client_secret")]
+    #[serde(alias = "clientSecret")]
     pub client_secret: Option<String>,
-    #[serde(alias = "redirect_uri")]
+    #[serde(rename = "redirect_uri")]
+    #[serde(alias = "redirectUri")]
     pub redirect_uri: Option<String>,
-    #[serde(alias = "code_verifier")]
+    #[serde(rename = "code_verifier")]
+    #[serde(alias = "codeVerifier")]
     pub code_verifier: Option<String>,
-    #[serde(alias = "c_nonce")]
+    #[serde(rename = "c_nonce")]
+    #[serde(alias = "cNonce")]
     pub c_nonce: Option<String>,
 }
 
@@ -609,6 +618,49 @@ mod tests {
     }
 
     #[test]
+    fn token_request_supports_hyphenated_pre_authorized_grant_fields() {
+        let payload = json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:pre-authorized_code",
+            "pre-authorized_code": "pre-auth-std-1",
+            "tx_code": "654321",
+            "client_id": "wallet-ui"
+        });
+
+        let request: TokenRequest = serde_json::from_value(payload)
+            .expect("hyphenated pre-authorized token payload should deserialize");
+        assert_eq!(
+            request.grant_type,
+            "urn:ietf:params:oauth:grant-type:pre-authorized_code"
+        );
+        assert_eq!(
+            request.pre_authorized_code.as_deref(),
+            Some("pre-auth-std-1")
+        );
+        assert_eq!(request.tx_code.as_deref(), Some("654321"));
+    }
+
+    #[test]
+    fn token_request_supports_legacy_camel_case_aliases() {
+        let payload = json!({
+            "grantType": "urn:ietf:params:oauth:grant-type:pre-authorized_code",
+            "preAuthorizedCode": "pre-auth-camel-1",
+            "clientId": "wallet-ui"
+        });
+
+        let request: TokenRequest =
+            serde_json::from_value(payload).expect("camelCase token payload should deserialize");
+        assert_eq!(
+            request.grant_type,
+            "urn:ietf:params:oauth:grant-type:pre-authorized_code"
+        );
+        assert_eq!(
+            request.pre_authorized_code.as_deref(),
+            Some("pre-auth-camel-1")
+        );
+        assert_eq!(request.client_id, "wallet-ui");
+    }
+
+    #[test]
     fn token_request_allows_omitted_client_id_for_anonymous_mode() {
         let payload = json!({
             "grant_type": "urn:ietf:params:oauth:grant-type:pre-authorized_code",
@@ -628,6 +680,33 @@ mod tests {
         );
         assert_eq!(request.client_id, "");
         assert_eq!(request.client_secret.as_deref(), Some("legacy-secret"));
+    }
+
+    #[test]
+    fn token_request_serializes_with_standard_parameter_names() {
+        let request = TokenRequest {
+            grant_type: "urn:ietf:params:oauth:grant-type:pre-authorized_code".to_string(),
+            code: None,
+            pre_authorized_code: Some("pre-auth-std-2".to_string()),
+            tx_code: Some("111222".to_string()),
+            client_id: "wallet-ui".to_string(),
+            client_secret: None,
+            redirect_uri: None,
+            code_verifier: None,
+            c_nonce: Some("nonce-1".to_string()),
+        };
+        let payload = serde_json::to_value(&request).expect("token request should serialize");
+        assert_eq!(
+            payload["grant_type"],
+            json!("urn:ietf:params:oauth:grant-type:pre-authorized_code")
+        );
+        assert_eq!(payload["pre-authorized_code"], json!("pre-auth-std-2"));
+        assert_eq!(payload["client_id"], json!("wallet-ui"));
+        assert_eq!(payload["tx_code"], json!("111222"));
+        assert_eq!(payload["c_nonce"], json!("nonce-1"));
+        assert!(payload.get("grantType").is_none());
+        assert!(payload.get("pre_authorized_code").is_none());
+        assert!(payload.get("preAuthorizedCode").is_none());
     }
 
     #[test]
