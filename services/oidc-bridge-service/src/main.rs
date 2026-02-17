@@ -1746,6 +1746,7 @@ impl RateLimiter {
             "oidc4vp_direct_post_response"
                 | "oidc4vp_direct_post_jwt_response"
                 | "oidc4vci_credential_issue"
+                | "oidc4vci_nonce_issue"
         ) {
             self.max_requests
                 .min(DEFAULT_HIGH_RISK_OIDC_RATE_LIMIT_MAX_REQUESTS)
@@ -1996,6 +1997,10 @@ fn build_app(state: AppState) -> Router {
             "/oidc4vci/credential-offers/{offer_id}",
             get(get_oidc4vci_credential_offer),
         )
+        .route(
+            "/oidc4vci/nonce",
+            get(issue_oidc4vci_nonce_get).post(issue_oidc4vci_nonce_post),
+        )
         .route("/oidc4vci/credentials", post(issue_oidc4vci_credential))
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
@@ -2073,6 +2078,9 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "rateLimitHighRiskOidcMaxRequests": state
             .rate_limiter
             .max_requests_for_scope("oidc4vci_credential_issue"),
+        "rateLimitHighRiskOidcNonceMaxRequests": state
+            .rate_limiter
+            .max_requests_for_scope("oidc4vci_nonce_issue"),
         "resolverBaseUrl": state.resolver_base_url
     })))
 }
@@ -2139,6 +2147,7 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "request_object_signing_alg_values_supported": ["EdDSA"],
         "credential_issuer": state.issuer,
         "credential_endpoint": format!("{}/oidc4vci/credentials", state.issuer),
+        "nonce_endpoint": format!("{}/oidc4vci/nonce", state.issuer),
         "credential_offer_endpoint": format!("{}/oidc4vci/credential-offers", state.issuer),
         "credential_issuer_metadata_endpoint": format!("{}/.well-known/openid-credential-issuer", state.issuer),
         "vp_formats_supported": {
@@ -2209,6 +2218,7 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
         "token_endpoint": format!("{}/token", state.issuer),
         "jwks_uri": format!("{}/jwks.json", state.issuer),
         "credential_endpoint": format!("{}/oidc4vci/credentials", state.issuer),
+        "nonce_endpoint": format!("{}/oidc4vci/nonce", state.issuer),
         "credential_offer_endpoint": format!("{}/oidc4vci/credential-offers", state.issuer),
         "credential_configurations_supported": credential_configurations_supported,
         "legacy_contract_compat": state.oidc4vci_legacy_contract_compat,
@@ -2572,6 +2582,28 @@ fn extract_bearer_access_token(headers: &HeaderMap) -> Result<String, ApiError> 
     Ok(token.trim().to_string())
 }
 
+fn validate_oidc4vci_access_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AccessTokenValidationClaims, ApiError> {
+    let access_token = extract_bearer_access_token(headers)?;
+    let access_token_claims_value = decode_and_verify_jwt(state, &access_token).map_err(|_| {
+        ApiError::BadRequest("access_token signature verification failed".to_string())
+    })?;
+    let access_token_claims: AccessTokenValidationClaims =
+        serde_json::from_value(access_token_claims_value)
+            .map_err(|_| ApiError::BadRequest("access_token claims are invalid".to_string()))?;
+    if access_token_claims.token_use != "access" {
+        return Err(ApiError::BadRequest(
+            "access_token token_use must be access".to_string(),
+        ));
+    }
+    if access_token_claims.exp < Utc::now().timestamp() {
+        return Err(ApiError::BadRequest("access_token has expired".to_string()));
+    }
+    Ok(access_token_claims)
+}
+
 async fn verify_oidc4vci_proof_jwt(
     state: &AppState,
     proof_jwt: &str,
@@ -2711,21 +2743,7 @@ async fn issue_oidc4vci_credential_internal(
         )));
     }
 
-    let access_token = extract_bearer_access_token(&headers)?;
-    let access_token_claims_value = decode_and_verify_jwt(&state, &access_token).map_err(|_| {
-        ApiError::BadRequest("access_token signature verification failed".to_string())
-    })?;
-    let access_token_claims: AccessTokenValidationClaims =
-        serde_json::from_value(access_token_claims_value)
-            .map_err(|_| ApiError::BadRequest("access_token claims are invalid".to_string()))?;
-    if access_token_claims.token_use != "access" {
-        return Err(ApiError::BadRequest(
-            "access_token token_use must be access".to_string(),
-        ));
-    }
-    if access_token_claims.exp < Utc::now().timestamp() {
-        return Err(ApiError::BadRequest("access_token has expired".to_string()));
-    }
+    let access_token_claims = validate_oidc4vci_access_token(&state, &headers)?;
     let expected_scope = format!("credential:{credential_configuration_id}");
     if !access_token_claims
         .scope
@@ -2867,6 +2885,153 @@ async fn issue_oidc4vci_credential_internal(
         c_nonce: Some(next_c_nonce),
         c_nonce_expires_in: Some(next_c_nonce_expires_in),
     }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct Oidc4VciNonceRequest {
+    #[serde(default)]
+    #[serde(alias = "cNonce")]
+    c_nonce: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Oidc4VciNonceResponse {
+    c_nonce: String,
+    c_nonce_expires_in: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Oidc4VciNonceErrorResponse {
+    error: String,
+    error_description: String,
+}
+
+async fn issue_oidc4vci_nonce_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    issue_oidc4vci_nonce_response(state, headers, None).await
+}
+
+async fn issue_oidc4vci_nonce_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Option<Json<Oidc4VciNonceRequest>>,
+) -> Response {
+    let requested_nonce = payload.and_then(|Json(request)| request.c_nonce);
+    issue_oidc4vci_nonce_response(state, headers, requested_nonce).await
+}
+
+async fn issue_oidc4vci_nonce_response(
+    state: AppState,
+    headers: HeaderMap,
+    requested_nonce: Option<String>,
+) -> Response {
+    match issue_oidc4vci_nonce_internal(&state, &headers, requested_nonce).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => oidc4vci_nonce_error_response(error),
+    }
+}
+
+async fn issue_oidc4vci_nonce_internal(
+    state: &AppState,
+    headers: &HeaderMap,
+    requested_nonce: Option<String>,
+) -> Result<Oidc4VciNonceResponse, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+
+    let access_token_claims = validate_oidc4vci_access_token(state, headers)?;
+    let session_id = access_token_claims
+        .issuance_session_id
+        .clone()
+        .ok_or_else(|| {
+            ApiError::BadRequest("access_token missing issuance session binding".to_string())
+        })?;
+    let nonce_record = state
+        .oidc4vci_nonce_store
+        .read()
+        .await
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::BadRequest("c_nonce session not found for access_token".to_string())
+        })?;
+    if Utc::now() > nonce_record.expires_at {
+        state.oidc4vci_nonce_store.write().await.remove(&session_id);
+        return Err(ApiError::BadRequest("c_nonce has expired".to_string()));
+    }
+
+    let previous_nonce = if let Some(requested_nonce) = requested_nonce {
+        ensure_non_empty("c_nonce", &requested_nonce)?;
+        requested_nonce
+    } else {
+        nonce_record.c_nonce
+    };
+    let (c_nonce, c_nonce_expires_in) = state
+        .rotate_oidc4vci_c_nonce(
+            &session_id,
+            &access_token_claims.client_id,
+            previous_nonce.as_str(),
+        )
+        .await?;
+    info!(
+        event = "oidc4vci_nonce_issue",
+        result = "success",
+        client_id = %access_token_claims.client_id,
+        did = %access_token_claims.sub,
+        session_id = %session_id,
+        c_nonce_expires_in = c_nonce_expires_in,
+        "issued oidc4vci c_nonce from nonce endpoint"
+    );
+    Ok(Oidc4VciNonceResponse {
+        c_nonce,
+        c_nonce_expires_in,
+    })
+}
+
+fn oidc4vci_nonce_error_response(error: ApiError) -> Response {
+    let (status, error_code, description) = match error {
+        ApiError::BadRequest(message) => {
+            let error_code = if message.contains("Authorization")
+                || message.contains("access_token signature")
+                || message.contains("access_token token_use")
+                || message.contains("access_token has expired")
+                || message.contains("access_token missing issuance session binding")
+                || message.contains("c_nonce session not found for access_token")
+            {
+                "invalid_token"
+            } else if message.contains("c_nonce") {
+                "invalid_proof"
+            } else {
+                "invalid_request"
+            };
+            (StatusCode::BAD_REQUEST, error_code, message)
+        }
+        ApiError::Conflict(message) | ApiError::NotFound(message) => {
+            (StatusCode::BAD_REQUEST, "invalid_request", message)
+        }
+        ApiError::TooManyRequests(message) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow_down",
+            format!("rate limited: {message}"),
+        ),
+        ApiError::ServiceUnavailable(message) | ApiError::Upstream(message) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            message,
+        ),
+        ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, "server_error", message),
+    };
+
+    (
+        status,
+        Json(Oidc4VciNonceErrorResponse {
+            error: error_code.to_string(),
+            error_description: description,
+        }),
+    )
+        .into_response()
 }
 
 async fn jwks(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -5856,6 +6021,7 @@ fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static 
         ("POST", "/oidc4vp/response/direct-post") => Some("oidc4vp_direct_post_response"),
         ("POST", "/oidc4vp/response/direct-post.jwt") => Some("oidc4vp_direct_post_jwt_response"),
         ("POST", "/oidc4vci/credential-offers") => Some("oidc4vci_credential_offer_create"),
+        ("GET", "/oidc4vci/nonce") | ("POST", "/oidc4vci/nonce") => Some("oidc4vci_nonce_issue"),
         ("POST", "/oidc4vci/credentials") => Some("oidc4vci_credential_issue"),
         _ => None,
     }
@@ -7223,6 +7389,7 @@ mod tests {
             limiter.max_requests_for_scope("oidc4vci_credential_issue"),
             60
         );
+        assert_eq!(limiter.max_requests_for_scope("oidc4vci_nonce_issue"), 60);
         assert_eq!(
             limiter.max_requests_for_scope("oidc4vp_direct_post_response"),
             60
@@ -7635,6 +7802,10 @@ mod tests {
             json!("https://issuer.wallet.example/jwks.json")
         );
         assert_eq!(
+            metadata["nonce_endpoint"],
+            json!("https://issuer.wallet.example/oidc4vci/nonce")
+        );
+        assert_eq!(
             metadata["code_challenge_methods_supported"],
             json!([PKCE_CODE_CHALLENGE_METHOD_S256])
         );
@@ -7664,6 +7835,10 @@ mod tests {
         assert_eq!(
             oidc4vci_metadata["credential_endpoint"],
             json!("https://issuer.wallet.example/oidc4vci/credentials")
+        );
+        assert_eq!(
+            oidc4vci_metadata["nonce_endpoint"],
+            json!("https://issuer.wallet.example/oidc4vci/nonce")
         );
         assert_eq!(
             oidc4vci_metadata["credential_offer_endpoint"],
@@ -9139,6 +9314,196 @@ mod tests {
             }
             _ => panic!("expected bad request for expired c_nonce"),
         }
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_nonce_endpoint_rotates_nonce_and_matches_metadata_ttl() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let offer = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: "did:dtg:dev:nonce-endpoint".to_string(),
+                pre_authorized_code: Some("pre-auth-nonce-endpoint".to_string()),
+                issuer_state: None,
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("create nonce-endpoint offer")
+        .0;
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-nonce-endpoint".to_string()),
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("pre-authorized token should be issued");
+        let initial_nonce = token.c_nonce.clone().expect("token should include c_nonce");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("authorization header"),
+        );
+        let response = issue_oidc4vci_nonce_get(State(state.clone()), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("nonce endpoint response body");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&body).expect("parse nonce endpoint response");
+        let rotated_nonce = payload["c_nonce"]
+            .as_str()
+            .expect("response should include c_nonce");
+        assert!(!rotated_nonce.is_empty());
+        assert_ne!(rotated_nonce, initial_nonce);
+        assert_eq!(
+            payload["c_nonce_expires_in"],
+            json!(state.oidc4vci_c_nonce_ttl_seconds as u64)
+        );
+
+        let session_id = format!("credential_offer:{}", offer.offer_id);
+        let stored = state
+            .get_oidc4vci_nonce_for_test(&session_id)
+            .await
+            .expect("rotated nonce record should be persisted");
+        assert_eq!(stored.c_nonce, rotated_nonce);
+        assert_eq!(stored.client_id, "wallet-ui");
+
+        let metadata = oidc4vci_configuration(State(state)).await.0;
+        assert_eq!(
+            metadata["nonce_endpoint"],
+            json!("http://127.0.0.1:8082/oidc4vci/nonce")
+        );
+        assert_eq!(
+            metadata["c_nonce_expires_in"],
+            json!(DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS)
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_nonce_endpoint_maps_nonce_errors_deterministically() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let offer = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: "did:dtg:dev:nonce-endpoint-errors".to_string(),
+                pre_authorized_code: Some("pre-auth-nonce-errors".to_string()),
+                issuer_state: None,
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("create nonce endpoint error offer")
+        .0;
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-nonce-errors".to_string()),
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("pre-authorized token should be issued");
+        let initial_nonce = token.c_nonce.clone().expect("token should include c_nonce");
+        let session_id = format!("credential_offer:{}", offer.offer_id);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("authorization header"),
+        );
+
+        let mismatch_response = issue_oidc4vci_nonce_post(
+            State(state.clone()),
+            headers.clone(),
+            Some(Json(Oidc4VciNonceRequest {
+                c_nonce: Some("wrong-c-nonce".to_string()),
+            })),
+        )
+        .await;
+        assert_eq!(mismatch_response.status(), StatusCode::BAD_REQUEST);
+        let mismatch_body = to_bytes(mismatch_response.into_body(), usize::MAX)
+            .await
+            .expect("nonce mismatch body");
+        let mismatch_payload: serde_json::Value =
+            serde_json::from_slice(&mismatch_body).expect("parse mismatch nonce payload");
+        assert_eq!(mismatch_payload["error"], json!("invalid_proof"));
+        assert!(
+            mismatch_payload["error_description"]
+                .as_str()
+                .is_some_and(|value| value.contains("invalid c_nonce"))
+        );
+
+        state
+            .set_oidc4vci_nonce_expiry_for_test(&session_id, Utc::now() - Duration::seconds(1))
+            .await;
+        let expired_response = issue_oidc4vci_nonce_post(
+            State(state.clone()),
+            headers.clone(),
+            Some(Json(Oidc4VciNonceRequest {
+                c_nonce: Some(initial_nonce),
+            })),
+        )
+        .await;
+        assert_eq!(expired_response.status(), StatusCode::BAD_REQUEST);
+        let expired_body = to_bytes(expired_response.into_body(), usize::MAX)
+            .await
+            .expect("nonce expired body");
+        let expired_payload: serde_json::Value =
+            serde_json::from_slice(&expired_body).expect("parse expired nonce payload");
+        assert_eq!(expired_payload["error"], json!("invalid_proof"));
+        assert!(
+            expired_payload["error_description"]
+                .as_str()
+                .is_some_and(|value| value.contains("expired"))
+        );
+
+        let missing_response = issue_oidc4vci_nonce_get(State(state), headers).await;
+        assert_eq!(missing_response.status(), StatusCode::BAD_REQUEST);
+        let missing_body = to_bytes(missing_response.into_body(), usize::MAX)
+            .await
+            .expect("nonce missing body");
+        let missing_payload: serde_json::Value =
+            serde_json::from_slice(&missing_body).expect("parse missing nonce payload");
+        assert_eq!(missing_payload["error"], json!("invalid_token"));
+        assert!(
+            missing_payload["error_description"]
+                .as_str()
+                .is_some_and(|value| value.contains("session not found"))
+        );
     }
 
     #[tokio::test]

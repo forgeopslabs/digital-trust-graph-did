@@ -1010,6 +1010,10 @@ fn build_app(state: AppState) -> Router {
             post(proxy_oidc4vci_issue_credential),
         )
         .route(
+            "/v1/auth/oidc4vci/nonce",
+            get(proxy_oidc4vci_nonce_get).post(proxy_oidc4vci_nonce_post),
+        )
+        .route(
             "/v1/auth/oidc4vp/request-object",
             post(proxy_oidc4vp_request_object),
         )
@@ -1561,6 +1565,36 @@ async fn proxy_oidc4vci_issue_credential(
         .await?;
 
     let endpoint = format!("{}/oidc4vci/credentials", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_oidc4vci_nonce_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_oidc4vci_credential_issue", &headers, None, None)
+        .await?;
+
+    let endpoint = format!("{}/oidc4vci/nonce", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_oidc4vci_nonce_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_oidc4vci_credential_issue", &headers, None, None)
+        .await?;
+
+    let endpoint = format!("{}/oidc4vci/nonce", state.oidc_base_url);
     proxy_upstream(&state, "oidc", headers, || {
         state.http.post(&endpoint).json(&payload)
     })
@@ -2463,6 +2497,10 @@ mod tests {
             oidc4vci_metadata_payload["credential_issuer"],
             json!("https://issuer.wallet.example")
         );
+        assert_eq!(
+            oidc4vci_metadata_payload["nonce_endpoint"],
+            json!("https://issuer.wallet.example/oidc4vci/nonce")
+        );
         assert!(
             oidc4vci_metadata_payload["credential_configurations_supported"]["IdentityCredential"]
                 .is_object()
@@ -2542,6 +2580,17 @@ mod tests {
             json!("stub-sd-jwt")
         );
         assert_eq!(credential_issue_payload["cNonce"], json!("nonce-next-1"));
+
+        let nonce_response = client
+            .get(format!("{gateway_url}/v1/auth/oidc4vci/nonce"))
+            .header("authorization", "Bearer access-token-1")
+            .send()
+            .await
+            .expect("nonce endpoint response");
+        assert_eq!(nonce_response.status(), StatusCode::OK);
+        let nonce_payload: Value = nonce_response.json().await.expect("nonce endpoint payload");
+        assert_eq!(nonce_payload["c_nonce"], json!("nonce-next-2"));
+        assert_eq!(nonce_payload["c_nonce_expires_in"], json!(120));
 
         let create_payload = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
@@ -3056,6 +3105,7 @@ mod tests {
                         Json(json!({
                             "credential_issuer": "https://issuer.wallet.example",
                             "credential_endpoint": "https://issuer.wallet.example/oidc4vci/credentials",
+                            "nonce_endpoint": "https://issuer.wallet.example/oidc4vci/nonce",
                             "credential_offer_endpoint": "https://issuer.wallet.example/oidc4vci/credential-offers",
                             "credential_configurations_supported": {
                                 "IdentityCredential": {
@@ -3116,6 +3166,51 @@ mod tests {
                             "credential_subject": {
                                 "id": "did:dtg:dev:alice"
                             }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vci/nonce",
+                get(|headers: HeaderMap| async move {
+                    if headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer access-token-1")
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "error": "invalid_token"
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "c_nonce": "nonce-next-2",
+                            "c_nonce_expires_in": 120
+                        })),
+                    )
+                })
+                .post(|headers: HeaderMap| async move {
+                    if headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer access-token-1")
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "error": "invalid_token"
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "c_nonce": "nonce-next-2",
+                            "c_nonce_expires_in": 120
                         })),
                     )
                 }),
