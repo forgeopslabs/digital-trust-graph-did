@@ -3849,15 +3849,10 @@ async fn validate_oidc4vp_request_object(
         ));
     }
 
-    let mut records = state.oidc4vp_request_objects.write().await;
+    let records = state.oidc4vp_request_objects.read().await;
     let record = records
-        .get_mut(&request.request_object_id)
+        .get(&request.request_object_id)
         .ok_or_else(|| ApiError::BadRequest("unknown request_object_id".to_string()))?;
-    if record.used {
-        return Err(ApiError::Conflict(
-            "request_object has already been consumed".to_string(),
-        ));
-    }
     if Utc::now() > record.expires_at {
         return Err(ApiError::BadRequest(
             "request_object has expired".to_string(),
@@ -3877,8 +3872,6 @@ async fn validate_oidc4vp_request_object(
             "request_object record binding mismatch".to_string(),
         ));
     }
-    record.used = true;
-
     Ok(Json(Oidc4VpValidateRequestObjectResponse {
         valid: true,
         reason: None,
@@ -8787,7 +8780,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oidc4vp_request_object_roundtrip_validates_binding_and_prevents_replay() {
+    async fn oidc4vp_request_object_roundtrip_validates_binding_without_consuming() {
         let state = AppState::new(
             "http://127.0.0.1:1".to_string(),
             DEFAULT_CHALLENGE_TTL_SECONDS,
@@ -8851,15 +8844,11 @@ mod tests {
         assert_eq!(claims["session_id"], json!("session-123"));
         assert_eq!(claims["nonce"], json!("nonce-oidc4vp"));
 
-        let replay_error = validate_oidc4vp_request_object(State(state), Json(validate_request))
+        let revalidated = validate_oidc4vp_request_object(State(state), Json(validate_request))
             .await
-            .expect_err("replay validation should be rejected");
-        match replay_error {
-            ApiError::Conflict(message) => {
-                assert!(message.contains("already been consumed"), "{message}");
-            }
-            _ => panic!("expected conflict for consumed request object"),
-        }
+            .expect("re-validation should not consume request object")
+            .0;
+        assert!(revalidated.valid);
     }
 
     #[tokio::test]
@@ -9170,6 +9159,23 @@ mod tests {
                 .await
                 .expect("create request-object")
                 .0;
+        let validated = validate_oidc4vp_request_object(
+            State(state.clone()),
+            Json(Oidc4VpValidateRequestObjectRequest {
+                request_object: created.request_object.clone(),
+                request_object_id: created.request_object_id.clone(),
+                client_id: create_request.client_id.clone(),
+                response_uri: create_request.response_uri.clone(),
+                redirect_uri: create_request.redirect_uri.clone(),
+                nonce: create_request.nonce.clone(),
+                state: create_request.state.clone(),
+                session_id: create_request.session_id.clone(),
+            }),
+        )
+        .await
+        .expect("validate before direct_post should succeed")
+        .0;
+        assert!(validated.valid);
         let vp_token = sign_test_vp_token(
             &resolver_signing_key,
             &verification_method_id,
@@ -9548,6 +9554,23 @@ mod tests {
                 .await
                 .expect("create request-object")
                 .0;
+        let validated = validate_oidc4vp_request_object(
+            State(state.clone()),
+            Json(Oidc4VpValidateRequestObjectRequest {
+                request_object: created.request_object.clone(),
+                request_object_id: created.request_object_id.clone(),
+                client_id: create_request.client_id.clone(),
+                response_uri: create_request.response_uri.clone(),
+                redirect_uri: create_request.redirect_uri.clone(),
+                nonce: create_request.nonce.clone(),
+                state: create_request.state.clone(),
+                session_id: create_request.session_id.clone(),
+            }),
+        )
+        .await
+        .expect("validate before direct_post.jwt should succeed")
+        .0;
+        assert!(validated.valid);
         let vp_token = sign_test_vp_token(
             &resolver_signing_key,
             &verification_method_id,
