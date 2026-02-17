@@ -3746,6 +3746,78 @@ fn decode_and_verify_jwt(state: &AppState, token: &str) -> Result<serde_json::Va
         .map_err(|_| ApiError::BadRequest("request_object payload is not valid JSON".to_string()))
 }
 
+async fn decode_and_verify_oidc4vp_direct_post_jwt(
+    state: &AppState,
+    response_jwt: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let parts: Vec<&str> = response_jwt.split('.').collect();
+    if parts.len() == 5 {
+        return Err(ApiError::BadRequest(
+            "encrypted direct_post.jwt responses are not enabled".to_string(),
+        ));
+    }
+    if parts.len() != 3 {
+        return Err(ApiError::BadRequest(
+            "direct_post.jwt is not a valid compact JWT".to_string(),
+        ));
+    }
+
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .map_err(|_| ApiError::BadRequest("direct_post.jwt header is invalid base64url".to_string()))?;
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| ApiError::BadRequest("direct_post.jwt payload is invalid base64url".to_string()))?;
+    let signature_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| ApiError::BadRequest("direct_post.jwt signature is invalid base64url".to_string()))?;
+
+    let header: JwtDecodedHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| ApiError::BadRequest("direct_post.jwt header is invalid JSON".to_string()))?;
+    if header.alg != "EdDSA" {
+        return Err(ApiError::BadRequest(
+            "direct_post.jwt must use EdDSA".to_string(),
+        ));
+    }
+    ensure_non_empty("direct_post.jwt.kid", &header.kid)?;
+
+    let signature = Signature::from_slice(&signature_bytes).map_err(|_| {
+        ApiError::BadRequest("direct_post.jwt signature length is invalid".to_string())
+    })?;
+    if let Some(signing_key) = state
+        .token_signing_keys
+        .iter()
+        .find(|candidate| candidate.kid == header.kid)
+    {
+        signing_key
+            .signing_key
+            .verifying_key()
+            .verify(signing_input.as_bytes(), &signature)
+            .map_err(|_| {
+                ApiError::BadRequest("direct_post.jwt signature verification failed".to_string())
+            })?;
+    } else {
+        let Some((did, _)) = header.kid.split_once('#') else {
+            return Err(ApiError::BadRequest(
+                "direct_post.jwt kid must be a DID URL with fragment".to_string(),
+            ));
+        };
+        let verification_context = resolve_verification_context(state, did, &header.kid)
+            .await
+            .map_err(|(error, _)| error)?;
+        verification_context
+            .verifying_key
+            .verify(signing_input.as_bytes(), &signature)
+            .map_err(|_| {
+                ApiError::BadRequest("direct_post.jwt signature verification failed".to_string())
+            })?;
+    }
+
+    serde_json::from_slice(&payload_bytes)
+        .map_err(|_| ApiError::BadRequest("direct_post.jwt claims are invalid JSON".to_string()))
+}
+
 async fn create_oidc4vp_request_object(
     State(state): State<AppState>,
     Json(request): Json<Oidc4VpRequestObjectRequest>,
@@ -3947,6 +4019,8 @@ struct Oidc4VpDirectPostJwtClaims {
     request_object_id: Option<String>,
     #[serde(default)]
     client_id: Option<String>,
+    #[serde(default)]
+    aud: Option<JwtAudienceClaim>,
     response_uri: Option<String>,
     #[serde(default)]
     redirect_uri: Option<String>,
@@ -4127,7 +4201,7 @@ async fn resolve_oidc4vp_record_by_state(
     Ok(matches.remove(0))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum JwtAudienceClaim {
     Single(String),
@@ -4460,15 +4534,34 @@ async fn process_oidc4vp_submission(
             "response_mode does not match request_object".to_string(),
         ));
     }
-    if record.client_id != binding.client_id
-        || record.response_uri != response_uri
-        || record.nonce != binding.nonce
-        || record.state != binding.state_value
-        || record.session_id != binding.session_id
-        || record.transaction_id != binding.transaction_id
-    {
+    if record.client_id != binding.client_id {
         return Err(ApiError::BadRequest(
-            "oidc4vp response binding does not match request_object".to_string(),
+            "client_id binding does not match request_object".to_string(),
+        ));
+    }
+    if record.response_uri != response_uri {
+        return Err(ApiError::BadRequest(
+            "response_uri binding does not match request_object".to_string(),
+        ));
+    }
+    if record.nonce != binding.nonce {
+        return Err(ApiError::BadRequest(
+            "nonce binding does not match request_object".to_string(),
+        ));
+    }
+    if record.state != binding.state_value {
+        return Err(ApiError::BadRequest(
+            "state binding does not match request_object".to_string(),
+        ));
+    }
+    if record.session_id != binding.session_id {
+        return Err(ApiError::BadRequest(
+            "session_id binding does not match request_object".to_string(),
+        ));
+    }
+    if record.transaction_id != binding.transaction_id {
+        return Err(ApiError::BadRequest(
+            "transaction_id binding does not match request_object".to_string(),
         ));
     }
     validate_dcql_presentation_submission_mapping(
@@ -4708,7 +4801,10 @@ async fn handle_oidc4vp_direct_post_jwt_response(
     };
     ensure_non_empty("response_jwt", &response_jwt)?;
 
-    let claims_value = decode_and_verify_jwt(&state, &response_jwt).inspect_err(|error| {
+    let claims_value =
+        decode_and_verify_oidc4vp_direct_post_jwt(&state, &response_jwt)
+            .await
+            .inspect_err(|error| {
         warn!(
             event = "oidc4vp_submission",
             result = "rejected",
@@ -4809,6 +4905,21 @@ async fn handle_oidc4vp_direct_post_jwt_response(
         .ok_or_else(|| ApiError::BadRequest("request_object_id is required".to_string()))?;
     let client_id =
         client_id.ok_or_else(|| ApiError::BadRequest("client_id is required".to_string()))?;
+    let Some(aud_claim) = claims.aud.as_ref() else {
+        return Err(ApiError::BadRequest(
+            "aud is required for direct_post.jwt response".to_string(),
+        ));
+    };
+    if aud_claim.is_empty() {
+        return Err(ApiError::BadRequest(
+            "direct_post.jwt aud must not be empty".to_string(),
+        ));
+    }
+    if !aud_claim.contains(&client_id) {
+        return Err(ApiError::BadRequest(
+            "direct_post.jwt aud does not match client_id".to_string(),
+        ));
+    }
     let nonce = nonce.ok_or_else(|| ApiError::BadRequest("nonce is required".to_string()))?;
     let state_value =
         state_value.ok_or_else(|| ApiError::BadRequest("state is required".to_string()))?;
@@ -10208,29 +10319,38 @@ mod tests {
             &create_request.nonce,
             (Utc::now() + Duration::seconds(120)).timestamp(),
         );
-        let signing_key = state.active_signing_key().expect("active signing key");
-        let jwt_claims = Oidc4VpDirectPostJwtClaims {
-            request_object_id: Some(created.request_object_id.clone()),
-            client_id: Some(create_request.client_id.clone()),
-            response_uri: create_request.response_uri.clone(),
-            redirect_uri: create_request.redirect_uri.clone(),
-            nonce: Some(create_request.nonce.clone()),
-            state: Some(create_request.state.clone()),
-            session_id: Some(create_request.session_id.clone()),
-            transaction_id: Some(created.transaction_id.clone()),
-            vp_token,
-            presentation_submission: json!({
-                "id": "submission-jwt-1",
-                "descriptor_map": [{
-                    "id": "input-jwt-1",
-                    "path": "$.vp_token",
-                    "format": "jwt_vp_json"
-                }]
-            }),
-            exp: Some((Utc::now() + Duration::seconds(120)).timestamp()),
+        let direct_post_claims = |audience: &str, exp: i64| {
+            json!({
+                "request_object_id": created.request_object_id.clone(),
+                "client_id": create_request.client_id.clone(),
+                "aud": audience,
+                "response_uri": create_request.response_uri.clone(),
+                "redirect_uri": create_request.redirect_uri.clone(),
+                "nonce": create_request.nonce.clone(),
+                "state": create_request.state.clone(),
+                "session_id": create_request.session_id.clone(),
+                "transaction_id": created.transaction_id.clone(),
+                "vp_token": vp_token.clone(),
+                "presentation_submission": {
+                    "id": "submission-jwt-1",
+                    "descriptor_map": [{
+                        "id": "input-jwt-1",
+                        "path": "$.vp_token",
+                        "format": "jwt_vp_json"
+                    }]
+                },
+                "exp": exp
+            })
         };
-        let response_jwt = sign_jwt(&jwt_claims, "vp_token+jwt", signing_key)
-            .expect("sign direct_post.jwt response");
+        let response_jwt = sign_compact_jwt_with_did_key(
+            &resolver_signing_key,
+            &verification_method_id,
+            "vp_token+jwt",
+            direct_post_claims(
+                &create_request.client_id,
+                (Utc::now() + Duration::seconds(120)).timestamp(),
+            ),
+        );
         let accepted = handle_oidc4vp_direct_post_jwt_response(
             State(state.clone()),
             json_headers(),
@@ -10250,7 +10370,7 @@ mod tests {
         let mut tampered_jwt = response_jwt;
         tampered_jwt.push('x');
         let tampered = handle_oidc4vp_direct_post_jwt_response(
-            State(state),
+            State(state.clone()),
             json_headers(),
             Bytes::from(
                 serde_json::to_vec(&Oidc4VpDirectPostJwtResponseRequest {
@@ -10266,6 +10386,91 @@ mod tests {
                 assert!(message.contains("signature"), "{message}");
             }
             _ => panic!("expected bad request for tampered direct_post.jwt"),
+        }
+
+        let wrong_signing_key = SigningKey::from_bytes(&[18u8; 32]);
+        let wrong_key_jwt = sign_compact_jwt_with_did_key(
+            &wrong_signing_key,
+            &verification_method_id,
+            "vp_token+jwt",
+            direct_post_claims(
+                &create_request.client_id,
+                (Utc::now() + Duration::seconds(120)).timestamp(),
+            ),
+        );
+        let wrong_key = handle_oidc4vp_direct_post_jwt_response(
+            State(state.clone()),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostJwtResponseRequest {
+                    response_jwt: wrong_key_jwt,
+                })
+                .expect("serialize wrong key direct_post.jwt request"),
+            ),
+        )
+        .await
+        .expect_err("wrong signing key direct_post.jwt must be rejected");
+        match wrong_key {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("signature"), "{message}");
+            }
+            _ => panic!("expected bad request for wrong signing key"),
+        }
+
+        let expired_jwt = sign_compact_jwt_with_did_key(
+            &resolver_signing_key,
+            &verification_method_id,
+            "vp_token+jwt",
+            direct_post_claims(
+                &create_request.client_id,
+                (Utc::now() - Duration::seconds(5)).timestamp(),
+            ),
+        );
+        let expired = handle_oidc4vp_direct_post_jwt_response(
+            State(state.clone()),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostJwtResponseRequest {
+                    response_jwt: expired_jwt,
+                })
+                .expect("serialize expired direct_post.jwt request"),
+            ),
+        )
+        .await
+        .expect_err("expired direct_post.jwt must be rejected");
+        match expired {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("expired"), "{message}");
+            }
+            _ => panic!("expected bad request for expired direct_post.jwt"),
+        }
+
+        let wrong_audience_jwt = sign_compact_jwt_with_did_key(
+            &resolver_signing_key,
+            &verification_method_id,
+            "vp_token+jwt",
+            direct_post_claims(
+                "unexpected-client-id",
+                (Utc::now() + Duration::seconds(120)).timestamp(),
+            ),
+        );
+        let wrong_audience = handle_oidc4vp_direct_post_jwt_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostJwtResponseRequest {
+                    response_jwt: wrong_audience_jwt,
+                })
+                .expect("serialize wrong aud direct_post.jwt request"),
+            ),
+        )
+        .await
+        .expect_err("wrong audience direct_post.jwt must be rejected");
+        match wrong_audience {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("aud"), "{message}");
+            }
+            _ => panic!("expected bad request for wrong audience"),
         }
 
         resolver_handle.abort();
@@ -10324,29 +10529,25 @@ mod tests {
             &create_request.nonce,
             (Utc::now() + Duration::seconds(120)).timestamp(),
         );
-        let signing_key = state.active_signing_key().expect("active signing key");
-        let jwt_claims = Oidc4VpDirectPostJwtClaims {
-            request_object_id: None,
-            client_id: None,
-            response_uri: None,
-            redirect_uri: None,
-            nonce: None,
-            state: Some(create_request.state.clone()),
-            session_id: None,
-            transaction_id: None,
-            vp_token,
-            presentation_submission: json!({
-                "id": "submission-jwt-form",
-                "descriptor_map": [{
-                    "id": "input-1",
-                    "path": "$.vp_token",
-                    "format": "jwt_vp_json"
-                }]
+        let response_jwt = sign_compact_jwt_with_did_key(
+            &resolver_signing_key,
+            &verification_method_id,
+            "vp_token+jwt",
+            json!({
+                "state": create_request.state.clone(),
+                "aud": create_request.client_id.clone(),
+                "vp_token": vp_token.clone(),
+                "presentation_submission": {
+                    "id": "submission-jwt-form",
+                    "descriptor_map": [{
+                        "id": "input-1",
+                        "path": "$.vp_token",
+                        "format": "jwt_vp_json"
+                    }]
+                },
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp()
             }),
-            exp: Some((Utc::now() + Duration::seconds(120)).timestamp()),
-        };
-        let response_jwt =
-            sign_jwt(&jwt_claims, "vp_token+jwt", signing_key).expect("sign form direct_post.jwt");
+        );
         let form_payload = serde_urlencoded::to_string([
             ("response", response_jwt.as_str()),
             ("state", create_request.state.as_str()),
@@ -10363,6 +10564,106 @@ mod tests {
         assert!(accepted.accepted);
         assert_eq!(accepted.mode, "direct_post.jwt");
         assert_eq!(accepted.request_object_id, created.request_object_id);
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_jwt_rejects_nonce_binding_mismatch() {
+        let did = "did:dtg:dev:oidc4vp-anchor-jwt-nonce-mismatch";
+        let verification_method_id = format!("{did}#key-1");
+        let resolver_signing_key = SigningKey::from_bytes(&[27u8; 32]);
+        let resolver_public_key = multibase::encode(
+            multibase::Base::Base58Btc,
+            resolver_signing_key.verifying_key().to_bytes(),
+        );
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            resolver_public_key,
+            resolver_metadata(1, 10, false),
+        ))
+        .await;
+        let state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let create_request = Oidc4VpRequestObjectRequest {
+            client_id: "wallet-ui".to_string(),
+            response_uri: Some("http://localhost:3000/callback".to_string()),
+            redirect_uri: None,
+            response_mode: "direct_post.jwt".to_string(),
+            nonce: "nonce-dpjwt-mismatch".to_string(),
+            state: "state-dpjwt-mismatch".to_string(),
+            session_id: "session-dpjwt-mismatch".to_string(),
+            scope: Some("openid".to_string()),
+            audience: Some("wallet-ui".to_string()),
+            presentation_definition: Some(json!({
+                "id": "pd-direct-post-jwt-mismatch",
+                "input_descriptors": []
+            })),
+            dcql: None,
+            expires_in_seconds: Some(120),
+        };
+        let created =
+            create_oidc4vp_request_object(State(state.clone()), Json(create_request.clone()))
+                .await
+                .expect("create request-object")
+                .0;
+        let vp_token = sign_test_vp_token(
+            &resolver_signing_key,
+            &verification_method_id,
+            did,
+            &create_request.client_id,
+            &create_request.nonce,
+            (Utc::now() + Duration::seconds(120)).timestamp(),
+        );
+        let mismatched_response_jwt = sign_compact_jwt_with_did_key(
+            &resolver_signing_key,
+            &verification_method_id,
+            "vp_token+jwt",
+            json!({
+                "request_object_id": created.request_object_id,
+                "client_id": create_request.client_id,
+                "aud": "wallet-ui",
+                "response_uri": create_request.response_uri,
+                "nonce": "wrong-nonce",
+                "state": create_request.state,
+                "session_id": create_request.session_id,
+                "transaction_id": created.transaction_id,
+                "vp_token": vp_token,
+                "presentation_submission": {
+                    "id": "submission-jwt-mismatch",
+                    "descriptor_map": [{
+                        "id": "input-jwt-mismatch",
+                        "path": "$.vp_token",
+                        "format": "jwt_vp_json"
+                    }]
+                },
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp()
+            }),
+        );
+        let mismatch_error = handle_oidc4vp_direct_post_jwt_response(
+            State(state),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostJwtResponseRequest {
+                    response_jwt: mismatched_response_jwt,
+                })
+                .expect("serialize nonce mismatch direct_post.jwt request"),
+            ),
+        )
+        .await
+        .expect_err("nonce binding mismatch must be rejected");
+        match mismatch_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("nonce binding"), "{message}");
+            }
+            _ => panic!("expected bad request for nonce binding mismatch"),
+        }
+
         resolver_handle.abort();
     }
 
@@ -10393,6 +10694,36 @@ mod tests {
                 assert!(message.contains("legacy JSON direct_post.jwt payloads are disabled"));
             }
             _ => panic!("expected bad request for legacy JSON direct_post.jwt payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_direct_post_jwt_rejects_encrypted_payload_when_not_enabled() {
+        let state = AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let form_payload = serde_urlencoded::to_string([
+            ("response", "a.b.c.d.e"),
+            ("state", "state-encrypted-jwt"),
+        ])
+        .expect("encode encrypted direct_post.jwt form payload");
+
+        let error = handle_oidc4vp_direct_post_jwt_response(
+            State(state),
+            form_headers(),
+            Bytes::from(form_payload),
+        )
+        .await
+        .expect_err("encrypted direct_post.jwt should be rejected when not enabled");
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("encrypted direct_post.jwt"), "{message}");
+            }
+            _ => panic!("expected bad request for encrypted direct_post.jwt payload"),
         }
     }
 

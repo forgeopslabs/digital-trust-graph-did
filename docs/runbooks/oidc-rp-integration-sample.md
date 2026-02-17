@@ -274,6 +274,36 @@ Expected:
 - `mode` is `direct_post`
 - `requestObjectId` and `transactionId` match earlier steps
 
+### 5. Submit `direct_post.jwt` as standards form payload (`response` parameter)
+
+Build `response_jwt` as a compact JWS (`alg=EdDSA`) signed by the wallet key. Required claim bindings:
+- `aud` must include `${CLIENT_ID}`
+- `state`, `nonce`, `request_object_id`, `transaction_id`, `client_id`, `session_id`
+- `exp` must be in the future
+- `kid` should be a DID URL (`did:...#key-...`) resolvable by the resolver
+
+```bash
+RESPONSE_JWT="REPLACE_WITH_WALLET_SIGNED_DIRECT_POST_JWT"
+
+DIRECT_POST_JWT_RESPONSE="$(
+  curl -sS "${BASE_AUTH}/oidc4vp/response/direct-post.jwt" \
+    -H 'content-type: application/x-www-form-urlencoded' \
+    --data-urlencode "response=${RESPONSE_JWT}" \
+    --data-urlencode "state=${OIDC4VP_STATE}"
+)"
+printf '%s' "${DIRECT_POST_JWT_RESPONSE}" | jq .
+```
+
+Expected:
+- response contains `accepted: true`
+- `mode` is `direct_post.jwt`
+- `requestObjectId` and `transactionId` match earlier steps
+
+Trust and interop notes:
+- `direct_post.jwt` signature verification supports external wallet keys via DID resolution from JWT `kid`.
+- If `kid` matches local signing-key metadata, local-key verification is used for legacy compatibility.
+- Encrypted compact JWE (`5`-segment JWT) is currently not enabled and is rejected deterministically.
+
 ## OIDC4VP Compatibility-Mode (Migration Only)
 
 Use compatibility-mode only during temporary migration windows:
