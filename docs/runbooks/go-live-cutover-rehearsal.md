@@ -26,7 +26,7 @@ This runbook operationalizes `M5-01` production cutover rehearsal and go/no-go s
    - build artifacts
    - run mandatory CI gates
    - deploy to staging and preprod
-   - execute rollback simulation, including dual-stack disable and legacy-only fallback checks for M8
+   - execute rollback simulation, including dual-stack disable and legacy-only fallback checks for OIDC4 cutover
 4. Run smoke verification:
    - resolver `healthz`/`readyz`
    - oidc `healthz`/`readyz`
@@ -74,7 +74,7 @@ The workflow blocks deployment by default if checklist validation fails.
 
 - Any checklist gate not green.
 - Rollback simulation not marked green.
-- M8 rollback criteria (dual-stack disable + legacy-only fallback) not marked green.
+- OIDC4 rollback criteria (dual-stack disable + legacy-only fallback) not marked green.
 - Missing required owner approvals.
 - Missing escalation contact fields.
 - Missing evidence folder or artifact references.

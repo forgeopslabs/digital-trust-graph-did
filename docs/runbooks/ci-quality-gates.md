@@ -26,6 +26,7 @@ Additional checks:
 - pentest remediation policy check (`pentest-remediation-policy`): validates external pen-test tracker closure/risk-acceptance requirements.
 - data governance policy check (`data-governance-policy`): validates log redaction guardrails and retention/legal-hold procedure tests.
 - TypeScript SDK build (`pnpm install`, `pnpm run build` in `sdk/typescript`)
+- OIDC4 conformance gate (`m9-oidc4-conformance-gate`): final-mode and compatibility-mode OIDC4VP/OIDC4VCI conformance tests plus interoperability smoke evidence.
 - Polkadot chain E2E smoke (`polkadot-chain-e2e`): pinned runtime Wasm build + chain-mode DID lifecycle/auth smoke with artifacts.
 - BYOI signer decommission guard (`scripts/interop/assert_no_server_signer.sh`) ensures no runtime config path references `CHAIN_SIGNER_URI`.
 - load-test harness artifact refresh is executed manually via `scripts/run_load_tests.sh` before release candidates.
@@ -56,7 +57,11 @@ Configure these checks as required status checks on `main`/`master`:
 - `reliability-governance-policy`
 - `compliance-evidence-policy`
 - `typescript-sdk-check`
+- `m9-oidc4-conformance-gate`
 - `polkadot-chain-e2e`
+
+Contract-merge enforcement note:
+- `m9-oidc4-conformance-gate` must be configured as a required status check so PRs touching auth/VC contracts cannot merge without conformance pass.
 
 Recommended additional branch protection settings:
 
@@ -103,6 +108,9 @@ Node cache strategy:
 7. BYOI decommission guard fails:
    - Run `./scripts/interop/assert_no_server_signer.sh`
    - Remove server-signer references from service/workflow runtime paths.
+8. `m9-oidc4-conformance-gate` fails:
+   - Run `ARTIFACT_DIR=./artifacts/m9-oidc4-conformance ./scripts/interop/run_m9_oidc4_conformance_gate.sh`
+   - Inspect `artifacts/m9-oidc4-conformance/summary.json`, `report.md`, and `conformance-gate.log` for failed gate IDs and rollback criteria.
 
 ## Updating Required Checks
 

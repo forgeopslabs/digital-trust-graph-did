@@ -294,14 +294,14 @@ jobs:
       - name: Validate external interoperability matrix governance
         run: |
           chmod +x scripts/interop/run_compatibility_pipeline.sh
-          chmod +x scripts/interop/run_m8_oidc4_interop_gate.sh
+          chmod +x scripts/interop/run_m9_oidc4_conformance_gate.sh
           chmod +x scripts/interop/validate_external_interop_matrix.sh
           chmod +x scripts/interop/tests/validate_external_interop_matrix_test.sh
           chmod +x scripts/interop/tests/run_compatibility_pipeline_external_matrix_test.sh
-          chmod +x scripts/interop/tests/run_m8_oidc4_interop_gate_test.sh
+          chmod +x scripts/interop/tests/run_m9_oidc4_conformance_gate_test.sh
           ./scripts/interop/tests/validate_external_interop_matrix_test.sh
           ./scripts/interop/tests/run_compatibility_pipeline_external_matrix_test.sh
-          ./scripts/interop/tests/run_m8_oidc4_interop_gate_test.sh
+          ./scripts/interop/tests/run_m9_oidc4_conformance_gate_test.sh
 
   typescript-sdk-check:
     runs-on: ubuntu-latest
@@ -328,7 +328,7 @@ jobs:
       - name: Build SDK
         run: pnpm --dir sdk/typescript run build
 
-  m8-oidc4-interop-gate:
+  m9-oidc4-conformance-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -356,19 +356,19 @@ jobs:
       - name: Install TypeScript SDK dependencies
         run: pnpm --dir sdk/typescript install --frozen-lockfile
 
-      - name: Run M8 OIDC4 interop gate
+      - name: Run M9 OIDC4 conformance gate
         run: |
-          chmod +x scripts/interop/run_m8_oidc4_interop_gate.sh
-          ARTIFACT_DIR="${GITHUB_WORKSPACE}/artifacts/m8-interop" \
-          ./scripts/interop/run_m8_oidc4_interop_gate.sh
+          chmod +x scripts/interop/run_m9_oidc4_conformance_gate.sh
+          ARTIFACT_DIR="${GITHUB_WORKSPACE}/artifacts/m9-oidc4-conformance" \
+          ./scripts/interop/run_m9_oidc4_conformance_gate.sh
 
-      - name: Upload M8 OIDC4 interop artifacts
+      - name: Upload M9 OIDC4 conformance artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: m8-oidc4-interop-artifacts
+          name: m9-oidc4-conformance-artifacts
           if-no-files-found: warn
-          path: artifacts/m8-interop
+          path: artifacts/m9-oidc4-conformance
 
   release-gate-tooling:
     runs-on: ubuntu-latest

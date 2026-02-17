@@ -36,9 +36,9 @@
     "stagingDeployment": "red",
     "preprodDeployment": "red",
     "rollbackSimulation": "red",
-    "m8RollbackDualStackDisable": "red",
-    "m8RollbackLegacyFallback": "red",
-    "m8RollbackEvidence": "",
+    "oidc4RollbackDualStackDisable": "red",
+    "oidc4RollbackLegacyFallback": "red",
+    "oidc4RollbackEvidence": "",
     "notes": ""
   },
   "smokeChecks": {
@@ -62,7 +62,7 @@
     "typescriptSdkCheck": "red",
     "polkadotChainE2E": "red",
     "byoiSignerDecommissionGuard": "red",
-    "m8Oidc4InteropGate": "red"
+    "m9Oidc4ConformanceGate": "red"
   },
   "blockingCriteria": [
     "Any non-green CI gate",

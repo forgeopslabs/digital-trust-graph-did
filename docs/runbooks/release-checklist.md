@@ -27,7 +27,9 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] `secret-hygiene` workflow check passes (plaintext secret guardrail + rotation automation tests).
 - [ ] `reliability-gates` workflow passes (soak, chaos, regression, canary policy).
 - [ ] `reliability-governance-policy` CI check passes.
-- [ ] `m8-oidc4-interop-gate` workflow passes and artifact bundle (`summary.json`, `report.md`, `interop-gate.log`) is attached to release evidence.
+- [ ] `m9-oidc4-conformance-gate` workflow passes and artifact bundle (`summary.json`, `report.md`, `conformance-gate.log`, `environment.txt`) is attached to release evidence.
+- [ ] Conformance summary confirms all final-mode and compatibility-mode OIDC4 gates are green.
+- [ ] Rollback criteria from conformance summary are reviewed and linked in release sign-off evidence.
 - [ ] Latest weekly reliability report exists (`docs/runbooks/reliability-weekly/`) and covers at least 4 consecutive cycles.
 - [ ] `k8s-security-hardening` workflow check passes.
 - [ ] `w3c-interop-compatibility` workflow passes and report published.
@@ -62,7 +64,7 @@ This checklist covers runtime-compatible service releases and operational readin
 - [ ] Sign-off file stored under `docs/releases/evidence/<release-id>/go-live-signoff.json`.
 - [ ] Checklist validator passes: `./scripts/release/validate_go_live_signoff.sh docs/releases/evidence/<release-id>/go-live-signoff.json`.
 - [ ] Rehearsal runbook followed: `docs/runbooks/go-live-cutover-rehearsal.md`.
-- [ ] M8 rollback criteria are validated during rehearsal (dual-stack disable + legacy-only fallback) with evidence links in sign-off.
+- [ ] OIDC4 rollback criteria from M9 conformance gate are validated during rehearsal (dual-stack disable + legacy-only fallback) with evidence links in sign-off.
 
 ## Release Execution
 

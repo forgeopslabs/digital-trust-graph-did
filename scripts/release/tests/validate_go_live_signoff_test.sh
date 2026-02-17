@@ -49,9 +49,9 @@ jq \
   .rehearsal.stagingDeployment = "green" |
   .rehearsal.preprodDeployment = "green" |
   .rehearsal.rollbackSimulation = "green" |
-  .rehearsal.m8RollbackDualStackDisable = "green" |
-  .rehearsal.m8RollbackLegacyFallback = "green" |
-  .rehearsal.m8RollbackEvidence = "docs/releases/evidence/2026-02-16-rc1/m8-rollback-drill.log" |
+  .rehearsal.oidc4RollbackDualStackDisable = "green" |
+  .rehearsal.oidc4RollbackLegacyFallback = "green" |
+  .rehearsal.oidc4RollbackEvidence = "docs/releases/evidence/2026-02-16-rc1/oidc4-rollback-drill.log" |
   .smokeChecks |= with_entries(.value = "green") |
   .ciGates |= with_entries(.value = "green") |
   .escalation.primaryOnCall = "sre-primary@example.com" |
@@ -82,8 +82,8 @@ INVALID_EVIDENCE_FILE="${TMP_DIR}/go-live-signoff.invalid-evidence.json"
 jq '.evidence.folder = "/tmp/not-present-evidence-folder"' "${VALID_FILE}" > "${INVALID_EVIDENCE_FILE}"
 assert_fail "${INVALID_EVIDENCE_FILE}"
 
-INVALID_M8_ROLLBACK_FILE="${TMP_DIR}/go-live-signoff.invalid-m8-rollback.json"
-jq '.rehearsal.m8RollbackEvidence = ""' "${VALID_FILE}" > "${INVALID_M8_ROLLBACK_FILE}"
-assert_fail "${INVALID_M8_ROLLBACK_FILE}"
+INVALID_OIDC4_ROLLBACK_FILE="${TMP_DIR}/go-live-signoff.invalid-oidc4-rollback.json"
+jq '.rehearsal.oidc4RollbackEvidence = ""' "${VALID_FILE}" > "${INVALID_OIDC4_ROLLBACK_FILE}"
+assert_fail "${INVALID_OIDC4_ROLLBACK_FILE}"
 
 printf 'validate_go_live_signoff tests passed\n'
