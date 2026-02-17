@@ -438,6 +438,17 @@ export DOMAIN="wallet.local"
 export SCOPE="openid did_auth"
 export STATE="state-123"
 export NONCE="nonce-123"
+export CREDENTIAL_IDENTIFIER="IdentityCredential:alice"
+export AUTHORIZATION_DETAILS="$(
+  jq -c -n \
+    --arg credentialConfigurationId "IdentityCredential" \
+    --arg credentialIdentifier "${CREDENTIAL_IDENTIFIER}" \
+    '[{
+      type: "openid_credential",
+      credential_configuration_id: $credentialConfigurationId,
+      credential_identifier: $credentialIdentifier
+    }]'
+)"
 export KEY_DIR=".local/keys/${DID##*:}"
 mkdir -p "${KEY_DIR}"
 ```
@@ -518,6 +529,7 @@ curl -sS -G "${BASE_AUTH}/authorize" \
   --data-urlencode "redirect_uri=${REDIRECT_URI}" \
   --data-urlencode "scope=${SCOPE}" \
   --data-urlencode "nonce=${NONCE}" \
+  --data-urlencode "authorization_details=${AUTHORIZATION_DETAILS}" \
   --data-urlencode "domain=${DOMAIN}" \
   --data-urlencode "did=${DID}" \
   --data-urlencode "state=${STATE}" \
@@ -541,6 +553,7 @@ CHALLENGE_RESPONSE="$(
         --arg scope "${SCOPE}" \
         --arg state "${STATE}" \
         --arg nonce "${NONCE}" \
+        --argjson authorizationDetails "${AUTHORIZATION_DETAILS}" \
         --arg codeChallenge "${CODE_CHALLENGE}" \
         --arg codeChallengeMethod "S256" \
         '{
@@ -552,6 +565,7 @@ CHALLENGE_RESPONSE="$(
           scope: $scope,
           state: $state,
           nonce: $nonce,
+          authorizationDetails: $authorizationDetails,
           codeChallenge: $codeChallenge,
           codeChallengeMethod: $codeChallengeMethod
         }'
@@ -638,6 +652,8 @@ curl -sS "${BASE_AUTH}/token" \
   --data-urlencode "redirect_uri=${REDIRECT_URI}" \
   --data-urlencode "code_verifier=${CODE_VERIFIER}" | jq .
 ```
+
+When `authorization_details` is used in the auth-code flow, the access token is policy-bound for credential issuance. If a detail entry includes `credential_identifier`, include the same identifier in `/oidc4vci/credentials`.
 
 Alternative JSON request (also supported):
 

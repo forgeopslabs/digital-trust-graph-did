@@ -137,6 +137,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format: "vc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: Oidc4VciCredentialProof {
                     proof_type: "jwt".to_string(),
                     jwt: proof_jwt,

@@ -152,6 +152,7 @@ export interface ChallengeRequest {
   nonce?: string;
   codeChallenge?: string;
   codeChallengeMethod?: "S256";
+  authorizationDetails?: OidcAuthorizationDetail[];
 }
 
 export interface ChallengeResponse {
@@ -181,6 +182,7 @@ export interface TokenRequest {
   preAuthorizedCode?: string;
   txCode?: string;
   clientId: string;
+  clientSecret?: string;
   redirectUri?: string;
   codeVerifier?: string;
   cNonce?: string;
@@ -298,10 +300,19 @@ export interface Oidc4VciCredentialProof {
   jwt: string;
 }
 
+export interface OidcAuthorizationDetail {
+  type: "openid_credential";
+  format?: string;
+  credentialConfigurationId?: string;
+  credentialIdentifier?: string;
+}
+
 export interface Oidc4VciCredentialRequest {
   format: string;
   credentialConfigurationId?: string;
   credentialConfigurationIds?: string[];
+  credentialIdentifier?: string;
+  credentialIdentifiers?: string[];
   proof: Oidc4VciCredentialProof;
   credentialSubject?: Record<string, unknown>;
   deferred?: boolean;

@@ -303,6 +303,7 @@ async fn run_single_auth_attempt(
         nonce: None,
         code_challenge: None,
         code_challenge_method: None,
+        authorization_details: None,
     };
 
     let challenge_response = match client

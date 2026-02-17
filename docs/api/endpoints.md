@@ -300,6 +300,7 @@ curl -i -sS \
 - `state` (optional)
 - `scope` (optional)
 - `nonce` (optional)
+- `authorization_details` (optional JSON array; each item must use `type: "openid_credential"` and include `credential_configuration_id`; optional `credential_identifier`)
 - `did` (required when initiating DID-auth bootstrap)
 - `domain` (required when initiating DID-auth bootstrap)
 - `code` (optional; when present, endpoint returns redirect response)
@@ -332,9 +333,12 @@ Wire-format notes:
   - `/oidc4vp/response/direct-post.jwt` validates signed JWT response payload, checks transaction binding, rejects replay/tampered submissions, and enforces anchored reference/hash parity when anchor already exists.
 - OIDC4VCI issuer and offer flow:
   - `/.well-known/openid-credential-issuer` and `/.well-known/openid-configuration/oidc4vci` publish issuer metadata (`credential_endpoint`, `credential_offer_endpoint`, `credential_configurations_supported`).
+  - OIDC metadata advertises credential-authorization capabilities via:
+    - `authorization_details_types_supported: ["openid_credential"]`
+    - `credential_identifiers_supported: true`
   - `/oidc4vci/credential-offers` creates pre-authorized credential offers bound to issuer-supported credential configuration IDs.
   - `/oidc4vci/credential-offers/{offer_id}` serves the offer document for URI-based wallet retrieval.
-  - `/oidc4vci/credentials` validates proof JWT (`aud`, `iss`, `nonce`, signature), enforces `access_token` scope + session binding, rotates `c_nonce`, issues `vc+sd-jwt` credential payload, and anchors VC reference/hash via resolver anchor API.
+  - `/oidc4vci/credentials` validates proof JWT (`aud`, `iss`, `nonce`, signature), enforces `access_token` scope + session binding, enforces token-bound `authorization_details`/`credential_identifier` policy, rotates `c_nonce`, issues `vc+sd-jwt` credential payload, and anchors VC reference/hash via resolver anchor API.
   - Phase-1 policy is explicit and deterministic:
     - deferred issuance (`deferred=true`) is rejected (`400`)
     - multi-credential batch (`credential_configuration_ids` length > 1) is rejected (`400`)
@@ -349,6 +353,7 @@ Wire-format notes:
 - `state` (optional)
 - `scope` (optional)
 - `nonce` (optional)
+- `authorizationDetails` or `authorization_details` (optional; same policy as `/authorize` query parameter)
 
 Finality-gated OIDC behavior:
 - `POST /did/challenge` resolves the DID at resolver finalized head and binds the challenge to a DID snapshot (`version`, `controller(s)`, finalized block).
@@ -379,6 +384,10 @@ Finality-gated OIDC behavior:
 Pre-authorized grant auth policy is advertised by metadata fields:
 - `pre-authorized_grant_anonymous_access_supported`
 - `pre-authorized_grant_client_authentication_supported`
+
+Authorization-code credential policy is advertised by metadata fields:
+- `authorization_details_types_supported`
+- `credential_identifiers_supported`
 
 `GET /oidc4vci/nonce` and `POST /oidc4vci/nonce`:
 - require `Authorization: Bearer <access token>`
@@ -481,6 +490,8 @@ OIDC4VP legacy fallback toggle:
 - `format` (must be `vc+sd-jwt`)
 - `credentialConfigurationId` or `credential_configuration_id`
 - `credentialConfigurationIds` or `credential_configuration_ids` (optional; must resolve to a single ID in phase 1)
+- `credentialIdentifier` or `credential_identifier` (optional; required when token `authorization_details` constrain issuance to specific identifiers)
+- `credentialIdentifiers` or `credential_identifiers` (optional alias; must resolve to a single ID in phase 1)
 - `proof`:
   - `proofType` or `proof_type` (must be `jwt`)
   - `jwt` (proof JWT signed by subject DID verification method)
@@ -493,6 +504,11 @@ OIDC4VP legacy fallback toggle:
 - `deferred` (`false` in phase 1)
 - `cNonce` / `c_nonce`
 - `cNonceExpiresIn` / `c_nonce_expires_in`
+
+Credential authorization enforcement:
+- if `access_token.authorization_details` is present, requested `credential_configuration_id` must be authorized by at least one detail entry.
+- if authorized detail entries for a configuration contain only `credential_identifier`-scoped entries, request must include a matching `credential_identifier`.
+- mismatched/over-privileged configuration or identifier requests are rejected with deterministic HTTP `400`.
 
 ## API Gateway (`:8080`)
 

@@ -76,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         nonce: Some(nonce.to_string()),
         code_challenge: Some(code_challenge.clone()),
         code_challenge_method: Some("S256".to_string()),
+        authorization_details: None,
     };
     let challenge_response: Value = client
         .post(format!("{oidc_base_url}/did/challenge"))

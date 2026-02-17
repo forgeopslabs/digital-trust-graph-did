@@ -774,6 +774,7 @@ mod tests {
                 nonce: None,
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             })
             .await
             .expect_err("post should fail");
@@ -835,6 +836,7 @@ mod tests {
                     nonce: None,
                     code_challenge: None,
                     code_challenge_method: None,
+                    authorization_details: None,
                 },
                 &RequestOptions::retry_safe("challenge-1"),
             )
@@ -1237,6 +1239,8 @@ mod tests {
                     format: "vc+sd-jwt".to_string(),
                     credential_configuration_id: Some("IdentityCredential".to_string()),
                     credential_configuration_ids: None,
+                    credential_identifier: None,
+                    credential_identifiers: None,
                     proof: did_api_types::Oidc4VciCredentialProof {
                         proof_type: "jwt".to_string(),
                         jwt: "proof.jwt.value".to_string(),
@@ -1277,6 +1281,8 @@ mod tests {
                     format: "vc+sd-jwt".to_string(),
                     credential_configuration_id: Some("IdentityCredential".to_string()),
                     credential_configuration_ids: None,
+                    credential_identifier: None,
+                    credential_identifiers: None,
                     proof: did_api_types::Oidc4VciCredentialProof {
                         proof_type: "jwt".to_string(),
                         jwt: "proof.jwt.value".to_string(),

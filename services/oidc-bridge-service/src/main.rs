@@ -24,8 +24,8 @@ use did_api_types::{
     Oidc4VciIssuedCredential, Oidc4VciTxCode, Oidc4VpDirectPostJwtResponseRequest,
     Oidc4VpDirectPostResponseRequest, Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest,
     Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
-    Oidc4VpValidateRequestObjectResponse, TokenRequest, TokenResponse, VerifyRequest,
-    VerifyResponse,
+    Oidc4VpValidateRequestObjectResponse, OidcAuthorizationDetail, TokenRequest, TokenResponse,
+    VerifyRequest, VerifyResponse,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use reqwest::Client;
@@ -57,6 +57,8 @@ struct ChallengeRecord {
     code_challenge: Option<String>,
     #[serde(default)]
     code_challenge_method: Option<String>,
+    #[serde(default)]
+    authorization_details: Option<Vec<OidcAuthorizationDetail>>,
     message: String,
     expires_at: chrono::DateTime<Utc>,
     used: bool,
@@ -76,6 +78,8 @@ struct AuthCodeRecord {
     code_challenge: Option<String>,
     #[serde(default)]
     code_challenge_method: Option<String>,
+    #[serde(default)]
+    authorization_details: Option<Vec<OidcAuthorizationDetail>>,
     expires_at: chrono::DateTime<Utc>,
     #[serde(default)]
     verification_method_id: Option<String>,
@@ -1864,6 +1868,7 @@ const OIDC4VCI_FORMAT_FINAL: &str = "dc+sd-jwt";
 const OIDC4VCI_FORMAT_LEGACY: &str = "vc+sd-jwt";
 const OIDC4VCI_PROOF_TYPE_JWT: &str = "jwt";
 const PKCE_CODE_CHALLENGE_METHOD_S256: &str = "S256";
+const OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL: &str = "openid_credential";
 const PKCE_CODE_MIN_LENGTH: usize = 43;
 const PKCE_CODE_MAX_LENGTH: usize = 128;
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
@@ -2150,6 +2155,7 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "response_types_supported": ["code"],
         "response_modes_supported": ["query", "fragment", "form_post", "direct_post", "direct_post.jwt"],
         "grant_types_supported": ["authorization_code", PRE_AUTHORIZED_CODE_GRANT_TYPE],
+        "authorization_details_types_supported": [OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL],
         "code_challenge_methods_supported": [PKCE_CODE_CHALLENGE_METHOD_S256],
         "subject_types_supported": ["public"],
         "scopes_supported": ["openid", "profile", "did_auth"],
@@ -2241,7 +2247,9 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
         "credential_configurations_supported": credential_configurations_supported,
         "legacy_contract_compat": state.oidc4vci_legacy_contract_compat,
         "grant_types_supported": ["authorization_code", PRE_AUTHORIZED_CODE_GRANT_TYPE],
+        "authorization_details_types_supported": [OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL],
         "code_challenge_methods_supported": [PKCE_CODE_CHALLENGE_METHOD_S256],
+        "credential_identifiers_supported": true,
         "pre-authorized_grant_anonymous_access_supported": state
             .oidc4vci_pre_authorized_anonymous_access_supported,
         "pre-authorized_grant_client_authentication_supported": oidc4vci_pre_authorized_auth_modes(
@@ -2251,9 +2259,7 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
     }))
 }
 
-fn oidc4vci_pre_authorized_auth_modes(
-    anonymous_access_supported: bool,
-) -> Vec<&'static str> {
+fn oidc4vci_pre_authorized_auth_modes(anonymous_access_supported: bool) -> Vec<&'static str> {
     if anonymous_access_supported {
         vec!["none", "client_id"]
     } else {
@@ -2419,6 +2425,8 @@ struct AccessTokenValidationClaims {
     jti: String,
     client_id: String,
     scope: Option<String>,
+    #[serde(default)]
+    authorization_details: Option<Vec<OidcAuthorizationDetail>>,
     token_use: String,
     issuance_session_id: Option<String>,
 }
@@ -2466,7 +2474,11 @@ struct Oidc4VciResolvedCredentialRequest {
 fn requested_oidc4vci_proof_type(request: &Oidc4VciCredentialRequest) -> String {
     if !request.proof.proof_type.trim().is_empty() {
         request.proof.proof_type.clone()
-    } else if request.proofs.as_ref().is_some_and(|proofs| !proofs.jwt.is_empty()) {
+    } else if request
+        .proofs
+        .as_ref()
+        .is_some_and(|proofs| !proofs.jwt.is_empty())
+    {
         OIDC4VCI_PROOF_TYPE_JWT.to_string()
     } else {
         "none".to_string()
@@ -2490,9 +2502,7 @@ fn resolve_oidc4vci_credential_request(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
     });
-    let has_final_proofs = proofs_jwt
-        .as_ref()
-        .is_some_and(|proofs| !proofs.is_empty());
+    let has_final_proofs = proofs_jwt.as_ref().is_some_and(|proofs| !proofs.is_empty());
 
     if legacy_proof_present && has_final_proofs {
         return Err(ApiError::BadRequest(
@@ -2598,6 +2608,247 @@ fn select_oidc4vci_credential_configuration_id(
             "credential_configuration_id is required".to_string(),
         )),
     }
+}
+
+fn select_oidc4vci_credential_identifier(
+    request: &Oidc4VciCredentialRequest,
+) -> Result<Option<String>, ApiError> {
+    let from_batch = request.credential_identifiers.as_ref().map(|identifiers| {
+        identifiers
+            .iter()
+            .filter(|identifier| !identifier.trim().is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+
+    if let Some(batch_identifiers) = &from_batch
+        && batch_identifiers.len() > 1
+    {
+        return Err(ApiError::BadRequest(
+            "batch issuance with multiple credential_identifiers is not enabled in phase1"
+                .to_string(),
+        ));
+    }
+
+    let single_identifier = request
+        .credential_identifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let batch_single = from_batch
+        .as_ref()
+        .and_then(|identifiers| identifiers.first())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    match (single_identifier, batch_single) {
+        (Some(single), Some(batch)) if single != batch => Err(ApiError::BadRequest(
+            "credential_identifier does not match credential_identifiers[0]".to_string(),
+        )),
+        (Some(single), _) => Ok(Some(single.to_string())),
+        (None, Some(batch)) => Ok(Some(batch.to_string())),
+        (None, None) => Ok(None),
+    }
+}
+
+fn normalize_authorization_details(
+    authorization_details: Option<Vec<OidcAuthorizationDetail>>,
+    supported_credentials: &HashMap<String, Oidc4VciCredentialConfiguration>,
+    legacy_contract_compat: bool,
+) -> Result<Option<Vec<OidcAuthorizationDetail>>, ApiError> {
+    let Some(authorization_details) = authorization_details else {
+        return Ok(None);
+    };
+
+    if authorization_details.is_empty() {
+        return Err(ApiError::BadRequest(
+            "authorization_details must include at least one item".to_string(),
+        ));
+    }
+
+    let mut normalized = Vec::with_capacity(authorization_details.len());
+    for detail in authorization_details {
+        if detail.authorization_type.trim() != OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL
+        {
+            return Err(ApiError::BadRequest(
+                "authorization_details type must be openid_credential".to_string(),
+            ));
+        }
+
+        let format = detail
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        if let Some(format_value) = format.as_deref()
+            && format_value != OIDC4VCI_FORMAT_FINAL
+            && (format_value != OIDC4VCI_FORMAT_LEGACY || !legacy_contract_compat)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "authorization_details format must be {OIDC4VCI_FORMAT_FINAL}{}",
+                if legacy_contract_compat {
+                    format!(" or {OIDC4VCI_FORMAT_LEGACY}")
+                } else {
+                    String::new()
+                }
+            )));
+        }
+
+        let credential_configuration_id = detail
+            .credential_configuration_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        let Some(configuration_id) = credential_configuration_id.as_deref() else {
+            return Err(ApiError::BadRequest(
+                "authorization_details credential_configuration_id is required".to_string(),
+            ));
+        };
+        if !supported_credentials.contains_key(configuration_id) {
+            return Err(ApiError::BadRequest(format!(
+                "authorization_details includes unsupported credential_configuration_id: {configuration_id}"
+            )));
+        }
+
+        let credential_identifier = detail
+            .credential_identifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+
+        normalized.push(OidcAuthorizationDetail {
+            authorization_type: OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL.to_string(),
+            format,
+            credential_configuration_id: Some(configuration_id.to_string()),
+            credential_identifier,
+        });
+    }
+
+    Ok(Some(normalized))
+}
+
+fn parse_authorization_details_query(
+    raw_authorization_details: Option<&str>,
+    supported_credentials: &HashMap<String, Oidc4VciCredentialConfiguration>,
+    legacy_contract_compat: bool,
+) -> Result<Option<Vec<OidcAuthorizationDetail>>, ApiError> {
+    let Some(raw_authorization_details) = raw_authorization_details else {
+        return Ok(None);
+    };
+    let trimmed = raw_authorization_details.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest(
+            "authorization_details must not be empty".to_string(),
+        ));
+    }
+    let parsed: Vec<OidcAuthorizationDetail> = serde_json::from_str(trimmed).map_err(|error| {
+        ApiError::BadRequest(format!(
+            "authorization_details must be valid JSON array: {error}"
+        ))
+    })?;
+    normalize_authorization_details(Some(parsed), supported_credentials, legacy_contract_compat)
+}
+
+fn merge_scopes_with_authorization_details(
+    existing_scope: Option<String>,
+    authorization_details: Option<&[OidcAuthorizationDetail]>,
+    supported_credentials: &HashMap<String, Oidc4VciCredentialConfiguration>,
+) -> Option<String> {
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(scope) = existing_scope.as_deref() {
+        for item in scope
+            .split_whitespace()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+        {
+            let value = item.to_string();
+            if seen.insert(value.clone()) {
+                merged.push(value);
+            }
+        }
+    }
+    if let Some(authorization_details) = authorization_details {
+        for detail in authorization_details {
+            if let Some(configuration_id) = detail.credential_configuration_id.as_deref()
+                && let Some(configuration) = supported_credentials.get(configuration_id)
+            {
+                let value = configuration.scope.clone();
+                if seen.insert(value.clone()) {
+                    merged.push(value);
+                }
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged.join(" "))
+    }
+}
+
+fn validate_credential_authorization_details(
+    authorization_details: Option<&[OidcAuthorizationDetail]>,
+    credential_configuration_id: &str,
+    credential_identifier: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(authorization_details) = authorization_details else {
+        return Ok(());
+    };
+    if authorization_details.is_empty() {
+        return Ok(());
+    }
+
+    let matching_details = authorization_details
+        .iter()
+        .filter(|detail| {
+            detail
+                .credential_configuration_id
+                .as_deref()
+                .is_some_and(|value| value == credential_configuration_id)
+        })
+        .collect::<Vec<_>>();
+    if matching_details.is_empty() {
+        return Err(ApiError::BadRequest(
+            "requested credential_configuration_id is not authorized by access_token authorization_details"
+                .to_string(),
+        ));
+    }
+
+    if let Some(requested_identifier) = credential_identifier {
+        if matching_details
+            .iter()
+            .any(|detail| detail.credential_identifier.is_none())
+        {
+            return Ok(());
+        }
+        if matching_details
+            .iter()
+            .any(|detail| detail.credential_identifier.as_deref() == Some(requested_identifier))
+        {
+            return Ok(());
+        }
+        return Err(ApiError::BadRequest(
+            "credential_identifier is not authorized by access_token authorization_details"
+                .to_string(),
+        ));
+    }
+
+    if matching_details
+        .iter()
+        .any(|detail| detail.credential_identifier.is_none())
+    {
+        return Ok(());
+    }
+
+    Err(ApiError::BadRequest(
+        "credential_identifier is required by access_token authorization_details".to_string(),
+    ))
 }
 
 fn extract_bearer_access_token(headers: &HeaderMap) -> Result<String, ApiError> {
@@ -2770,6 +3021,7 @@ async fn issue_oidc4vci_credential_internal(
     }
 
     let credential_configuration_id = select_oidc4vci_credential_configuration_id(&request)?;
+    let credential_identifier = select_oidc4vci_credential_identifier(&request)?;
     if !state
         .oidc4vci_supported_credentials
         .contains_key(&credential_configuration_id)
@@ -2780,6 +3032,11 @@ async fn issue_oidc4vci_credential_internal(
     }
 
     let access_token_claims = validate_oidc4vci_access_token(&state, &headers)?;
+    validate_credential_authorization_details(
+        access_token_claims.authorization_details.as_deref(),
+        &credential_configuration_id,
+        credential_identifier.as_deref(),
+    )?;
     let expected_scope = format!("credential:{credential_configuration_id}");
     if !access_token_claims
         .scope
@@ -2890,6 +3147,7 @@ async fn issue_oidc4vci_credential_internal(
         did = %access_token_claims.sub,
         client_id = %access_token_claims.client_id,
         scope = ?access_token_claims.scope,
+        credential_identifier = ?credential_identifier,
         access_token_aud = %access_token_claims.aud,
         access_token_iss = %access_token_claims.iss,
         access_token_jti = %access_token_claims.jti,
@@ -2943,10 +3201,7 @@ struct Oidc4VciNonceErrorResponse {
     error_description: String,
 }
 
-async fn issue_oidc4vci_nonce_get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn issue_oidc4vci_nonce_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     issue_oidc4vci_nonce_response(state, headers, None).await
 }
 
@@ -3092,6 +3347,7 @@ struct AuthorizeQuery {
     nonce: Option<String>,
     did: Option<String>,
     domain: Option<String>,
+    authorization_details: Option<String>,
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
     code: Option<String>,
@@ -3120,6 +3376,11 @@ async fn authorize(
         query.code_challenge.as_deref(),
         query.code_challenge_method.as_deref(),
     )?;
+    let authorization_details = parse_authorization_details_query(
+        query.authorization_details.as_deref(),
+        state.oidc4vci_supported_credentials.as_ref(),
+        state.oidc4vci_legacy_contract_compat,
+    )?;
 
     if let Some(code) = query.code.as_deref() {
         return authorize_with_code(state, &query, code).await;
@@ -3145,6 +3406,7 @@ async fn authorize(
         "state": query.state,
         "scope": query.scope,
         "nonce": query.nonce,
+        "authorizationDetails": authorization_details,
         "codeChallenge": pkce.as_ref().map(|item| item.code_challenge.clone()),
         "codeChallengeMethod": pkce.as_ref().map(|item| item.code_challenge_method.clone())
     });
@@ -3330,7 +3592,9 @@ fn normalize_optional_uri(
     };
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(ApiError::BadRequest(format!("{field_name} must not be empty")));
+        return Err(ApiError::BadRequest(format!(
+            "{field_name} must not be empty"
+        )));
     }
     validate_redirect_uri(trimmed)?;
     Ok(Some(trimmed.to_string()))
@@ -3659,7 +3923,9 @@ enum Oidc4VpDirectPostTransport {
 }
 
 enum Oidc4VpDirectPostJwtTransport {
-    LegacyJson { response_jwt: String },
+    LegacyJson {
+        response_jwt: String,
+    },
     StandardForm {
         response_jwt: String,
         state: Option<String>,
@@ -3700,10 +3966,10 @@ fn parse_oidc4vp_direct_post_transport(
             })?;
         let presentation_submission = serde_json::from_str(&form_payload.presentation_submission)
             .map_err(|error| {
-                ApiError::BadRequest(format!(
-                    "presentation_submission is not valid JSON: {error}"
-                ))
-            })?;
+            ApiError::BadRequest(format!(
+                "presentation_submission is not valid JSON: {error}"
+            ))
+        })?;
         return Ok(Oidc4VpDirectPostTransport::StandardForm {
             state: form_payload.state,
             vp_token: form_payload.vp_token,
@@ -3744,7 +4010,9 @@ fn parse_oidc4vp_direct_post_jwt_transport(
             response
         } else if legacy_json_compat {
             form_payload.response_jwt.ok_or_else(|| {
-                ApiError::BadRequest("response parameter is required for direct_post.jwt".to_string())
+                ApiError::BadRequest(
+                    "response parameter is required for direct_post.jwt".to_string(),
+                )
             })?
         } else {
             return Err(ApiError::BadRequest(
@@ -3851,9 +4119,7 @@ async fn verify_oidc4vp_vp_token(
         .map_err(|_| ApiError::BadRequest("vp_token payload is invalid base64url".to_string()))?;
     let signature_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(parts[2])
-        .map_err(|_| {
-            ApiError::BadRequest("vp_token signature is invalid base64url".to_string())
-        })?;
+        .map_err(|_| ApiError::BadRequest("vp_token signature is invalid base64url".to_string()))?;
 
     let header: JwtDecodedHeader = serde_json::from_slice(&header_bytes)
         .map_err(|_| ApiError::BadRequest("vp_token header is invalid JSON".to_string()))?;
@@ -3911,9 +4177,10 @@ async fn verify_oidc4vp_vp_token(
         ));
     }
 
-    let vp_object = claims.vp.as_object().ok_or_else(|| {
-        ApiError::BadRequest("vp_token.vp must be a JSON object".to_string())
-    })?;
+    let vp_object = claims
+        .vp
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("vp_token.vp must be a JSON object".to_string()))?;
     if let Some(holder) = vp_object.get("holder").and_then(serde_json::Value::as_str)
         && holder != claims.iss
     {
@@ -4031,13 +4298,8 @@ async fn process_oidc4vp_submission(
     let expected_audience = record.audience.clone();
     drop(records);
 
-    let (holder_did, verification_method_id) = verify_oidc4vp_vp_token(
-        state,
-        binding.vp_token,
-        binding.nonce,
-        &expected_audience,
-    )
-    .await?;
+    let (holder_did, verification_method_id) =
+        verify_oidc4vp_vp_token(state, binding.vp_token, binding.nonce, &expected_audience).await?;
     info!(
         event = "oidc4vp_vp_token_verification",
         result = "accepted",
@@ -4267,18 +4529,18 @@ async fn handle_oidc4vp_direct_post_jwt_response(
     ensure_non_empty("response_jwt", &response_jwt)?;
 
     let claims_value = decode_and_verify_jwt(&state, &response_jwt).inspect_err(|error| {
-            warn!(
-                event = "oidc4vp_submission",
-                result = "rejected",
-                mode = "direct_post.jwt",
-                request_object_id = "unknown",
-                transaction_id = "unknown",
-                client_id = "unknown",
-                session_id = "unknown",
-                reason = %api_error_message(error),
-                "oidc4vp direct_post.jwt rejected before claims decode"
-            );
-        })?;
+        warn!(
+            event = "oidc4vp_submission",
+            result = "rejected",
+            mode = "direct_post.jwt",
+            request_object_id = "unknown",
+            transaction_id = "unknown",
+            client_id = "unknown",
+            session_id = "unknown",
+            reason = %api_error_message(error),
+            "oidc4vp direct_post.jwt rejected before claims decode"
+        );
+    })?;
     let claims: Oidc4VpDirectPostJwtClaims =
         serde_json::from_value(claims_value).map_err(|_| {
             let error = ApiError::BadRequest("direct_post.jwt claims are invalid".to_string());
@@ -4446,6 +4708,11 @@ async fn create_challenge(
         request.code_challenge.as_deref(),
         request.code_challenge_method.as_deref(),
     )?;
+    let authorization_details = normalize_authorization_details(
+        request.authorization_details.clone(),
+        state.oidc4vci_supported_credentials.as_ref(),
+        state.oidc4vci_legacy_contract_compat,
+    )?;
 
     if request
         .scope
@@ -4517,6 +4784,12 @@ async fn create_challenge(
     if let Some(oidc_nonce) = request.nonce.as_deref() {
         message_lines.push(format!("oidc_nonce={oidc_nonce}"));
     }
+    if let Some(details) = authorization_details.as_ref() {
+        let serialized = serde_json::to_string(details).map_err(|error| {
+            ApiError::Internal(format!("serialize authorization_details failed: {error}"))
+        })?;
+        message_lines.push(format!("authorization_details={serialized}"));
+    }
     message_lines.push(format!("exp={}", expires_at.timestamp()));
     let message = message_lines.join("\n");
 
@@ -4531,6 +4804,7 @@ async fn create_challenge(
         nonce: request.nonce.clone(),
         code_challenge: pkce.as_ref().map(|item| item.code_challenge.clone()),
         code_challenge_method: pkce.as_ref().map(|item| item.code_challenge_method.clone()),
+        authorization_details,
         message: message.clone(),
         expires_at,
         used: false,
@@ -4712,6 +4986,7 @@ async fn verify_challenge(
                 nonce: challenge.nonce.clone(),
                 code_challenge: challenge.code_challenge.clone(),
                 code_challenge_method: challenge.code_challenge_method.clone(),
+                authorization_details: challenge.authorization_details.clone(),
                 expires_at: auth_code_expires_at,
                 verification_method_id: Some(request.verification_method_id.clone()),
                 did_snapshot: Some(verification_context.did_snapshot.clone()),
@@ -4840,6 +5115,7 @@ struct TokenBuildInput {
     client_id: String,
     nonce: Option<String>,
     scope: Option<String>,
+    authorization_details: Option<Vec<OidcAuthorizationDetail>>,
     verification_method_id: Option<String>,
     did_snapshot: Option<DidStateSnapshot>,
     issuance_session_id: Option<String>,
@@ -4903,6 +5179,7 @@ fn issue_signed_tokens(
             jti: access_token_jti.clone(),
             client_id: input.client_id,
             scope: input.scope,
+            authorization_details: input.authorization_details,
             token_use: "access".to_string(),
             did_version,
             did_controller: token_controller,
@@ -5147,6 +5424,11 @@ async fn token_exchange_authorization_code(
         ));
     }
 
+    let effective_scope = merge_scopes_with_authorization_details(
+        code_record.scope.clone(),
+        code_record.authorization_details.as_deref(),
+        state.oidc4vci_supported_credentials.as_ref(),
+    );
     let session_id = format!("authorization_code:{}", Uuid::new_v4());
     let (id_token, access_token, _) = issue_signed_tokens(
         state,
@@ -5154,7 +5436,8 @@ async fn token_exchange_authorization_code(
             did: code_record.did.clone(),
             client_id: request.client_id.clone(),
             nonce: code_record.nonce.clone(),
-            scope: code_record.scope.clone(),
+            scope: effective_scope.clone(),
+            authorization_details: code_record.authorization_details.clone(),
             verification_method_id: code_record.verification_method_id.clone(),
             did_snapshot: Some(code_snapshot.clone()),
             issuance_session_id: Some(session_id.clone()),
@@ -5180,7 +5463,7 @@ async fn token_exchange_authorization_code(
         reason = "authorization_code_exchanged",
         client_id = %request.client_id,
         did = %code_record.did,
-        scope = ?code_record.scope,
+        scope = ?effective_scope,
         nonce = ?code_record.nonce,
         did_version = code_snapshot.version,
         did_verified_block = code_snapshot.finalized_block,
@@ -5394,6 +5677,7 @@ async fn token_exchange_pre_authorized_code(
             client_id: effective_client_id.clone(),
             nonce: None,
             scope: scope.clone(),
+            authorization_details: None,
             verification_method_id: None,
             did_snapshot: None,
             issuance_session_id: Some(format!("credential_offer:{offer_id}")),
@@ -5783,6 +6067,8 @@ struct AccessTokenClaims {
     jti: String,
     client_id: String,
     scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization_details: Option<Vec<OidcAuthorizationDetail>>,
     token_use: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     did_version: Option<u64>,
@@ -6277,6 +6563,7 @@ mod tests {
                 domain: Some("wallet.local".to_string()),
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
                 code: None,
             }),
         )
@@ -6307,6 +6594,7 @@ mod tests {
                 domain: Some("wallet.local".to_string()),
                 code_challenge: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
                 code_challenge_method: Some("plain".to_string()),
+                authorization_details: None,
                 code: None,
             }),
         )
@@ -6337,6 +6625,7 @@ mod tests {
                 domain: Some("wallet.local".to_string()),
                 code_challenge: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
                 code_challenge_method: Some("S256".to_string()),
+                authorization_details: None,
                 code: None,
             }),
         )
@@ -6360,6 +6649,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorize_rejects_invalid_authorization_details_query_json() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
+        let error = authorize(
+            State(state),
+            Query(AuthorizeQuery {
+                response_type: "code".to_string(),
+                client_id: "wallet-ui".to_string(),
+                redirect_uri: "http://localhost:3000/callback".to_string(),
+                state: Some("state-1".to_string()),
+                scope: Some("openid".to_string()),
+                nonce: Some("nonce-1".to_string()),
+                did: Some("did:dtg:dev:alice".to_string()),
+                domain: Some("wallet.local".to_string()),
+                authorization_details: Some("{invalid".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
+                code: None,
+            }),
+        )
+        .await
+        .expect_err("invalid authorization_details query should fail");
+
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("authorization_details"), "{message}");
+            }
+            _ => panic!("expected bad request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_challenge_rejects_unsupported_authorization_details_configuration() {
+        let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
+        let error = create_challenge(
+            State(state),
+            Json(ChallengeRequest {
+                did: "did:dtg:dev:alice".to_string(),
+                client_id: "wallet-ui".to_string(),
+                domain: "wallet.local".to_string(),
+                audience: Some("wallet-ui".to_string()),
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                state: Some("state-1".to_string()),
+                scope: Some("openid".to_string()),
+                nonce: Some("nonce-1".to_string()),
+                code_challenge: None,
+                code_challenge_method: None,
+                authorization_details: Some(vec![OidcAuthorizationDetail {
+                    authorization_type: OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL
+                        .to_string(),
+                    format: Some(OIDC4VCI_FORMAT_FINAL.to_string()),
+                    credential_configuration_id: Some("UnknownCredential".to_string()),
+                    credential_identifier: None,
+                }]),
+            }),
+        )
+        .await
+        .expect_err("unsupported authorization_details credential should fail");
+
+        match error {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains(
+                        "authorization_details includes unsupported credential_configuration_id"
+                    ),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request"),
+        }
+    }
+
+    #[tokio::test]
     async fn authorize_redirects_with_code_and_state() {
         let state = AppState::new("http://127.0.0.1:1".to_string(), 300, 120, 60, 120);
         let code = "auth-code-123";
@@ -6375,6 +6736,7 @@ mod tests {
                     nonce: Some("nonce-1".to_string()),
                     code_challenge: None,
                     code_challenge_method: None,
+                    authorization_details: None,
                     expires_at: Utc::now() + Duration::seconds(60),
                     verification_method_id: Some("did:dtg:dev:alice#key-1".to_string()),
                     did_snapshot: Some(test_did_snapshot("did:dtg:dev:alice")),
@@ -6396,6 +6758,7 @@ mod tests {
                 domain: Some("wallet.local".to_string()),
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
                 code: Some(code.to_string()),
             }),
         )
@@ -6465,6 +6828,7 @@ mod tests {
                 nonce: Some("nonce-oidc".to_string()),
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -6558,6 +6922,7 @@ mod tests {
                 nonce: Some("nonce-123".to_string()),
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -6640,6 +7005,7 @@ mod tests {
                 nonce: Some("nonce-controller".to_string()),
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -6721,6 +7087,7 @@ mod tests {
                 nonce: None,
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -6801,6 +7168,7 @@ mod tests {
                 nonce: Some("nonce-abc".to_string()),
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -6904,6 +7272,7 @@ mod tests {
                 nonce: Some("nonce-controller-token".to_string()),
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -7004,6 +7373,7 @@ mod tests {
                 nonce: None,
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -7109,6 +7479,7 @@ mod tests {
                 nonce: None,
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -7170,6 +7541,7 @@ mod tests {
                     nonce: Some("nonce-1".to_string()),
                     code_challenge: None,
                     code_challenge_method: None,
+                    authorization_details: None,
                     expires_at: Utc::now() - Duration::seconds(1),
                     verification_method_id: Some("did:dtg:dev:expired#key-1".to_string()),
                     did_snapshot: Some(test_did_snapshot("did:dtg:dev:expired")),
@@ -7218,6 +7590,7 @@ mod tests {
                     nonce: Some("nonce-pkce".to_string()),
                     code_challenge: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
                     code_challenge_method: Some(PKCE_CODE_CHALLENGE_METHOD_S256.to_string()),
+                    authorization_details: None,
                     expires_at: Utc::now() + Duration::seconds(60),
                     verification_method_id: None,
                     did_snapshot: None,
@@ -7266,6 +7639,7 @@ mod tests {
                     nonce: Some("nonce-pkce".to_string()),
                     code_challenge: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
                     code_challenge_method: Some(PKCE_CODE_CHALLENGE_METHOD_S256.to_string()),
+                    authorization_details: None,
                     expires_at: Utc::now() + Duration::seconds(60),
                     verification_method_id: None,
                     did_snapshot: None,
@@ -7353,6 +7727,7 @@ mod tests {
                 nonce: None,
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -7429,6 +7804,7 @@ mod tests {
                 nonce: None,
                 code_challenge: None,
                 code_challenge_method: None,
+                authorization_details: None,
             }),
         )
         .await
@@ -7487,6 +7863,7 @@ mod tests {
             nonce: None,
             code_challenge: None,
             code_challenge_method: None,
+            authorization_details: None,
         };
 
         let first = client
@@ -7733,6 +8110,8 @@ mod tests {
                 format: "vc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof {
                     proof_type: "jwt".to_string(),
                     jwt: substituted_proof,
@@ -7812,6 +8191,7 @@ mod tests {
                     nonce: Some("nonce-123".to_string()),
                     code_challenge: None,
                     code_challenge_method: None,
+                    authorization_details: None,
                     expires_at: Utc::now() + Duration::seconds(60),
                     verification_method_id: Some(verification_method_id.clone()),
                     did_snapshot: Some(DidStateSnapshot {
@@ -7944,6 +8324,10 @@ mod tests {
             json!(["none"])
         );
         assert_eq!(
+            metadata["authorization_details_types_supported"],
+            json!([OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL])
+        );
+        assert_eq!(
             metadata["pre-authorized_grant_anonymous_access_supported"],
             json!(true)
         );
@@ -7995,6 +8379,14 @@ mod tests {
             json!([PKCE_CODE_CHALLENGE_METHOD_S256])
         );
         assert_eq!(
+            oidc4vci_metadata["authorization_details_types_supported"],
+            json!([OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL])
+        );
+        assert_eq!(
+            oidc4vci_metadata["credential_identifiers_supported"],
+            json!(true)
+        );
+        assert_eq!(
             oidc4vci_metadata["pre-authorized_grant_anonymous_access_supported"],
             json!(true)
         );
@@ -8007,16 +8399,262 @@ mod tests {
                 .is_object()
         );
         assert_eq!(
-            oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]
-                ["format"],
+            oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]["format"],
             json!("dc+sd-jwt")
         );
         assert_eq!(
-            oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]
-                ["proof_types_supported"]["jwt"]["proof_signing_alg_values_supported"],
+            oidc4vci_metadata["credential_configurations_supported"]["IdentityCredential"]["proof_types_supported"]
+                ["jwt"]["proof_signing_alg_values_supported"],
             json!(["EdDSA"])
         );
         assert_eq!(oidc4vci_metadata["legacy_contract_compat"], json!(true));
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_auth_code_flow_binds_authorization_details_and_enforces_identifier_policy() {
+        let did = "did:dtg:dev:authz-details";
+        let verification_method_id = format!("{did}#key-1");
+        let did_signing_key = SigningKey::from_bytes(&[117u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                did_signing_key.verifying_key().to_bytes(),
+            ),
+            resolver_metadata(1, 240, false),
+        ))
+        .await;
+        let mut state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        let mut supported_credentials = state.oidc4vci_supported_credentials.as_ref().clone();
+        supported_credentials.insert(
+            "AnotherCredential".to_string(),
+            Oidc4VciCredentialConfiguration {
+                id: "AnotherCredential".to_string(),
+                format: OIDC4VCI_FORMAT_FINAL.to_string(),
+                scope: "credential:AnotherCredential".to_string(),
+                cryptographic_binding_methods_supported: vec!["did:dtg".to_string()],
+                credential_signing_alg_values_supported: vec!["EdDSA".to_string()],
+            },
+        );
+        state.oidc4vci_supported_credentials = Arc::new(supported_credentials);
+
+        let auth_code = "auth-code-authz-details-1";
+        state
+            .insert_auth_code_for_test(
+                auth_code,
+                AuthCodeRecord {
+                    did: did.to_string(),
+                    client_id: "wallet-ui".to_string(),
+                    redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                    state: Some("state-1".to_string()),
+                    scope: Some("openid".to_string()),
+                    nonce: Some("nonce-authz-details".to_string()),
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    authorization_details: Some(vec![OidcAuthorizationDetail {
+                        authorization_type: OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL
+                            .to_string(),
+                        format: Some(OIDC4VCI_FORMAT_FINAL.to_string()),
+                        credential_configuration_id: Some("IdentityCredential".to_string()),
+                        credential_identifier: Some("IdentityCredential:alice".to_string()),
+                    }]),
+                    expires_at: Utc::now() + Duration::seconds(120),
+                    verification_method_id: Some(verification_method_id.clone()),
+                    did_snapshot: Some(DidStateSnapshot {
+                        did: did.to_string(),
+                        version: 1,
+                        controller: Some(did.to_string()),
+                        controllers: vec![did.to_string()],
+                        deactivated: false,
+                        resolved_block: 240,
+                        finalized_block: 240,
+                    }),
+                },
+            )
+            .await
+            .expect("auth code insert");
+
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: "authorization_code".to_string(),
+                code: Some(auth_code.to_string()),
+                pre_authorized_code: None,
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                client_secret: None,
+                redirect_uri: Some("http://localhost:3000/callback".to_string()),
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("authorization-code token exchange should succeed");
+        let (_, access_claims, _, _) = decode_jwt(&token.access_token);
+        assert!(
+            access_claims["scope"].as_str().is_some_and(|scope| {
+                scope
+                    .split_whitespace()
+                    .any(|item| item == "credential:IdentityCredential")
+            }),
+            "access token scope should include authorized credential scope"
+        );
+        assert_eq!(
+            access_claims["authorization_details"][0]["type"],
+            json!(OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL)
+        );
+        assert_eq!(
+            access_claims["authorization_details"][0]["credentialConfigurationId"],
+            json!("IdentityCredential")
+        );
+        assert_eq!(
+            access_claims["authorization_details"][0]["credentialIdentifier"],
+            json!("IdentityCredential:alice")
+        );
+
+        let c_nonce = token.c_nonce.clone().expect("token should include c_nonce");
+        let proof_jwt = sign_compact_jwt_with_did_key(
+            &did_signing_key,
+            &verification_method_id,
+            "openid4vci-proof+jwt",
+            json!({
+                "iss": did,
+                "sub": did,
+                "aud": state.issuer,
+                "nonce": c_nonce,
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp()
+            }),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("authorization header"),
+        );
+
+        let missing_identifier = issue_oidc4vci_credential(
+            State(state.clone()),
+            headers.clone(),
+            Json(Oidc4VciCredentialRequest {
+                format: OIDC4VCI_FORMAT_LEGACY.to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: OIDC4VCI_PROOF_TYPE_JWT.to_string(),
+                    jwt: proof_jwt.clone(),
+                },
+                proofs: None,
+                credential_subject: Some(json!({ "id": did })),
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("missing credential_identifier should be rejected");
+        match missing_identifier {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("credential_identifier is required"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request for missing credential_identifier"),
+        }
+
+        let mismatched_identifier = issue_oidc4vci_credential(
+            State(state.clone()),
+            headers.clone(),
+            Json(Oidc4VciCredentialRequest {
+                format: OIDC4VCI_FORMAT_LEGACY.to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                credential_identifier: Some("IdentityCredential:bob".to_string()),
+                credential_identifiers: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: OIDC4VCI_PROOF_TYPE_JWT.to_string(),
+                    jwt: proof_jwt.clone(),
+                },
+                proofs: None,
+                credential_subject: Some(json!({ "id": did })),
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("mismatched credential_identifier should be rejected");
+        match mismatched_identifier {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("credential_identifier is not authorized"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request for mismatched credential_identifier"),
+        }
+
+        let overprivileged_configuration = issue_oidc4vci_credential(
+            State(state.clone()),
+            headers.clone(),
+            Json(Oidc4VciCredentialRequest {
+                format: OIDC4VCI_FORMAT_LEGACY.to_string(),
+                credential_configuration_id: Some("AnotherCredential".to_string()),
+                credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: OIDC4VCI_PROOF_TYPE_JWT.to_string(),
+                    jwt: proof_jwt.clone(),
+                },
+                proofs: None,
+                credential_subject: Some(json!({ "id": did })),
+                deferred: None,
+            }),
+        )
+        .await
+        .expect_err("overprivileged credential configuration should be rejected");
+        match overprivileged_configuration {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("requested credential_configuration_id is not authorized"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request for overprivileged credential configuration"),
+        }
+
+        let issued = issue_oidc4vci_credential(
+            State(state),
+            headers,
+            Json(Oidc4VciCredentialRequest {
+                format: OIDC4VCI_FORMAT_LEGACY.to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                credential_identifier: Some("IdentityCredential:alice".to_string()),
+                credential_identifiers: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: OIDC4VCI_PROOF_TYPE_JWT.to_string(),
+                    jwt: proof_jwt,
+                },
+                proofs: None,
+                credential_subject: Some(json!({ "id": did, "givenName": "Alice" })),
+                deferred: None,
+            }),
+        )
+        .await
+        .expect("authorized credential issuance should succeed")
+        .0;
+        assert_eq!(issued.format, OIDC4VCI_FORMAT_LEGACY);
+        assert!(issued.credential.is_some());
+        assert!(issued.c_nonce.is_some());
+
         resolver_handle.abort();
     }
 
@@ -8377,8 +9015,8 @@ mod tests {
                     .expect("serialize direct_post replay request"),
             ),
         )
-            .await
-            .expect_err("replayed direct_post response should be rejected");
+        .await
+        .expect_err("replayed direct_post response should be rejected");
         match replay {
             ApiError::Conflict(message) => {
                 assert!(
@@ -8518,7 +9156,10 @@ mod tests {
         .expect_err("vp_token signed by wrong key must be rejected");
         match error {
             ApiError::BadRequest(message) => {
-                assert!(message.contains("signature verification failed"), "{message}");
+                assert!(
+                    message.contains("signature verification failed"),
+                    "{message}"
+                );
             }
             _ => panic!("expected bad request for wrong vp signing key"),
         }
@@ -8721,7 +9362,10 @@ mod tests {
         let form_payload = serde_urlencoded::to_string([
             ("state", create_request.state.as_str()),
             ("vp_token", vp_token.as_str()),
-            ("presentation_submission", presentation_submission_json.as_str()),
+            (
+                "presentation_submission",
+                presentation_submission_json.as_str(),
+            ),
         ])
         .expect("encode form direct_post payload");
         let accepted = handle_oidc4vp_direct_post_response(
@@ -8783,7 +9427,10 @@ mod tests {
         .expect_err("malformed presentation_submission should fail");
         match error {
             ApiError::BadRequest(message) => {
-                assert!(message.contains("presentation_submission is not valid JSON"), "{message}");
+                assert!(
+                    message.contains("presentation_submission is not valid JSON"),
+                    "{message}"
+                );
             }
             _ => panic!("expected bad request for malformed presentation_submission"),
         }
@@ -8951,8 +9598,8 @@ mod tests {
                     .expect("serialize direct_post mismatch request"),
             ),
         )
-            .await
-            .expect_err("anchor mismatch should be rejected");
+        .await
+        .expect_err("anchor mismatch should be rejected");
         match mismatch {
             ApiError::BadRequest(message) => {
                 assert!(message.contains("anchor mismatch"), "{message}");
@@ -9898,7 +10545,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind client-secret test listener");
-        let addr = listener.local_addr().expect("client-secret test local addr");
+        let addr = listener
+            .local_addr()
+            .expect("client-secret test local addr");
         let handle = tokio::spawn(async move {
             axum::serve(listener, app)
                 .await
@@ -9920,9 +10569,9 @@ mod tests {
         let body: serde_json::Value = response.json().await.expect("token error body");
         assert_eq!(body["error"], json!("unauthorized_client"));
         assert!(
-            body["error_description"]
-                .as_str()
-                .is_some_and(|value| value.contains("client_secret authentication is not supported"))
+            body["error_description"].as_str().is_some_and(
+                |value| value.contains("client_secret authentication is not supported")
+            )
         );
 
         handle.abort();
@@ -10009,6 +10658,8 @@ mod tests {
                 format: "vc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof {
                     proof_type: "jwt".to_string(),
                     jwt: proof_jwt,
@@ -10154,6 +10805,8 @@ mod tests {
                 format: "dc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof::default(),
                 proofs: Some(did_api_types::Oidc4VciCredentialProofSet {
                     jwt: vec![proof_jwt],
@@ -10200,6 +10853,8 @@ mod tests {
                 format: "vc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof {
                     proof_type: "jwt".to_string(),
                     jwt: "a.b.c".to_string(),
@@ -10232,6 +10887,8 @@ mod tests {
                 format: "dc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof::default(),
                 proofs: None,
                 credential_subject: None,
@@ -10254,6 +10911,8 @@ mod tests {
                 format: "dc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof::default(),
                 proofs: Some(did_api_types::Oidc4VciCredentialProofSet {
                     jwt: vec!["proof-1".to_string(), "proof-2".to_string()],
@@ -10351,6 +11010,8 @@ mod tests {
                 format: "vc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof {
                     proof_type: "jwt".to_string(),
                     jwt: invalid_nonce_proof,
@@ -10376,6 +11037,8 @@ mod tests {
                 format: "vc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof {
                     proof_type: "jwt".to_string(),
                     jwt: "a.b.c".to_string(),
@@ -10413,6 +11076,8 @@ mod tests {
                 format: "vc+sd-jwt".to_string(),
                 credential_configuration_id: Some("IdentityCredential".to_string()),
                 credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof {
                     proof_type: "jwt".to_string(),
                     jwt: "a.b.c".to_string(),
@@ -10441,6 +11106,8 @@ mod tests {
                     "IdentityCredential".to_string(),
                     "AnotherCredential".to_string(),
                 ]),
+                credential_identifier: None,
+                credential_identifiers: None,
                 proof: did_api_types::Oidc4VciCredentialProof {
                     proof_type: "jwt".to_string(),
                     jwt: "a.b.c".to_string(),
@@ -10576,6 +11243,7 @@ mod tests {
                     nonce: Some(nonce.secret().to_string()),
                     code_challenge: Some(pkce_challenge.as_str().to_string()),
                     code_challenge_method: Some(PKCE_CODE_CHALLENGE_METHOD_S256.to_string()),
+                    authorization_details: None,
                     expires_at: Utc::now() + Duration::seconds(120),
                     verification_method_id: Some(verification_method_id),
                     did_snapshot: Some(DidStateSnapshot {
@@ -10654,6 +11322,7 @@ mod tests {
                     nonce: Some("nonce-1".to_string()),
                     code_challenge: None,
                     code_challenge_method: None,
+                    authorization_details: None,
                     message: "did-auth\nnonce=nonce-1".to_string(),
                     expires_at: Utc::now() + Duration::seconds(120),
                     used: false,
@@ -10687,6 +11356,7 @@ mod tests {
                     nonce: Some("nonce-1".to_string()),
                     code_challenge: None,
                     code_challenge_method: None,
+                    authorization_details: None,
                     expires_at: Utc::now() + Duration::seconds(120),
                     verification_method_id: Some("did:dtg:dev:shared#key-1".to_string()),
                     did_snapshot: Some(test_did_snapshot("did:dtg:dev:shared")),
@@ -10764,6 +11434,7 @@ mod tests {
                     nonce: Some("nonce-1".to_string()),
                     code_challenge: None,
                     code_challenge_method: None,
+                    authorization_details: None,
                     message: "did-auth\nnonce=nonce-1".to_string(),
                     expires_at: Utc::now() + Duration::seconds(120),
                     used: false,
@@ -10797,6 +11468,7 @@ mod tests {
                     nonce: Some("nonce-1".to_string()),
                     code_challenge: None,
                     code_challenge_method: None,
+                    authorization_details: None,
                     expires_at: Utc::now() + Duration::seconds(120),
                     verification_method_id: Some("did:dtg:dev:shared-redis#key-1".to_string()),
                     did_snapshot: Some(test_did_snapshot("did:dtg:dev:shared-redis")),

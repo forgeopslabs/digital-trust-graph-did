@@ -75,6 +75,21 @@ pub struct RecoverDidRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct OidcAuthorizationDetail {
+    #[serde(rename = "type")]
+    pub authorization_type: String,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    #[serde(alias = "credential_configuration_id")]
+    pub credential_configuration_id: Option<String>,
+    #[serde(default)]
+    #[serde(alias = "credential_identifier")]
+    pub credential_identifier: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ChallengeRequest {
     pub did: String,
     pub client_id: String,
@@ -88,6 +103,9 @@ pub struct ChallengeRequest {
     pub code_challenge: Option<String>,
     #[serde(alias = "code_challenge_method")]
     pub code_challenge_method: Option<String>,
+    #[serde(default)]
+    #[serde(alias = "authorization_details")]
+    pub authorization_details: Option<Vec<OidcAuthorizationDetail>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -327,6 +345,10 @@ pub struct Oidc4VciCredentialRequest {
     pub credential_configuration_id: Option<String>,
     #[serde(alias = "credential_configuration_ids")]
     pub credential_configuration_ids: Option<Vec<String>>,
+    #[serde(alias = "credential_identifier")]
+    pub credential_identifier: Option<String>,
+    #[serde(alias = "credential_identifiers")]
+    pub credential_identifiers: Option<Vec<String>>,
     #[serde(default)]
     pub proof: Oidc4VciCredentialProof,
     #[serde(default)]
@@ -598,7 +620,10 @@ mod tests {
             request.grant_type,
             "urn:ietf:params:oauth:grant-type:pre-authorized_code"
         );
-        assert_eq!(request.pre_authorized_code.as_deref(), Some("pre-auth-anon"));
+        assert_eq!(
+            request.pre_authorized_code.as_deref(),
+            Some("pre-auth-anon")
+        );
         assert_eq!(request.client_id, "");
         assert_eq!(request.client_secret.as_deref(), Some("legacy-secret"));
     }
@@ -620,6 +645,39 @@ mod tests {
             Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
         );
         assert_eq!(request.code_challenge_method.as_deref(), Some("S256"));
+        assert!(request.authorization_details.is_none());
+    }
+
+    #[test]
+    fn challenge_request_accepts_authorization_details_aliases() {
+        let payload = json!({
+            "did": "did:dtg:dev:alice",
+            "clientId": "wallet-ui",
+            "domain": "wallet.local",
+            "authorization_details": [{
+                "type": "openid_credential",
+                "credential_configuration_id": "IdentityCredential",
+                "credential_identifier": "IdentityCredential:alice",
+                "format": "dc+sd-jwt"
+            }]
+        });
+
+        let request: ChallengeRequest =
+            serde_json::from_value(payload).expect("challenge payload with authorization details");
+        let details = request
+            .authorization_details
+            .expect("authorization details should deserialize");
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].authorization_type, "openid_credential");
+        assert_eq!(
+            details[0].credential_configuration_id.as_deref(),
+            Some("IdentityCredential")
+        );
+        assert_eq!(
+            details[0].credential_identifier.as_deref(),
+            Some("IdentityCredential:alice")
+        );
+        assert_eq!(details[0].format.as_deref(), Some("dc+sd-jwt"));
     }
 
     #[test]
@@ -767,6 +825,8 @@ mod tests {
             "format": "vc+sd-jwt",
             "credential_configuration_id": "IdentityCredential",
             "credential_configuration_ids": ["IdentityCredential"],
+            "credential_identifier": "IdentityCredential:alice",
+            "credential_identifiers": ["IdentityCredential:alice"],
             "proof": {
                 "proof_type": "jwt",
                 "jwt": "a.b.c"
@@ -787,6 +847,14 @@ mod tests {
         assert_eq!(
             request.credential_configuration_ids,
             Some(vec!["IdentityCredential".to_string()])
+        );
+        assert_eq!(
+            request.credential_identifier.as_deref(),
+            Some("IdentityCredential:alice")
+        );
+        assert_eq!(
+            request.credential_identifiers,
+            Some(vec!["IdentityCredential:alice".to_string()])
         );
         assert_eq!(request.proof.proof_type, "jwt");
         assert_eq!(request.proof.jwt, "a.b.c");
@@ -816,6 +884,8 @@ mod tests {
             request.credential_configuration_id.as_deref(),
             Some("IdentityCredential")
         );
+        assert!(request.credential_identifier.is_none());
+        assert!(request.credential_identifiers.is_none());
         assert!(request.proof.proof_type.is_empty());
         assert!(request.proof.jwt.is_empty());
         assert_eq!(
