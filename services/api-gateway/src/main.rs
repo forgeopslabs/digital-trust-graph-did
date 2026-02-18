@@ -3008,6 +3008,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_preserves_oidc4vci_oauth_error_objects_for_credential_endpoints() {
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:alice",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 1,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+
+        let oidc_app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/oidc4vci/credentials",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": "invalid_proof",
+                            "error_description": "proof.jwt nonce does not match c_nonce"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vci/deferred-credentials",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "error": "invalid_token",
+                            "error_description": "acceptance_token is invalid"
+                        })),
+                    )
+                })
+                .post(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "invalid_grant",
+                            "error_description": "deferred transaction already consumed"
+                        })),
+                    )
+                }),
+            );
+        let (oidc_url, oidc_handle) = spawn_server(oidc_app).await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
+        let client = Client::new();
+
+        let credential_error = client
+            .post(format!("{gateway_url}/v1/auth/oidc4vci/credentials"))
+            .header("authorization", "Bearer access-token-1")
+            .json(&json!({
+                "format": "dc+sd-jwt",
+                "credentialConfigurationId": "IdentityCredential",
+                "proofs": {
+                    "jwt": ["proof.jwt.value"]
+                }
+            }))
+            .send()
+            .await
+            .expect("credential endpoint error response");
+        assert_eq!(credential_error.status(), StatusCode::BAD_REQUEST);
+        let credential_error_payload: Value = credential_error
+            .json()
+            .await
+            .expect("credential endpoint error payload");
+        assert_eq!(credential_error_payload["error"], json!("invalid_proof"));
+        assert!(
+            credential_error_payload["error_description"]
+                .as_str()
+                .is_some_and(|value| value.contains("nonce"))
+        );
+
+        let deferred_error = client
+            .post(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .header("authorization", "Bearer access-token-1")
+            .json(&json!({
+                "transactionId": "tx-replay"
+            }))
+            .send()
+            .await
+            .expect("deferred endpoint error response");
+        assert_eq!(deferred_error.status(), StatusCode::CONFLICT);
+        let deferred_error_payload: Value = deferred_error
+            .json()
+            .await
+            .expect("deferred endpoint error payload");
+        assert_eq!(deferred_error_payload["error"], json!("invalid_grant"));
+        assert!(
+            deferred_error_payload["error_description"]
+                .as_str()
+                .is_some_and(|value| value.contains("consumed"))
+        );
+
+        let deferred_get_error = client
+            .get(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .query(&[("transaction_id", "tx-1")])
+            .header("authorization", "Bearer invalid-acceptance-token")
+            .send()
+            .await
+            .expect("deferred get error response");
+        assert_eq!(deferred_get_error.status(), StatusCode::UNAUTHORIZED);
+        let deferred_get_error_payload: Value = deferred_get_error
+            .json()
+            .await
+            .expect("deferred get error payload");
+        assert_eq!(deferred_get_error_payload["error"], json!("invalid_token"));
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
     async fn gateway_abuse_controls_reject_when_layered_limit_is_exceeded() {
         let resolver_payload = json!({
             "document": {

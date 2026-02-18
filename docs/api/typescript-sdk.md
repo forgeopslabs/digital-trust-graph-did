@@ -133,6 +133,7 @@ Compatibility rules:
   - `oidc4vciCompleteDeferredCredential({ transactionId }, token.accessToken)` (strict POST flow)
   - `oidc4vciGetDeferredCredential(transactionId, token.accessToken)` (legacy compatibility GET flow)
 - Deferred methods throw `DidSdkError` with code `invalid_transaction_id` when `transactionId` is blank.
+- SDK HTTP error parsing accepts both legacy `{code,message}` and OIDC-style `{error,error_description}` payloads.
 - `oidc4vpSubmitDirectPost(...)` and `oidc4vpSubmitDirectPostJwt(...)` default to standards-aligned form transport.
   - Use `{ transport: "legacy-json" }` only during migration when `OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=true`.
 - `Oidc4VciCredentialRequest` supports both `proof` and `proofs` payload shapes; `Oidc4VciCredentialResponse` can return single `credential` or `credentials[]`.

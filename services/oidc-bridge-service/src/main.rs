@@ -2074,7 +2074,8 @@ fn build_app(state: AppState) -> Router {
         )
         .route(
             "/oidc4vci/deferred-credentials",
-            get(issue_oidc4vci_deferred_credential_get).post(issue_oidc4vci_deferred_credential_post),
+            get(issue_oidc4vci_deferred_credential_get_endpoint)
+                .post(issue_oidc4vci_deferred_credential_post_endpoint),
         )
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
@@ -3352,7 +3353,7 @@ async fn issue_oidc4vci_credential_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<Oidc4VciCredentialRequest>,
-) -> Result<Response, ApiError> {
+) -> Response {
     let credential_configuration_id = request.credential_configuration_id.clone();
     let credential_configuration_ids = request.credential_configuration_ids.clone();
     let proof_type = requested_oidc4vci_proof_type(&request);
@@ -3375,8 +3376,10 @@ async fn issue_oidc4vci_credential_endpoint(
             "oidc4vci credential issue rejected"
         );
     }
-    let issued = result?;
-    Ok((issued.status, Json(issued.response)).into_response())
+    match result {
+        Ok(issued) => (issued.status, Json(issued.response)).into_response(),
+        Err(error) => oidc4vci_credential_error_response(error),
+    }
 }
 
 #[cfg(test)]
@@ -3723,6 +3726,31 @@ struct Oidc4VciDeferredCredentialRequest {
     transaction_id: String,
 }
 
+async fn issue_oidc4vci_deferred_credential_get_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<Oidc4VciDeferredCredentialQuery>,
+) -> Response {
+    match issue_oidc4vci_deferred_credential_get(State(state), headers, Query(query)).await {
+        Ok(response) => response.into_response(),
+        Err(error) => oidc4vci_credential_error_response(error),
+    }
+}
+
+async fn issue_oidc4vci_deferred_credential_post_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<Oidc4VciDeferredCredentialQuery>,
+    payload: Option<Json<Oidc4VciDeferredCredentialRequest>>,
+) -> Response {
+    match issue_oidc4vci_deferred_credential_post(State(state), headers, Query(query), payload)
+        .await
+    {
+        Ok(response) => response.into_response(),
+        Err(error) => oidc4vci_credential_error_response(error),
+    }
+}
+
 async fn issue_oidc4vci_deferred_credential_get(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3950,6 +3978,68 @@ fn oidc4vci_nonce_error_response(error: ApiError) -> Response {
     (
         status,
         Json(Oidc4VciNonceErrorResponse {
+            error: error_code.to_string(),
+            error_description: description,
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Serialize)]
+struct Oidc4VciCredentialErrorResponse {
+    error: String,
+    error_description: String,
+}
+
+fn map_oidc4vci_credential_bad_request(message: &str) -> (StatusCode, &'static str) {
+    let normalized = message.to_ascii_lowercase();
+    if normalized.contains("already consumed") {
+        return (StatusCode::CONFLICT, "invalid_grant");
+    }
+    if normalized.contains("authorization")
+        || normalized.contains("access_token")
+        || normalized.contains("acceptance_token")
+    {
+        return (StatusCode::UNAUTHORIZED, "invalid_token");
+    }
+    if normalized.contains("unsupported credential_configuration_id")
+        || normalized.contains("unsupported format")
+    {
+        return (StatusCode::BAD_REQUEST, "unsupported_credential_type");
+    }
+    if normalized.contains("proof")
+        || normalized.contains("c_nonce")
+        || normalized.contains("nonce")
+    {
+        return (StatusCode::BAD_REQUEST, "invalid_proof");
+    }
+    (StatusCode::BAD_REQUEST, "invalid_request")
+}
+
+fn oidc4vci_credential_error_response(error: ApiError) -> Response {
+    let (status, error_code, description) = match error {
+        ApiError::BadRequest(message) => {
+            let (status, error_code) = map_oidc4vci_credential_bad_request(&message);
+            (status, error_code, message)
+        }
+        ApiError::Conflict(message) => (StatusCode::CONFLICT, "invalid_grant", message),
+        ApiError::NotFound(message) => (StatusCode::BAD_REQUEST, "invalid_request", message),
+        ApiError::TooManyRequests(message) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow_down",
+            format!("rate limited: {message}"),
+        ),
+        ApiError::ServiceUnavailable(message) | ApiError::Upstream(message) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            message,
+        ),
+        ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, "server_error", message),
+    };
+
+    (
+        status,
+        Json(Oidc4VciCredentialErrorResponse {
             error: error_code.to_string(),
             error_description: description,
         }),
@@ -12075,6 +12165,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oidc4vci_credential_error_mapping_is_deterministic() {
+        let scenarios = vec![
+            (
+                ApiError::BadRequest("proof.jwt nonce does not match c_nonce".to_string()),
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+            ),
+            (
+                ApiError::BadRequest(
+                    "Authorization header with Bearer token is required".to_string(),
+                ),
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+            ),
+            (
+                ApiError::BadRequest(
+                    "unsupported credential_configuration_id: UnknownCredential".to_string(),
+                ),
+                StatusCode::BAD_REQUEST,
+                "unsupported_credential_type",
+            ),
+            (
+                ApiError::BadRequest("deferred transaction not found or already consumed".to_string()),
+                StatusCode::CONFLICT,
+                "invalid_grant",
+            ),
+            (
+                ApiError::BadRequest("credential_subject must be a JSON object".to_string()),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                ApiError::Conflict("deferred transaction already consumed".to_string()),
+                StatusCode::CONFLICT,
+                "invalid_grant",
+            ),
+        ];
+
+        for (error, expected_status, expected_code) in scenarios {
+            let response = oidc4vci_credential_error_response(error);
+            assert_eq!(response.status(), expected_status);
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("credential error response body");
+            let payload: serde_json::Value =
+                serde_json::from_slice(body.as_ref()).expect("credential error payload json");
+            assert_eq!(payload["error"], json!(expected_code));
+            assert!(
+                payload["error_description"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty()),
+                "error_description must be a non-empty string"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn token_endpoint_form_errors_use_oidc_error_shape() {
         let state = AppState::new(
             "http://127.0.0.1:1".to_string(),
@@ -12716,8 +12863,48 @@ mod tests {
             _ => panic!("expected bad request for nonce mismatch"),
         }
 
+        let invalid_nonce_endpoint_response = issue_oidc4vci_credential_endpoint(
+            State(state.clone()),
+            headers.clone(),
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: sign_compact_jwt_with_did_key(
+                        &did_signing_key,
+                        &verification_method_id,
+                        "openid4vci-proof+jwt",
+                        json!({
+                            "iss": did,
+                            "sub": did,
+                            "aud": state.issuer,
+                            "nonce": "another-wrong-nonce",
+                            "exp": (Utc::now() + Duration::seconds(120)).timestamp()
+                        }),
+                    ),
+                },
+                proofs: None,
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await;
+        assert_eq!(invalid_nonce_endpoint_response.status(), StatusCode::BAD_REQUEST);
+        let invalid_nonce_endpoint_body =
+            to_bytes(invalid_nonce_endpoint_response.into_body(), usize::MAX)
+                .await
+                .expect("invalid nonce endpoint body");
+        let invalid_nonce_endpoint_payload: serde_json::Value =
+            serde_json::from_slice(invalid_nonce_endpoint_body.as_ref())
+                .expect("invalid nonce endpoint payload");
+        assert_eq!(invalid_nonce_endpoint_payload["error"], json!("invalid_proof"));
+
         let missing_grant_error = issue_oidc4vci_credential(
-            State(state),
+            State(state.clone()),
             HeaderMap::new(),
             Json(Oidc4VciCredentialRequest {
                 format: "vc+sd-jwt".to_string(),
@@ -12742,6 +12929,72 @@ mod tests {
             }
             _ => panic!("expected bad request for missing bearer token"),
         }
+
+        let missing_grant_endpoint_response = issue_oidc4vci_credential_endpoint(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: "a.b.c".to_string(),
+                },
+                proofs: None,
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            missing_grant_endpoint_response.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let missing_grant_endpoint_body =
+            to_bytes(missing_grant_endpoint_response.into_body(), usize::MAX)
+                .await
+                .expect("missing grant endpoint body");
+        let missing_grant_endpoint_payload: serde_json::Value =
+            serde_json::from_slice(missing_grant_endpoint_body.as_ref())
+                .expect("missing grant endpoint payload");
+        assert_eq!(missing_grant_endpoint_payload["error"], json!("invalid_token"));
+
+        let unsupported_config_endpoint_response = issue_oidc4vci_credential_endpoint(
+            State(state.clone()),
+            headers,
+            Json(Oidc4VciCredentialRequest {
+                format: "vc+sd-jwt".to_string(),
+                credential_configuration_id: Some("UnsupportedCredential".to_string()),
+                credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
+                proof: did_api_types::Oidc4VciCredentialProof {
+                    proof_type: "jwt".to_string(),
+                    jwt: "a.b.c".to_string(),
+                },
+                proofs: None,
+                credential_subject: None,
+                deferred: None,
+            }),
+        )
+        .await;
+        assert_eq!(unsupported_config_endpoint_response.status(), StatusCode::BAD_REQUEST);
+        let unsupported_config_body = to_bytes(
+            unsupported_config_endpoint_response.into_body(),
+            usize::MAX,
+        )
+        .await
+        .expect("unsupported credential endpoint body");
+        let unsupported_config_payload: serde_json::Value =
+            serde_json::from_slice(unsupported_config_body.as_ref())
+                .expect("unsupported credential endpoint payload");
+        assert_eq!(
+            unsupported_config_payload["error"],
+            json!("unsupported_credential_type")
+        );
 
         resolver_handle.abort();
     }
@@ -12973,8 +13226,7 @@ mod tests {
                 deferred: Some(true),
             }),
         )
-        .await
-        .expect("deferred batch request should be accepted");
+        .await;
         assert_eq!(deferred_response.status(), StatusCode::ACCEPTED);
         let deferred_bytes = to_bytes(deferred_response.into_body(), usize::MAX)
             .await
@@ -13177,8 +13429,7 @@ mod tests {
                 deferred: Some(true),
             }),
         )
-        .await
-        .expect("legacy-compat deferred request should be accepted");
+        .await;
         assert_eq!(deferred_response.status(), StatusCode::OK);
         let deferred_bytes = to_bytes(deferred_response.into_body(), usize::MAX)
             .await

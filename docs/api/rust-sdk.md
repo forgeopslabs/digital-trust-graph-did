@@ -95,3 +95,4 @@ PROOF_JWT='<wallet-proof-jwt>' cargo run -p did-sdk-rust --example oidc4vp_oidc4
 - For deferred issuance responses (`deferred=true` + `transactionId`), complete retrieval with:
   - `oidc4vci_complete_deferred_credential` (strict path)
   - `oidc4vci_get_deferred_credential` (legacy compatibility path)
+- SDK HTTP error parsing accepts both legacy `{code,message}` and OIDC-style `{error,error_description}` payloads.

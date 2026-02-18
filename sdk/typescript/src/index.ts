@@ -443,8 +443,10 @@ export interface AuthorizeResponse {
 }
 
 export interface ErrorResponse {
-  code: string;
-  message: string;
+  code?: string;
+  message?: string;
+  error?: string;
+  error_description?: string;
 }
 
 export type WalletSignatureType = "ed25519" | "sr25519" | "ecdsa";
@@ -1220,9 +1222,14 @@ export class DidSdk {
       const payload = await parseResponsePayload(response);
       if (!response.ok) {
         const errorBody = asErrorPayload(payload);
-        throw new DidSdkError(`request failed (${response.status})`, {
+        const normalizedCode = errorBody?.code ?? errorBody?.error;
+        const normalizedMessage = errorBody?.message ?? errorBody?.error_description;
+        const message = normalizedMessage
+          ? `request failed (${response.status}): ${normalizedMessage}`
+          : `request failed (${response.status})`;
+        throw new DidSdkError(message, {
           status: response.status,
-          code: errorBody?.code,
+          code: normalizedCode,
           details: payload
         });
       }
@@ -1321,10 +1328,23 @@ function asErrorPayload(value: unknown): ErrorResponse | undefined {
     return undefined;
   }
 
-  const code = (value as Record<string, unknown>).code;
-  const message = (value as Record<string, unknown>).message;
-  if (typeof code === "string" && typeof message === "string") {
-    return { code, message };
+  const payload = value as Record<string, unknown>;
+  const code = payload.code;
+  const message = payload.message;
+  const error = payload.error;
+  const errorDescription = payload.error_description;
+  if (
+    typeof code === "string"
+    || typeof message === "string"
+    || typeof error === "string"
+    || typeof errorDescription === "string"
+  ) {
+    return {
+      code: typeof code === "string" ? code : undefined,
+      message: typeof message === "string" ? message : undefined,
+      error: typeof error === "string" ? error : undefined,
+      error_description: typeof errorDescription === "string" ? errorDescription : undefined
+    };
   }
   return undefined;
 }

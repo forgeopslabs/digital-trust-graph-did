@@ -131,7 +131,20 @@ function authorizeUrl(params) {
 }
 
 function errorDetails(label, result) {
-  return `${label} failed: status=${result.status}, body=${JSON.stringify(result.body)}`;
+  const body = result.body;
+  if (body && typeof body === "object") {
+    const oauthError = typeof body.error === "string" ? body.error : "";
+    const oauthDescription = typeof body.error_description === "string" ? body.error_description : "";
+    if (oauthError.length > 0) {
+      return `${label} failed: status=${result.status}, error=${oauthError}, description=${oauthDescription}`;
+    }
+    const legacyCode = typeof body.code === "string" ? body.code : "";
+    const legacyMessage = typeof body.message === "string" ? body.message : "";
+    if (legacyCode.length > 0 || legacyMessage.length > 0) {
+      return `${label} failed: status=${result.status}, code=${legacyCode}, message=${legacyMessage}`;
+    }
+  }
+  return `${label} failed: status=${result.status}, body=${JSON.stringify(body)}`;
 }
 
 async function resolveFinalCredentialIssueResponse(initialCredentialIssue, accessToken) {

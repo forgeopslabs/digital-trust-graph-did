@@ -475,10 +475,16 @@ test("oidc4vciIssueCredential propagates upstream errors", async () => {
         });
       }
 
-      return new Response(JSON.stringify({ code: "401", message: "invalid access token" }), {
-        status: 401,
-        headers: { "content-type": "application/json" }
-      });
+      return new Response(
+        JSON.stringify({
+          error: "invalid_token",
+          error_description: "invalid access token"
+        }),
+        {
+          status: 401,
+          headers: { "content-type": "application/json" }
+        }
+      );
     }
   });
 
@@ -498,7 +504,7 @@ test("oidc4vciIssueCredential propagates upstream errors", async () => {
     (error) => {
       assert.ok(error instanceof DidSdkError);
       assert.equal(error.status, 401);
-      assert.equal(error.code, "401");
+      assert.equal(error.code, "invalid_token");
       return true;
     }
   );
@@ -515,10 +521,16 @@ test("oidc4vci deferred methods propagate upstream errors", async () => {
           headers: { "content-type": "application/json" }
         });
       }
-      return new Response(JSON.stringify({ code: "409", message: "deferred transaction already consumed" }), {
+      return new Response(
+        JSON.stringify({
+          error: "invalid_grant",
+          error_description: "deferred transaction already consumed"
+        }),
+        {
         status: 409,
         headers: { "content-type": "application/json" }
-      });
+        }
+      );
     }
   });
 
@@ -527,7 +539,7 @@ test("oidc4vci deferred methods propagate upstream errors", async () => {
     (error) => {
       assert.ok(error instanceof DidSdkError);
       assert.equal(error.status, 409);
-      assert.equal(error.code, "409");
+      assert.equal(error.code, "invalid_grant");
       return true;
     }
   );
@@ -537,7 +549,7 @@ test("oidc4vci deferred methods propagate upstream errors", async () => {
     (error) => {
       assert.ok(error instanceof DidSdkError);
       assert.equal(error.status, 409);
-      assert.equal(error.code, "409");
+      assert.equal(error.code, "invalid_grant");
       return true;
     }
   );

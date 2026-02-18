@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use did_api_types::{
-    ChallengeRequest, ChallengeResponse, CreateDidRequest, DeactivateDidRequest, ErrorResponse,
+    ChallengeRequest, ChallengeResponse, CreateDidRequest, DeactivateDidRequest,
     Oidc4VciCreateCredentialOfferRequest, Oidc4VciCredentialOfferResponse,
     Oidc4VciCredentialRequest, Oidc4VciCredentialResponse, Oidc4VciDeferredCredentialRequest,
     Oidc4VpDirectPostJwtResponseRequest, Oidc4VpDirectPostResponseRequest,
@@ -708,12 +708,30 @@ fn apply_request_options(builder: RequestBuilder, options: &RequestOptions) -> R
 }
 
 fn http_error(operation: &'static str, status: StatusCode, body: String) -> DidClientError {
-    let parsed = serde_json::from_str::<ErrorResponse>(&body).ok();
+    let parsed = serde_json::from_str::<Value>(&body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|payload| payload.get("code").and_then(Value::as_str))
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .and_then(|payload| payload.get("error").and_then(Value::as_str))
+        })
+        .map(ToOwned::to_owned);
+    let message = parsed
+        .as_ref()
+        .and_then(|payload| payload.get("message").and_then(Value::as_str))
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .and_then(|payload| payload.get("error_description").and_then(Value::as_str))
+        })
+        .map(ToOwned::to_owned);
     DidClientError::Http {
         operation,
         status,
-        code: parsed.as_ref().map(|error| error.code.clone()),
-        message: parsed.as_ref().map(|error| error.message.clone()),
+        code,
+        message,
         body,
     }
 }
@@ -1602,8 +1620,8 @@ mod tests {
                 (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({
-                        "code": "401",
-                        "message": "invalid access token"
+                        "error": "invalid_token",
+                        "error_description": "invalid access token"
                     })),
                 )
             }),
@@ -1635,8 +1653,10 @@ mod tests {
             error,
             DidClientError::Http {
                 status: StatusCode::UNAUTHORIZED,
+                code: Some(ref code),
+                message: Some(ref message),
                 ..
-            }
+            } if code == "invalid_token" && message.contains("invalid access token")
         ));
 
         server_handle.abort();
@@ -1650,8 +1670,8 @@ mod tests {
                 (
                     StatusCode::CONFLICT,
                     Json(json!({
-                        "code": "409",
-                        "message": "deferred transaction already consumed"
+                        "error": "invalid_grant",
+                        "error_description": "deferred transaction already consumed"
                     })),
                 )
             })
@@ -1659,8 +1679,8 @@ mod tests {
                 (
                     StatusCode::CONFLICT,
                     Json(json!({
-                        "code": "409",
-                        "message": "deferred transaction already consumed"
+                        "error": "invalid_grant",
+                        "error_description": "deferred transaction already consumed"
                     })),
                 )
             }),
@@ -1682,8 +1702,9 @@ mod tests {
             post_error,
             DidClientError::Http {
                 status: StatusCode::CONFLICT,
+                code: Some(ref code),
                 ..
-            }
+            } if code == "invalid_grant"
         ));
 
         let get_error = client
@@ -1694,8 +1715,9 @@ mod tests {
             get_error,
             DidClientError::Http {
                 status: StatusCode::CONFLICT,
+                code: Some(ref code),
                 ..
-            }
+            } if code == "invalid_grant"
         ));
 
         server_handle.abort();
