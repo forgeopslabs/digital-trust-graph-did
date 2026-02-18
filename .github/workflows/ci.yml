@@ -303,6 +303,20 @@ jobs:
           ./scripts/interop/tests/run_compatibility_pipeline_external_matrix_test.sh
           ./scripts/interop/tests/run_m9_oidc4_conformance_gate_test.sh
 
+  oidc4-contract-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate OIDC4 runbook/metadata contract drift guard
+        run: |
+          chmod +x scripts/interop/validate_oidc4_contract_drift.sh
+          chmod +x scripts/interop/tests/validate_oidc4_contract_drift_test.sh
+          ./scripts/interop/tests/validate_oidc4_contract_drift_test.sh
+          ./scripts/interop/validate_oidc4_contract_drift.sh
+
   typescript-sdk-check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
