@@ -186,6 +186,7 @@ struct AppRuntimeConfig {
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     oidc4vci_legacy_contract_compat: bool,
+    oidc4vci_deferred_legacy_compat: bool,
     oidc4vci_pre_authorized_anonymous_access_supported: bool,
     rate_limit_window_seconds: i64,
     rate_limit_max_requests: u32,
@@ -248,6 +249,10 @@ impl AppRuntimeConfig {
             oidc4vci_legacy_contract_compat: parse_env_bool(
                 "OIDC4VCI_LEGACY_CONTRACT_COMPAT",
                 true,
+            ),
+            oidc4vci_deferred_legacy_compat: parse_env_bool(
+                "OIDC4VCI_DEFERRED_LEGACY_COMPAT",
+                false,
             ),
             oidc4vci_pre_authorized_anonymous_access_supported: parse_env_bool(
                 "OIDC4VCI_PRE_AUTHORIZED_ANONYMOUS_ACCESS_SUPPORTED",
@@ -341,6 +346,7 @@ struct AppState {
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     oidc4vci_legacy_contract_compat: bool,
+    oidc4vci_deferred_legacy_compat: bool,
     oidc4vci_pre_authorized_anonymous_access_supported: bool,
     auth_state_cleanup_interval_seconds: i64,
     last_auth_state_cleanup_at: Arc<RwLock<chrono::DateTime<Utc>>>,
@@ -1445,6 +1451,7 @@ impl AppState {
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
+                oidc4vci_deferred_legacy_compat: false,
                 oidc4vci_pre_authorized_anonymous_access_supported: true,
                 rate_limit_window_seconds: rate_limit_window_seconds.max(1),
                 rate_limit_max_requests: rate_limit_max_requests.max(1),
@@ -1497,6 +1504,7 @@ impl AppState {
             oidc4vci_offer_ttl_seconds: config.oidc4vci_offer_ttl_seconds,
             oidc4vci_c_nonce_ttl_seconds: config.oidc4vci_c_nonce_ttl_seconds,
             oidc4vci_legacy_contract_compat: config.oidc4vci_legacy_contract_compat,
+            oidc4vci_deferred_legacy_compat: config.oidc4vci_deferred_legacy_compat,
             oidc4vci_pre_authorized_anonymous_access_supported: config
                 .oidc4vci_pre_authorized_anonymous_access_supported,
             auth_state_cleanup_interval_seconds: config.auth_state_cleanup_interval_seconds,
@@ -1988,6 +1996,7 @@ async fn main() {
         oidc4vci_offer_ttl_seconds = config.oidc4vci_offer_ttl_seconds,
         oidc4vci_c_nonce_ttl_seconds = config.oidc4vci_c_nonce_ttl_seconds,
         oidc4vci_legacy_contract_compat = config.oidc4vci_legacy_contract_compat,
+        oidc4vci_deferred_legacy_compat = config.oidc4vci_deferred_legacy_compat,
         oidc4vci_pre_authorized_anonymous_access_supported = config
             .oidc4vci_pre_authorized_anonymous_access_supported,
         rate_limit_window_seconds = config.rate_limit_window_seconds,
@@ -2059,10 +2068,13 @@ fn build_app(state: AppState) -> Router {
             "/oidc4vci/nonce",
             get(issue_oidc4vci_nonce_get).post(issue_oidc4vci_nonce_post),
         )
-        .route("/oidc4vci/credentials", post(issue_oidc4vci_credential))
+        .route(
+            "/oidc4vci/credentials",
+            post(issue_oidc4vci_credential_endpoint),
+        )
         .route(
             "/oidc4vci/deferred-credentials",
-            get(issue_oidc4vci_deferred_credential).post(issue_oidc4vci_deferred_credential),
+            get(issue_oidc4vci_deferred_credential_get).post(issue_oidc4vci_deferred_credential_post),
         )
         .layer(CorsLayer::permissive())
         .layer(PropagateRequestIdLayer::new(request_id_header()))
@@ -2135,6 +2147,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "oidc4vciOfferTtlSeconds": state.oidc4vci_offer_ttl_seconds,
         "oidc4vciCNonceTtlSeconds": state.oidc4vci_c_nonce_ttl_seconds,
         "oidc4vciLegacyContractCompat": state.oidc4vci_legacy_contract_compat,
+        "oidc4vciDeferredLegacyCompat": state.oidc4vci_deferred_legacy_compat,
         "oidc4vciPreAuthorizedAnonymousAccessSupported": state
             .oidc4vci_pre_authorized_anonymous_access_supported,
         "oidc4vciSupportedCredentialConfigurations": oidc4vci_supported_credentials,
@@ -2198,6 +2211,11 @@ async fn rate_limit_middleware(
 }
 
 async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let deferred_profile = if state.oidc4vci_deferred_legacy_compat {
+        "legacy_compat"
+    } else {
+        "strict"
+    };
     Json(json!({
         "issuer": state.issuer,
         "authorization_endpoint": format!("{}/authorize", state.issuer),
@@ -2224,6 +2242,7 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "credential_issuer": state.issuer,
         "credential_endpoint": format!("{}/oidc4vci/credentials", state.issuer),
         "deferred_credential_endpoint": format!("{}/oidc4vci/deferred-credentials", state.issuer),
+        "deferred_credential_profile": deferred_profile,
         "nonce_endpoint": format!("{}/oidc4vci/nonce", state.issuer),
         "credential_offer_endpoint": format!("{}/oidc4vci/credential-offers", state.issuer),
         "credential_issuer_metadata_endpoint": format!("{}/.well-known/openid-credential-issuer", state.issuer),
@@ -2265,6 +2284,16 @@ fn oidc4vci_authorization_servers(state: &AppState) -> Vec<String> {
 
 async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_json::Value> {
     let authorization_servers = oidc4vci_authorization_servers(&state);
+    let deferred_profile = if state.oidc4vci_deferred_legacy_compat {
+        "legacy_compat"
+    } else {
+        "strict"
+    };
+    let deferred_methods = if state.oidc4vci_deferred_legacy_compat {
+        json!(["GET", "POST"])
+    } else {
+        json!(["POST"])
+    };
     let credential_configurations_supported = state
         .oidc4vci_supported_credentials
         .iter()
@@ -2302,10 +2331,13 @@ async fn oidc4vci_configuration(State(state): State<AppState>) -> Json<serde_jso
         "jwks_uri": format!("{}/jwks.json", state.issuer),
         "credential_endpoint": format!("{}/oidc4vci/credentials", state.issuer),
         "deferred_credential_endpoint": format!("{}/oidc4vci/deferred-credentials", state.issuer),
+        "deferred_credential_profile": deferred_profile,
+        "deferred_credential_http_methods_supported": deferred_methods,
         "nonce_endpoint": format!("{}/oidc4vci/nonce", state.issuer),
         "credential_offer_endpoint": format!("{}/oidc4vci/credential-offers", state.issuer),
         "credential_configurations_supported": credential_configurations_supported,
         "legacy_contract_compat": state.oidc4vci_legacy_contract_compat,
+        "deferred_legacy_compat": state.oidc4vci_deferred_legacy_compat,
         "grant_types_supported": ["authorization_code", PRE_AUTHORIZED_CODE_GRANT_TYPE],
         "authorization_details_types_supported": [OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL],
         "code_challenge_methods_supported": [PKCE_CODE_CHALLENGE_METHOD_S256],
@@ -3310,11 +3342,17 @@ async fn verify_oidc4vci_proof_jwt(
     Ok(header.kid)
 }
 
-async fn issue_oidc4vci_credential(
+#[derive(Debug)]
+struct Oidc4VciCredentialIssueResult {
+    status: StatusCode,
+    response: Oidc4VciCredentialResponse,
+}
+
+async fn issue_oidc4vci_credential_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<Oidc4VciCredentialRequest>,
-) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let credential_configuration_id = request.credential_configuration_id.clone();
     let credential_configuration_ids = request.credential_configuration_ids.clone();
     let proof_type = requested_oidc4vci_proof_type(&request);
@@ -3337,14 +3375,25 @@ async fn issue_oidc4vci_credential(
             "oidc4vci credential issue rejected"
         );
     }
-    result
+    let issued = result?;
+    Ok((issued.status, Json(issued.response)).into_response())
+}
+
+#[cfg(test)]
+async fn issue_oidc4vci_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<Oidc4VciCredentialRequest>,
+) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
+    let issued = issue_oidc4vci_credential_internal(State(state), headers, Json(request)).await?;
+    Ok(Json(issued.response))
 }
 
 async fn issue_oidc4vci_credential_internal(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<Oidc4VciCredentialRequest>,
-) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
+) -> Result<Oidc4VciCredentialIssueResult, ApiError> {
     state.maybe_cleanup_expired_auth_state().await?;
     let deferred_requested = request.deferred.unwrap_or(false);
     let resolved_request =
@@ -3444,21 +3493,25 @@ async fn issue_oidc4vci_credential_internal(
         let now = Utc::now();
         let expires_at = now + Duration::seconds(state.access_token_ttl_seconds);
         let transaction_id = format!("deferred-{}", Uuid::new_v4());
-        let acceptance_token = sign_jwt(
-            &Oidc4VciDeferredAcceptanceClaims {
-                iss: state.issuer.clone(),
-                sub: access_token_claims.sub.clone(),
-                aud: state.issuer.clone(),
-                exp: expires_at.timestamp(),
-                iat: now.timestamp(),
-                jti: Uuid::new_v4().to_string(),
-                token_use: "deferred_acceptance".to_string(),
-                client_id: access_token_claims.client_id.clone(),
-                transaction_id: transaction_id.clone(),
-            },
-            "at+jwt",
-            state.active_signing_key()?,
-        )?;
+        let acceptance_token = if state.oidc4vci_deferred_legacy_compat {
+            Some(sign_jwt(
+                &Oidc4VciDeferredAcceptanceClaims {
+                    iss: state.issuer.clone(),
+                    sub: access_token_claims.sub.clone(),
+                    aud: state.issuer.clone(),
+                    exp: expires_at.timestamp(),
+                    iat: now.timestamp(),
+                    jti: Uuid::new_v4().to_string(),
+                    token_use: "deferred_acceptance".to_string(),
+                    client_id: access_token_claims.client_id.clone(),
+                    transaction_id: transaction_id.clone(),
+                },
+                "at+jwt",
+                state.active_signing_key()?,
+            )?)
+        } else {
+            None
+        };
         let deferred_record = Oidc4VciDeferredIssuanceRecord {
             transaction_id: transaction_id.clone(),
             format: resolved_request.format.clone(),
@@ -3490,16 +3543,23 @@ async fn issue_oidc4vci_credential_internal(
             "accepted oidc4vci deferred issuance request"
         );
 
-        return Ok(Json(Oidc4VciCredentialResponse {
-            format: resolved_request.format.clone(),
-            credential: None,
-            credentials: None,
-            deferred: true,
-            transaction_id: Some(transaction_id),
-            acceptance_token: Some(acceptance_token),
-            c_nonce: Some(next_c_nonce),
-            c_nonce_expires_in: Some(next_c_nonce_expires_in),
-        }));
+        return Ok(Oidc4VciCredentialIssueResult {
+            status: if state.oidc4vci_deferred_legacy_compat {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            },
+            response: Oidc4VciCredentialResponse {
+                format: resolved_request.format.clone(),
+                credential: None,
+                credentials: None,
+                deferred: true,
+                transaction_id: Some(transaction_id),
+                acceptance_token,
+                c_nonce: Some(next_c_nonce),
+                c_nonce_expires_in: Some(next_c_nonce_expires_in),
+            },
+        });
     }
 
     let (credential, credentials) = issue_oidc4vci_credentials_for_request_items(
@@ -3533,16 +3593,19 @@ async fn issue_oidc4vci_credential_internal(
         "issued oidc4vci credential(s)"
     );
 
-    Ok(Json(Oidc4VciCredentialResponse {
-        format: resolved_request.format,
-        credential,
-        credentials,
-        deferred: false,
-        transaction_id: None,
-        acceptance_token: None,
-        c_nonce: Some(next_c_nonce),
-        c_nonce_expires_in: Some(next_c_nonce_expires_in),
-    }))
+    Ok(Oidc4VciCredentialIssueResult {
+        status: StatusCode::OK,
+        response: Oidc4VciCredentialResponse {
+            format: resolved_request.format,
+            credential,
+            credentials,
+            deferred: false,
+            transaction_id: None,
+            acceptance_token: None,
+            c_nonce: Some(next_c_nonce),
+            c_nonce_expires_in: Some(next_c_nonce_expires_in),
+        },
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -3648,30 +3711,122 @@ async fn issue_oidc4vci_nonce_internal(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Oidc4VciDeferredCredentialQuery {
+    #[serde(default)]
+    #[serde(alias = "transaction_id")]
+    transaction_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Oidc4VciDeferredCredentialRequest {
     #[serde(alias = "transaction_id")]
     transaction_id: String,
 }
 
-async fn issue_oidc4vci_deferred_credential(
+async fn issue_oidc4vci_deferred_credential_get(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<Oidc4VciDeferredCredentialQuery>,
 ) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
     state.maybe_cleanup_expired_auth_state().await?;
-    ensure_non_empty("transaction_id", &query.transaction_id)?;
+    if !state.oidc4vci_deferred_legacy_compat {
+        return Err(ApiError::BadRequest(
+            "GET deferred-credentials transport is disabled in strict mode; use POST with transaction_id body".to_string(),
+        ));
+    }
+    let transaction_id = query.transaction_id.ok_or_else(|| {
+        ApiError::BadRequest(
+            "transaction_id is required for deferred-credentials compatibility mode".to_string(),
+        )
+    })?;
+    ensure_non_empty("transaction_id", &transaction_id)?;
 
     let acceptance_claims = validate_oidc4vci_deferred_acceptance_token(&state, &headers)?;
-    if acceptance_claims.transaction_id != query.transaction_id {
+    if acceptance_claims.transaction_id != transaction_id {
         return Err(ApiError::BadRequest(
             "transaction_id does not match acceptance_token".to_string(),
         ));
     }
+    issue_oidc4vci_deferred_credential_internal(
+        &state,
+        transaction_id,
+        &acceptance_claims.sub,
+        &acceptance_claims.client_id,
+        None,
+    )
+    .await
+}
 
+async fn issue_oidc4vci_deferred_credential_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<Oidc4VciDeferredCredentialQuery>,
+    payload: Option<Json<Oidc4VciDeferredCredentialRequest>>,
+) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+    if state.oidc4vci_deferred_legacy_compat {
+        let transaction_id = payload
+            .map(|Json(payload)| payload.transaction_id)
+            .or(query.transaction_id)
+            .ok_or_else(|| {
+                ApiError::BadRequest(
+                    "transaction_id is required for deferred-credentials compatibility mode"
+                        .to_string(),
+                )
+            })?;
+        ensure_non_empty("transaction_id", &transaction_id)?;
+        let acceptance_claims = validate_oidc4vci_deferred_acceptance_token(&state, &headers)?;
+        if acceptance_claims.transaction_id != transaction_id {
+            return Err(ApiError::BadRequest(
+                "transaction_id does not match acceptance_token".to_string(),
+            ));
+        }
+        return issue_oidc4vci_deferred_credential_internal(
+            &state,
+            transaction_id,
+            &acceptance_claims.sub,
+            &acceptance_claims.client_id,
+            None,
+        )
+        .await;
+    }
+
+    let Json(payload) = payload.ok_or_else(|| {
+        ApiError::BadRequest(
+            "transaction_id JSON body is required for deferred-credentials strict mode".to_string(),
+        )
+    })?;
+    ensure_non_empty("transaction_id", &payload.transaction_id)?;
+
+    let access_token_claims = validate_oidc4vci_access_token(&state, &headers)?;
+    let issuance_session_id = access_token_claims
+        .issuance_session_id
+        .clone()
+        .ok_or_else(|| {
+            ApiError::BadRequest("access_token missing issuance session binding".to_string())
+        })?;
+    issue_oidc4vci_deferred_credential_internal(
+        &state,
+        payload.transaction_id,
+        &access_token_claims.sub,
+        &access_token_claims.client_id,
+        Some(issuance_session_id.as_str()),
+    )
+    .await
+}
+
+async fn issue_oidc4vci_deferred_credential_internal(
+    state: &AppState,
+    transaction_id: String,
+    expected_subject_did: &str,
+    expected_client_id: &str,
+    expected_issuance_session_id: Option<&str>,
+) -> Result<Json<Oidc4VciCredentialResponse>, ApiError> {
     let deferred_record = state
         .oidc4vci_deferred_issuance_store
         .read()
         .await
-        .get(&query.transaction_id)
+        .get(&transaction_id)
         .cloned()
         .ok_or_else(|| {
             ApiError::BadRequest("deferred transaction not found or already consumed".to_string())
@@ -3681,16 +3836,24 @@ async fn issue_oidc4vci_deferred_credential(
             .oidc4vci_deferred_issuance_store
             .write()
             .await
-            .remove(&query.transaction_id);
+            .remove(&transaction_id);
         return Err(ApiError::BadRequest(
             "deferred transaction has expired".to_string(),
         ));
     }
-    if deferred_record.client_id != acceptance_claims.client_id
-        || deferred_record.subject_did != acceptance_claims.sub
+    if deferred_record.client_id != expected_client_id
+        || deferred_record.subject_did != expected_subject_did
     {
         return Err(ApiError::BadRequest(
-            "acceptance_token does not match deferred transaction binding".to_string(),
+            "deferred transaction binding does not match token subject/client".to_string(),
+        ));
+    }
+    if let Some(expected_session_id) = expected_issuance_session_id
+        && deferred_record.issuance_session_id != expected_session_id
+    {
+        return Err(ApiError::BadRequest(
+            "deferred transaction binding does not match access_token issuance session"
+                .to_string(),
         ));
     }
 
@@ -3698,13 +3861,13 @@ async fn issue_oidc4vci_deferred_credential(
         .oidc4vci_deferred_issuance_store
         .write()
         .await
-        .remove(&query.transaction_id)
+        .remove(&transaction_id)
         .ok_or_else(|| {
             ApiError::Conflict("deferred transaction already consumed".to_string())
         })?;
 
     let issuance_result = issue_oidc4vci_credentials_for_request_items(
-        &state,
+        state,
         Oidc4VciCredentialIssuanceInput {
             format: &consumed_record.format,
             contract_mode: consumed_record.contract_mode,
@@ -3724,7 +3887,7 @@ async fn issue_oidc4vci_deferred_credential(
                 .oidc4vci_deferred_issuance_store
                 .write()
                 .await
-                .insert(query.transaction_id.clone(), consumed_record);
+                .insert(transaction_id.clone(), consumed_record);
             return Err(error);
         }
     };
@@ -3732,9 +3895,9 @@ async fn issue_oidc4vci_deferred_credential(
     info!(
         event = "oidc4vci_deferred_credential_issue",
         result = "success",
-        did = %acceptance_claims.sub,
-        client_id = %acceptance_claims.client_id,
-        transaction_id = %query.transaction_id,
+        did = %expected_subject_did,
+        client_id = %expected_client_id,
+        transaction_id = %transaction_id,
         "completed oidc4vci deferred credential issuance"
     );
 
@@ -8977,6 +9140,7 @@ mod tests {
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
+                oidc4vci_deferred_legacy_compat: false,
                 oidc4vci_pre_authorized_anonymous_access_supported: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
@@ -9123,6 +9287,7 @@ mod tests {
             metadata["nonce_endpoint"],
             json!("https://issuer.wallet.example/oidc4vci/nonce")
         );
+        assert_eq!(metadata["deferred_credential_profile"], json!("strict"));
         assert_eq!(
             metadata["token_endpoint_auth_methods_supported"],
             json!(["none"])
@@ -9174,6 +9339,11 @@ mod tests {
             oidc4vci_metadata["deferred_credential_endpoint"],
             json!("https://issuer.wallet.example/oidc4vci/deferred-credentials")
         );
+        assert_eq!(oidc4vci_metadata["deferred_credential_profile"], json!("strict"));
+        assert_eq!(
+            oidc4vci_metadata["deferred_credential_http_methods_supported"],
+            json!(["POST"])
+        );
         assert_eq!(
             oidc4vci_metadata["nonce_endpoint"],
             json!("https://issuer.wallet.example/oidc4vci/nonce")
@@ -9219,6 +9389,7 @@ mod tests {
             json!(["EdDSA"])
         );
         assert_eq!(oidc4vci_metadata["legacy_contract_compat"], json!(true));
+        assert_eq!(oidc4vci_metadata["deferred_legacy_compat"], json!(false));
         resolver_handle.abort();
     }
 
@@ -12696,7 +12867,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oidc4vci_credential_issue_supports_deferred_batch_and_rejects_replay() {
+    async fn oidc4vci_credential_issue_supports_deferred_batch_in_strict_mode_and_rejects_replay() {
         let did = "did:dtg:dev:issuer-flow-deferred-batch";
         let verification_method_id = format!("{did}#key-1");
         let did_signing_key = SigningKey::from_bytes(&[88u8; 32]);
@@ -12779,7 +12950,7 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {}", token.access_token))
                 .expect("authorization header"),
         );
-        let deferred = issue_oidc4vci_credential(
+        let deferred_response = issue_oidc4vci_credential_endpoint(
             State(state.clone()),
             headers,
             Json(Oidc4VciCredentialRequest {
@@ -12803,46 +12974,77 @@ mod tests {
             }),
         )
         .await
-        .expect("deferred batch request should be accepted")
-        .0;
+        .expect("deferred batch request should be accepted");
+        assert_eq!(deferred_response.status(), StatusCode::ACCEPTED);
+        let deferred_bytes = to_bytes(deferred_response.into_body(), usize::MAX)
+            .await
+            .expect("deferred response bytes");
+        let deferred: Oidc4VciCredentialResponse =
+            serde_json::from_slice(deferred_bytes.as_ref()).expect("deferred response body");
 
         assert!(deferred.deferred);
         let transaction_id = deferred
             .transaction_id
             .expect("deferred response should include transaction_id");
-        let acceptance_token = deferred
-            .acceptance_token
-            .expect("deferred response should include acceptance_token");
-
-        let mut acceptance_headers = HeaderMap::new();
-        acceptance_headers.insert(
-            axum::http::header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {acceptance_token}"))
-                .expect("acceptance authorization header"),
+        assert!(
+            deferred.acceptance_token.is_none(),
+            "strict mode must not issue acceptance_token"
         );
 
-        let mismatch_error = issue_oidc4vci_deferred_credential(
+        let mut strict_access_headers = HeaderMap::new();
+        strict_access_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("strict access-token authorization header"),
+        );
+
+        let get_disabled_error = issue_oidc4vci_deferred_credential_get(
             State(state.clone()),
-            acceptance_headers.clone(),
+            strict_access_headers.clone(),
             Query(Oidc4VciDeferredCredentialQuery {
-                transaction_id: "wrong-transaction-id".to_string(),
+                transaction_id: Some(transaction_id.clone()),
             }),
+        )
+        .await
+        .expect_err("strict mode must reject GET deferred completion");
+        match get_disabled_error {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("strict mode"), "{message}");
+            }
+            _ => panic!("expected bad request for strict-mode GET deferred completion"),
+        }
+
+        let mismatch_error = issue_oidc4vci_deferred_credential_post(
+            State(state.clone()),
+            strict_access_headers.clone(),
+            Query(Oidc4VciDeferredCredentialQuery {
+                transaction_id: None,
+            }),
+            Some(Json(Oidc4VciDeferredCredentialRequest {
+                transaction_id: "wrong-transaction-id".to_string(),
+            })),
         )
         .await
         .expect_err("mismatched transaction id should be rejected");
         match mismatch_error {
             ApiError::BadRequest(message) => {
-                assert!(message.contains("transaction_id"), "{message}");
+                assert!(
+                    message.contains("transaction_id") || message.contains("not found"),
+                    "{message}"
+                );
             }
             _ => panic!("expected bad request for deferred transaction mismatch"),
         }
 
-        let completed = issue_oidc4vci_deferred_credential(
+        let completed = issue_oidc4vci_deferred_credential_post(
             State(state.clone()),
-            acceptance_headers.clone(),
+            strict_access_headers.clone(),
             Query(Oidc4VciDeferredCredentialQuery {
-                transaction_id: transaction_id.clone(),
+                transaction_id: None,
             }),
+            Some(Json(Oidc4VciDeferredCredentialRequest {
+                transaction_id: transaction_id.clone(),
+            })),
         )
         .await
         .expect("deferred issuance should complete")
@@ -12858,10 +13060,13 @@ mod tests {
             assert_eq!(claims["credential_subject"]["givenName"], json!("Alice"));
         }
 
-        let replay_error = issue_oidc4vci_deferred_credential(
+        let replay_error = issue_oidc4vci_deferred_credential_post(
             State(state),
-            acceptance_headers,
-            Query(Oidc4VciDeferredCredentialQuery { transaction_id }),
+            strict_access_headers,
+            Query(Oidc4VciDeferredCredentialQuery {
+                transaction_id: None,
+            }),
+            Some(Json(Oidc4VciDeferredCredentialRequest { transaction_id })),
         )
         .await
         .expect_err("replay of deferred transaction must be rejected");
@@ -12874,6 +13079,142 @@ mod tests {
             }
             _ => panic!("expected deterministic rejection for deferred replay"),
         }
+
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_deferred_credential_legacy_compat_mode_accepts_acceptance_token_transport() {
+        let did = "did:dtg:dev:issuer-flow-deferred-legacy-compat";
+        let verification_method_id = format!("{did}#key-1");
+        let did_signing_key = SigningKey::from_bytes(&[90u8; 32]);
+        let (resolver_base_url, resolver_handle) = spawn_resolver_stub(resolver_payload(
+            did,
+            &verification_method_id,
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                did_signing_key.verifying_key().to_bytes(),
+            ),
+            resolver_metadata(1, 228, false),
+        ))
+        .await;
+        let mut state = AppState::new(
+            resolver_base_url,
+            DEFAULT_CHALLENGE_TTL_SECONDS,
+            DEFAULT_AUTH_CODE_TTL_SECONDS,
+            60,
+            120,
+        );
+        state.oidc4vci_deferred_legacy_compat = true;
+        let metadata = oidc4vci_configuration(State(state.clone())).await.0;
+        assert_eq!(metadata["deferred_credential_profile"], json!("legacy_compat"));
+        assert_eq!(
+            metadata["deferred_credential_http_methods_supported"],
+            json!(["GET", "POST"])
+        );
+        assert_eq!(metadata["deferred_legacy_compat"], json!(true));
+
+        let _offer = create_oidc4vci_credential_offer(
+            State(state.clone()),
+            Json(Oidc4VciCreateCredentialOfferRequest {
+                credential_configuration_id: "IdentityCredential".to_string(),
+                credential_subject_did: did.to_string(),
+                pre_authorized_code: Some("pre-auth-deferred-legacy".to_string()),
+                issuer_state: Some("issuer-state-deferred-legacy".to_string()),
+                tx_code: None,
+                expires_in_seconds: Some(120),
+            }),
+        )
+        .await
+        .expect("offer should be created");
+        let token = token_exchange(
+            state.clone(),
+            TokenRequest {
+                grant_type: PRE_AUTHORIZED_CODE_GRANT_TYPE.to_string(),
+                code: None,
+                pre_authorized_code: Some("pre-auth-deferred-legacy".to_string()),
+                tx_code: None,
+                client_id: "wallet-ui".to_string(),
+                client_secret: None,
+                redirect_uri: None,
+                code_verifier: None,
+                c_nonce: None,
+            },
+        )
+        .await
+        .expect("pre-authorized token should be issued");
+        let c_nonce = token.c_nonce.clone().expect("token should include c_nonce");
+        let proof = sign_compact_jwt_with_did_key(
+            &did_signing_key,
+            &verification_method_id,
+            "openid4vci-proof+jwt",
+            json!({
+                "iss": did,
+                "sub": did,
+                "aud": state.issuer,
+                "nonce": c_nonce,
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp()
+            }),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                .expect("authorization header"),
+        );
+        let deferred_response = issue_oidc4vci_credential_endpoint(
+            State(state.clone()),
+            headers,
+            Json(Oidc4VciCredentialRequest {
+                format: "dc+sd-jwt".to_string(),
+                credential_configuration_id: Some("IdentityCredential".to_string()),
+                credential_configuration_ids: None,
+                credential_identifier: None,
+                credential_identifiers: None,
+                proof: did_api_types::Oidc4VciCredentialProof::default(),
+                proofs: Some(did_api_types::Oidc4VciCredentialProofSet { jwt: vec![proof] }),
+                credential_subject: Some(json!({ "id": did })),
+                deferred: Some(true),
+            }),
+        )
+        .await
+        .expect("legacy-compat deferred request should be accepted");
+        assert_eq!(deferred_response.status(), StatusCode::OK);
+        let deferred_bytes = to_bytes(deferred_response.into_body(), usize::MAX)
+            .await
+            .expect("legacy-compat deferred response bytes");
+        let deferred: Oidc4VciCredentialResponse =
+            serde_json::from_slice(deferred_bytes.as_ref()).expect("legacy-compat deferred body");
+        let transaction_id = deferred
+            .transaction_id
+            .expect("legacy-compat deferred response should include transaction_id");
+        let acceptance_token = deferred
+            .acceptance_token
+            .expect("legacy-compat deferred response should include acceptance_token");
+
+        let mut acceptance_headers = HeaderMap::new();
+        acceptance_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {acceptance_token}"))
+                .expect("acceptance-token authorization header"),
+        );
+        let completed = issue_oidc4vci_deferred_credential_get(
+            State(state),
+            acceptance_headers,
+            Query(Oidc4VciDeferredCredentialQuery {
+                transaction_id: Some(transaction_id),
+            }),
+        )
+        .await
+        .expect("legacy-compat deferred completion should succeed")
+        .0;
+        assert!(!completed.deferred);
+        assert!(
+            completed
+                .credentials
+                .as_ref()
+                .is_some_and(|credentials| !credentials.is_empty())
+        );
 
         resolver_handle.abort();
     }
@@ -12910,6 +13251,7 @@ mod tests {
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
+                oidc4vci_deferred_legacy_compat: false,
                 oidc4vci_pre_authorized_anonymous_access_supported: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
@@ -12965,6 +13307,7 @@ mod tests {
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
+                oidc4vci_deferred_legacy_compat: false,
                 oidc4vci_pre_authorized_anonymous_access_supported: true,
                 rate_limit_window_seconds: 60,
                 rate_limit_max_requests: 120,
