@@ -2633,6 +2633,18 @@ mod tests {
             metadata_payload["response_modes_supported"],
             json!(["direct_post", "direct_post.jwt"])
         );
+        assert_eq!(
+            metadata_payload["authorization_encryption_alg_values_supported"],
+            json!([])
+        );
+        assert_eq!(
+            metadata_payload["authorization_encryption_enc_values_supported"],
+            json!([])
+        );
+        assert_eq!(
+            metadata_payload["direct_post_jwt_encryption_supported"],
+            json!(false)
+        );
 
         let oidc4vci_metadata_response = client
             .get(format!("{gateway_url}/v1/auth/oidc4vci/metadata"))
@@ -3658,7 +3670,10 @@ mod tests {
                         StatusCode::OK,
                         Json(json!({
                             "issuer": "https://issuer.wallet.example",
-                            "response_modes_supported": ["direct_post", "direct_post.jwt"]
+                            "response_modes_supported": ["direct_post", "direct_post.jwt"],
+                            "authorization_encryption_alg_values_supported": [],
+                            "authorization_encryption_enc_values_supported": [],
+                            "direct_post_jwt_encryption_supported": false
                         })),
                     )
                 }),

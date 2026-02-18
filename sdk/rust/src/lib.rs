@@ -1155,6 +1155,9 @@ mod tests {
                     Json(json!({
                         "issuer": "https://issuer.wallet.example",
                         "response_modes_supported": ["direct_post", "direct_post.jwt"],
+                        "authorization_encryption_alg_values_supported": [],
+                        "authorization_encryption_enc_values_supported": [],
+                        "direct_post_jwt_encryption_supported": false,
                         "request_object_endpoint": "https://issuer.wallet.example/oidc4vp/request-object"
                     }))
                 }),
@@ -1458,6 +1461,10 @@ mod tests {
         assert_eq!(
             oidc4vp_metadata["issuer"],
             json!("https://issuer.wallet.example")
+        );
+        assert_eq!(
+            oidc4vp_metadata["direct_post_jwt_encryption_supported"],
+            json!(false)
         );
 
         let oidc4vci_metadata = client.oidc4vci_metadata().await.expect("oidc4vci metadata");

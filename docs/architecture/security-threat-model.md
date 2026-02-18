@@ -45,7 +45,7 @@ Security objectives:
 | --- | --- | --- | --- | --- |
 | DID-auth nonce/challenge replay | `POST /did/verify` | Unauthorized reuse of signed challenge | One-time challenge marker, expiry checks, replay tests (`security_nonce_replay_is_rejected`) | Replay window bounded by challenge TTL before first successful verify |
 | OIDC4VP request-object replay or binding substitution | `POST /oidc4vp/request-object/validate`, `POST /oidc4vp/response/direct-post*` | Verifier accepts VP response for wrong client/session transaction | Signed request object validation, nonce/state/session/transaction binding checks, one-time submission tracking, security tests (`security_oidc4vp_binding_substitution_is_rejected`) | Malicious wallet UX can still trick users to approve attacker-owned contexts |
-| OIDC4VP tampering | `POST /oidc4vp/response/direct-post.jwt` | Forged VP response accepted | JWT signature verification, expiry checks, tamper regression tests | Key theft of trusted signer still allows valid signatures until rotated |
+| OIDC4VP tampering | `POST /oidc4vp/response/direct-post.jwt` | Forged VP response accepted | JWT signature verification, expiry checks, explicit encryption-disabled metadata signaling, encrypted-JWE rejection tests | Key theft of trusted signer still allows valid signatures until rotated |
 | OIDC4VCI proof subject substitution | `POST /oidc4vci/credentials` | Credential issuance to attacker identity using another issuance session | Proof JWT checks (`iss`/`sub` vs token subject, `aud` issuer, `nonce` c_nonce), DID-key verification by `kid`, security test (`security_oidc4vci_subject_substitution_is_rejected`) | Stolen subject key can still satisfy proof until compromise is contained |
 | Pre-authorized-code replay / flow abuse | `POST /token` | Token minting abuse, nonce churn, service degradation | One-time offer redemption + c_nonce rotation, replay conflicts, fixed-window abuse controls, OIDC scope-specific limits | Distributed abuse across many identities may still pressure infrastructure |
 | Anchor mismatch injection | Resolver anchor API via OIDC4 submission paths | VC/VP tamper evidence bypass | Existing-anchor parity checks (reference/hash), reject conflict, deterministic bad-request responses | Upstream resolver outage can block issuance/verification (fail closed) |
@@ -77,10 +77,15 @@ Security regression suite (CI job `security-regression`) includes:
 - OIDC4VP substitution and rate-limit abuse tests:
   - `security_oidc4vp_binding_substitution_is_rejected`
   - `security_oidc4vp_rate_limit_blocks_repeated_request_object_creation`
+  - `oidc4vp_direct_post_jwt_rejects_encrypted_payload_when_not_enabled`
 - OIDC4VCI subject substitution test:
   - `security_oidc4vci_subject_substitution_is_rejected`
 - high-risk OIDC scope cap validation:
   - `security_oidc4_high_risk_scopes_use_tighter_rate_limit_cap`
+
+Encryption profile policy:
+- Current profile locks `direct_post.jwt` to signed compact JWS (`alg=EdDSA`) and rejects encrypted compact JWE.
+- Metadata advertises encryption-disabled mode (`direct_post_jwt_encryption_supported=false` and empty authorization encryption algorithm lists) to prevent capability downgrade ambiguity.
 
 ## Out of Scope / Follow-Ups
 

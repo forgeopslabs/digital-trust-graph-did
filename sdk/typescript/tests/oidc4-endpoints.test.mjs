@@ -41,7 +41,10 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
         return new Response(
           JSON.stringify({
             issuer: "https://issuer.wallet.example",
-            response_modes_supported: ["direct_post", "direct_post.jwt"]
+            response_modes_supported: ["direct_post", "direct_post.jwt"],
+            authorization_encryption_alg_values_supported: [],
+            authorization_encryption_enc_values_supported: [],
+            direct_post_jwt_encryption_supported: false
           }),
           {
             status: 200,
@@ -235,6 +238,7 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
 
   const oidc4vpMetadata = await sdk.oidc4vpMetadata();
   assert.equal(oidc4vpMetadata.issuer, "https://issuer.wallet.example");
+  assert.equal(oidc4vpMetadata.direct_post_jwt_encryption_supported, false);
 
   const oidc4vciMetadata = await sdk.oidc4vciMetadata();
   assert.equal(oidc4vciMetadata.credential_issuer, "https://issuer.wallet.example");

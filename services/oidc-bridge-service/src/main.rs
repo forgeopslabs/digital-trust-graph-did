@@ -2224,6 +2224,9 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "jwks_uri": format!("{}/jwks.json", state.issuer),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query", "fragment", "form_post", "direct_post", "direct_post.jwt"],
+        "authorization_encryption_alg_values_supported": [],
+        "authorization_encryption_enc_values_supported": [],
+        "direct_post_jwt_encryption_supported": false,
         "grant_types_supported": ["authorization_code", PRE_AUTHORIZED_CODE_GRANT_TYPE],
         "authorization_details_types_supported": [OIDC4VCI_AUTHORIZATION_DETAIL_TYPE_OPENID_CREDENTIAL],
         "code_challenge_methods_supported": [PKCE_CODE_CHALLENGE_METHOD_S256],
@@ -2266,6 +2269,9 @@ async fn oidc4vp_configuration(State(state): State<AppState>) -> Json<serde_json
         "jwks_uri": format!("{}/jwks.json", state.issuer),
         "response_types_supported": ["vp_token"],
         "response_modes_supported": ["direct_post", "direct_post.jwt"],
+        "authorization_encryption_alg_values_supported": [],
+        "authorization_encryption_enc_values_supported": [],
+        "direct_post_jwt_encryption_supported": false,
         "request_parameter_supported": true,
         "request_uri_parameter_supported": true,
         "request_object_signing_alg_values_supported": ["EdDSA"],
@@ -9379,6 +9385,15 @@ mod tests {
         );
         assert_eq!(metadata["deferred_credential_profile"], json!("strict"));
         assert_eq!(
+            metadata["authorization_encryption_alg_values_supported"],
+            json!([])
+        );
+        assert_eq!(
+            metadata["authorization_encryption_enc_values_supported"],
+            json!([])
+        );
+        assert_eq!(metadata["direct_post_jwt_encryption_supported"], json!(false));
+        assert_eq!(
             metadata["token_endpoint_auth_methods_supported"],
             json!(["none"])
         );
@@ -9411,6 +9426,18 @@ mod tests {
         assert_eq!(
             oidc4vp_metadata["response_modes_supported"],
             json!(["direct_post", "direct_post.jwt"])
+        );
+        assert_eq!(
+            oidc4vp_metadata["authorization_encryption_alg_values_supported"],
+            json!([])
+        );
+        assert_eq!(
+            oidc4vp_metadata["authorization_encryption_enc_values_supported"],
+            json!([])
+        );
+        assert_eq!(
+            oidc4vp_metadata["direct_post_jwt_encryption_supported"],
+            json!(false)
         );
         assert_eq!(
             oidc4vp_metadata["response_types_supported"],

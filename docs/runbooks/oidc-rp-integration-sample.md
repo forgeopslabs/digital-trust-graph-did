@@ -169,6 +169,12 @@ This section uses strict final-mode semantics:
 curl -sS "${BASE_AUTH}/oidc4vp/metadata" | jq .
 ```
 
+Expected fields:
+- `response_modes_supported` includes `direct_post` and `direct_post.jwt`.
+- `direct_post_jwt_encryption_supported` is `false` in the current profile.
+- `authorization_encryption_alg_values_supported` is an empty array.
+- `authorization_encryption_enc_values_supported` is an empty array.
+
 ### 2. Create request-object (final-mode)
 
 ```bash
@@ -303,6 +309,9 @@ Trust and interop notes:
 - `direct_post.jwt` signature verification supports external wallet keys via DID resolution from JWT `kid`.
 - If `kid` matches local signing-key metadata, local-key verification is used for legacy compatibility.
 - Encrypted compact JWE (`5`-segment JWT) is currently not enabled and is rejected deterministically.
+- Encryption-disabled behavior is explicitly signaled in metadata via:
+  - `direct_post_jwt_encryption_supported=false`
+  - empty `authorization_encryption_alg_values_supported` / `authorization_encryption_enc_values_supported`.
 
 ## OIDC4VP Compatibility-Mode (Migration Only)
 
