@@ -134,6 +134,46 @@ function errorDetails(label, result) {
   return `${label} failed: status=${result.status}, body=${JSON.stringify(result.body)}`;
 }
 
+async function resolveFinalCredentialIssueResponse(initialCredentialIssue, accessToken) {
+  if (initialCredentialIssue?.deferred !== true) {
+    return {
+      finalIssue: initialCredentialIssue,
+      deferredCompletion: null
+    };
+  }
+
+  const transactionId = typeof initialCredentialIssue?.transactionId === "string"
+    ? initialCredentialIssue.transactionId.trim()
+    : "";
+  if (transactionId.length === 0) {
+    throw new Error(
+      `oidc4vci deferred response missing transactionId: ${JSON.stringify(initialCredentialIssue)}`
+    );
+  }
+
+  const deferredCompletionResult = await requestJson(
+    `${config.gatewayBaseUrl}/v1/auth/oidc4vci/deferred-credentials`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({
+        transactionId
+      })
+    }
+  );
+  if (!deferredCompletionResult.ok) {
+    throw new Error(errorDetails("oidc4vci deferred credential completion", deferredCompletionResult));
+  }
+
+  return {
+    finalIssue: deferredCompletionResult.body,
+    deferredCompletion: deferredCompletionResult.body
+  };
+}
+
 async function ensureDidExists() {
   const resolveUrl = `${config.resolverBaseUrl}/v1/dids/${encodeURIComponent(config.did)}`;
   const resolveResult = await requestJson(resolveUrl);
@@ -562,12 +602,16 @@ async function runOidc4Flow() {
   if (!credentialIssueResult.ok) {
     throw new Error(errorDetails("oidc4vci credential issue", credentialIssueResult));
   }
+  const finalizedCredential = await resolveFinalCredentialIssueResponse(
+    credentialIssueResult.body,
+    accessToken
+  );
 
   let credentialJwt;
   try {
-    credentialJwt = extractIssuedCredentialJwt(credentialIssueResult.body);
+    credentialJwt = extractIssuedCredentialJwt(finalizedCredential.finalIssue);
   } catch (error) {
-    throw new Error(`${error.message}: ${JSON.stringify(credentialIssueResult.body)}`);
+    throw new Error(`${error.message}: ${JSON.stringify(finalizedCredential.finalIssue)}`);
   }
   const credentialId = extractCredentialId(credentialJwt);
   const anchorResult = await requestJson(
@@ -588,7 +632,9 @@ async function runOidc4Flow() {
     credentialOffer: credentialOfferResult.body,
     credentialOfferDocument: credentialOfferDocumentResult.body,
     token: tokenResult.body,
-    credentialIssue: credentialIssueResult.body,
+    credentialIssueInitial: credentialIssueResult.body,
+    credentialIssue: finalizedCredential.finalIssue,
+    deferredCredentialCompletion: finalizedCredential.deferredCompletion,
     credentialId,
     anchorLookup: anchorResult.ok
       ? { found: true, payload: anchorResult.body }

@@ -3,13 +3,13 @@ use std::time::Duration;
 use did_api_types::{
     ChallengeRequest, ChallengeResponse, CreateDidRequest, DeactivateDidRequest, ErrorResponse,
     Oidc4VciCreateCredentialOfferRequest, Oidc4VciCredentialOfferResponse,
-    Oidc4VciCredentialRequest, Oidc4VciCredentialResponse, Oidc4VpDirectPostJwtResponseRequest,
-    Oidc4VpDirectPostResponseRequest, Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest,
-    Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
-    Oidc4VpValidateRequestObjectResponse, RecoverDidRequest, RotateKeyRequest, TokenRequest,
-    TokenResponse, UpdateDidRequest, VcIssueRequest, VcIssueResponse, VcRevokeRequest,
-    VcRevokeResponse, VcStatusResponse, VcVerifyRequest, VcVerifyResponse, VerifyRequest,
-    VerifyResponse,
+    Oidc4VciCredentialRequest, Oidc4VciCredentialResponse, Oidc4VciDeferredCredentialRequest,
+    Oidc4VpDirectPostJwtResponseRequest, Oidc4VpDirectPostResponseRequest,
+    Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest, Oidc4VpRequestObjectResponse,
+    Oidc4VpValidateRequestObjectRequest, Oidc4VpValidateRequestObjectResponse, RecoverDidRequest,
+    RotateKeyRequest, TokenRequest, TokenResponse, UpdateDidRequest, VcIssueRequest,
+    VcIssueResponse, VcRevokeRequest, VcRevokeResponse, VcStatusResponse, VcVerifyRequest,
+    VcVerifyResponse, VerifyRequest, VerifyResponse,
 };
 use did_core::{DidDocument, DidEvent};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
@@ -467,6 +467,73 @@ impl DidClient {
         .await
     }
 
+    pub async fn oidc4vci_get_deferred_credential(
+        &self,
+        access_token: &str,
+        transaction_id: &str,
+    ) -> Result<Oidc4VciCredentialResponse, DidClientError> {
+        self.oidc4vci_get_deferred_credential_with_options(
+            access_token,
+            transaction_id,
+            &RequestOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn oidc4vci_get_deferred_credential_with_options(
+        &self,
+        access_token: &str,
+        transaction_id: &str,
+        options: &RequestOptions,
+    ) -> Result<Oidc4VciCredentialResponse, DidClientError> {
+        let request_options = options.clone();
+        let transaction_id = transaction_id.trim().to_string();
+        self.send_json("oidc4vci_get_deferred_credential", true, || {
+            let request = self
+                .http
+                .get(self.endpoint("/v1/auth/oidc4vci/deferred-credentials"))
+                .bearer_auth(access_token)
+                .query(&[("transaction_id", transaction_id.as_str())]);
+            apply_request_options(request, &request_options)
+        })
+        .await
+    }
+
+    pub async fn oidc4vci_complete_deferred_credential(
+        &self,
+        access_token: &str,
+        request: &Oidc4VciDeferredCredentialRequest,
+    ) -> Result<Oidc4VciCredentialResponse, DidClientError> {
+        self.oidc4vci_complete_deferred_credential_with_options(
+            access_token,
+            request,
+            &RequestOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn oidc4vci_complete_deferred_credential_with_options(
+        &self,
+        access_token: &str,
+        request: &Oidc4VciDeferredCredentialRequest,
+        options: &RequestOptions,
+    ) -> Result<Oidc4VciCredentialResponse, DidClientError> {
+        let request_options = options.clone();
+        self.send_json(
+            "oidc4vci_complete_deferred_credential",
+            options.allow_retries,
+            || {
+                let request = self
+                    .http
+                    .post(self.endpoint("/v1/auth/oidc4vci/deferred-credentials"))
+                    .bearer_auth(access_token)
+                    .json(request);
+                apply_request_options(request, &request_options)
+            },
+        )
+        .await
+    }
+
     pub async fn issue_vc(
         &self,
         request: &VcIssueRequest,
@@ -712,6 +779,7 @@ pub enum DidClientError {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -721,6 +789,7 @@ mod tests {
 
     use super::*;
     use axum::{
+        extract::Query,
         Json, Router,
         http::HeaderMap,
         routing::{get, post},
@@ -1263,6 +1332,106 @@ mod tests {
                         })),
                     )
                 }),
+            )
+            .route(
+                "/v1/auth/oidc4vci/deferred-credentials",
+                get(
+                    |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| async move {
+                        let authorization = headers
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        if authorization != "Bearer access-token-1" {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({
+                                    "code": "401",
+                                    "message": "missing authorization"
+                                })),
+                            );
+                        }
+
+                        let transaction_id = query
+                            .get("transaction_id")
+                            .cloned()
+                            .unwrap_or_default();
+                        if transaction_id != "tx-deferred-get-1" {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "code": "400",
+                                    "message": "invalid transaction_id query"
+                                })),
+                            );
+                        }
+
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "format": "dc+sd-jwt",
+                                "credential": null,
+                                "credentials": [{
+                                    "format": "dc+sd-jwt",
+                                    "credential": "header.deferred-get.signature"
+                                }],
+                                "deferred": false,
+                                "transactionId": transaction_id,
+                                "acceptanceToken": null,
+                                "cNonce": "nonce-deferred-get",
+                                "cNonceExpiresIn": 300
+                            })),
+                        )
+                    },
+                )
+                .post(|headers: HeaderMap, Json(payload): Json<Value>| async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    if authorization != "Bearer access-token-1" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "code": "401",
+                                "message": "missing authorization"
+                            })),
+                        );
+                    }
+
+                    let transaction_id = payload
+                        .get("transactionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if transaction_id != "tx-deferred-post-1" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "code": "400",
+                                "message": "invalid deferred completion payload"
+                            })),
+                        );
+                    }
+
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "format": "dc+sd-jwt",
+                            "credential": null,
+                            "credentials": [{
+                                "format": "dc+sd-jwt",
+                                "credential": "header.deferred-post.signature"
+                            }],
+                            "deferred": false,
+                            "transactionId": transaction_id,
+                            "acceptanceToken": null,
+                            "cNonce": "nonce-deferred-post",
+                            "cNonceExpiresIn": 300
+                        })),
+                    )
+                }),
             );
         let (base_url, server_handle) = spawn_server(app).await;
 
@@ -1387,6 +1556,41 @@ mod tests {
             .expect("issue credential");
         assert_eq!(credential.c_nonce.as_deref(), Some("nonce-2"));
 
+        let deferred_post = client
+            .oidc4vci_complete_deferred_credential(
+                "access-token-1",
+                &Oidc4VciDeferredCredentialRequest {
+                    transaction_id: "tx-deferred-post-1".to_string(),
+                },
+            )
+            .await
+            .expect("deferred post completion");
+        assert_eq!(
+            deferred_post.credentials.as_ref().map(Vec::len),
+            Some(1),
+            "deferred post should return one credential entry"
+        );
+        assert_eq!(
+            deferred_post.transaction_id.as_deref(),
+            Some("tx-deferred-post-1")
+        );
+        assert_eq!(deferred_post.c_nonce.as_deref(), Some("nonce-deferred-post"));
+
+        let deferred_get = client
+            .oidc4vci_get_deferred_credential("access-token-1", "tx-deferred-get-1")
+            .await
+            .expect("deferred get completion");
+        assert_eq!(
+            deferred_get.credentials.as_ref().map(Vec::len),
+            Some(1),
+            "deferred get should return one credential entry"
+        );
+        assert_eq!(
+            deferred_get.transaction_id.as_deref(),
+            Some("tx-deferred-get-1")
+        );
+        assert_eq!(deferred_get.c_nonce.as_deref(), Some("nonce-deferred-get"));
+
         server_handle.abort();
     }
 
@@ -1431,6 +1635,65 @@ mod tests {
             error,
             DidClientError::Http {
                 status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc4vci_deferred_methods_propagate_http_errors() {
+        let app = Router::new().route(
+            "/v1/auth/oidc4vci/deferred-credentials",
+            get(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "code": "409",
+                        "message": "deferred transaction already consumed"
+                    })),
+                )
+            })
+            .post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "code": "409",
+                        "message": "deferred transaction already consumed"
+                    })),
+                )
+            }),
+        );
+        let (base_url, server_handle) = spawn_server(app).await;
+
+        let client = DidClient::new(base_url);
+
+        let post_error = client
+            .oidc4vci_complete_deferred_credential(
+                "access-token-1",
+                &Oidc4VciDeferredCredentialRequest {
+                    transaction_id: "tx-1".to_string(),
+                },
+            )
+            .await
+            .expect_err("deferred post should fail");
+        assert!(matches!(
+            post_error,
+            DidClientError::Http {
+                status: StatusCode::CONFLICT,
+                ..
+            }
+        ));
+
+        let get_error = client
+            .oidc4vci_get_deferred_credential("access-token-1", "tx-1")
+            .await
+            .expect_err("deferred get should fail");
+        assert!(matches!(
+            get_error,
+            DidClientError::Http {
+                status: StatusCode::CONFLICT,
                 ..
             }
         ));

@@ -69,6 +69,8 @@ pnpm --dir apps/sample-rp-wallet test
 - Creates credential offer and retrieves offer document.
 - Exchanges pre-authorized code at `/v1/auth/token`.
 - Signs OIDC4VCI proof JWT with local Ed25519 key and calls `/v1/auth/oidc4vci/credentials`.
+- If issuance is deferred (`deferred = true`), completes issuance via `/v1/auth/oidc4vci/deferred-credentials`
+  using `POST` body `{ "transactionId": "<value>" }` and bearer access token.
 - Extracts credential `jti` and queries resolver anchor `/v1/anchors/{jti}`.
 
 Expected output artifacts:
@@ -77,6 +79,8 @@ Expected output artifacts:
 - `directPost.accepted = true`
 - `credentialOffer.offerId`
 - `token.accessToken` and `token.cNonce`
+- `credentialIssueInitial` (initial `/credentials` response)
+- `credentialIssue` (final credential response after optional deferred completion)
 - `credentialIssue.credential` or `credentialIssue.credentials[0].credential` (compact JWT)
 - `credentialId` (from JWT `jti`)
 - `anchorLookup.found = true` in healthy flow

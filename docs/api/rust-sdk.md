@@ -23,6 +23,9 @@ The Rust SDK crate is `did-sdk-rust` (`sdk/rust`).
   - issuer metadata fetch
   - credential-offer create/get
   - credential issuance with bearer access token
+  - deferred credential completion:
+    - `oidc4vci_complete_deferred_credential` (POST body `{ transactionId }`)
+    - `oidc4vci_get_deferred_credential` (GET query `transaction_id`)
 - Typed VC APIs:
   - JWT VC issue
   - JWT VC verification
@@ -89,3 +92,6 @@ PROOF_JWT='<wallet-proof-jwt>' cargo run -p did-sdk-rust --example oidc4vp_oidc4
   - `oidc4vp_submit_direct_post_jwt_form` sends `application/x-www-form-urlencoded` with `response` (+ optional `state`).
   - Legacy JSON submit methods remain available for temporary migration windows (`OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=true`).
 - If you use OIDC4VCI credential issuance, pass the wallet access token from `/v1/auth/token` into `oidc4vci_issue_credential`.
+- For deferred issuance responses (`deferred=true` + `transactionId`), complete retrieval with:
+  - `oidc4vci_complete_deferred_credential` (strict path)
+  - `oidc4vci_get_deferred_credential` (legacy compatibility path)

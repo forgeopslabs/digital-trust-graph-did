@@ -46,6 +46,8 @@ The TypeScript SDK package is `@digital-trust-graph/did-sdk` (`sdk/typescript`).
   - `oidc4vciCreateCredentialOffer`
   - `oidc4vciGetCredentialOffer`
   - `oidc4vciIssueCredential`
+  - `oidc4vciCompleteDeferredCredential`
+  - `oidc4vciGetDeferredCredential`
 - VC methods:
   - `issueVc`
   - `verifyVc`
@@ -127,6 +129,10 @@ Compatibility rules:
 - Add OIDC4VP for RP verifier paths and OIDC4VCI for issuer/wallet issuance paths incrementally; both stacks can coexist.
 - For OIDC4VCI issuance, call `exchangeToken` first (pre-authorized grant), then pass `token.accessToken` to `oidc4vciIssueCredential`.
 - `oidc4vciIssueCredential` throws `DidSdkError` with code `invalid_access_token` before network calls when token input is blank, so clients can fail fast.
+- If OIDC4VCI issuance returns `deferred=true` with `transactionId`, complete issuance with:
+  - `oidc4vciCompleteDeferredCredential({ transactionId }, token.accessToken)` (strict POST flow)
+  - `oidc4vciGetDeferredCredential(transactionId, token.accessToken)` (legacy compatibility GET flow)
+- Deferred methods throw `DidSdkError` with code `invalid_transaction_id` when `transactionId` is blank.
 - `oidc4vpSubmitDirectPost(...)` and `oidc4vpSubmitDirectPostJwt(...)` default to standards-aligned form transport.
   - Use `{ transport: "legacy-json" }` only during migration when `OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT=true`.
 - `Oidc4VciCredentialRequest` supports both `proof` and `proofs` payload shapes; `Oidc4VciCredentialResponse` can return single `credential` or `credentials[]`.

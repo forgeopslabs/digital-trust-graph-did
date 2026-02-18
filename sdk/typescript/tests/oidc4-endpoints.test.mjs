@@ -16,6 +16,7 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
       requests.push({
         path,
         method,
+        query: Object.fromEntries(url.searchParams.entries()),
         authorization: headers.get("authorization"),
         contentType: headers.get("content-type"),
         bodyText
@@ -175,6 +176,44 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
         );
       }
 
+      if (path === "/v1/auth/oidc4vci/deferred-credentials" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            format: "dc+sd-jwt",
+            credential: null,
+            credentials: [{ format: "dc+sd-jwt", credential: "header.deferred-post.signature" }],
+            deferred: false,
+            transactionId: "tx-deferred-post-1",
+            acceptanceToken: null,
+            cNonce: "nonce-deferred-post",
+            cNonceExpiresIn: 300
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
+      if (path === "/v1/auth/oidc4vci/deferred-credentials" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            format: "dc+sd-jwt",
+            credential: null,
+            credentials: [{ format: "dc+sd-jwt", credential: "header.deferred-get.signature" }],
+            deferred: false,
+            transactionId: "tx-deferred-get-1",
+            acceptanceToken: null,
+            cNonce: "nonce-deferred-get",
+            cNonceExpiresIn: 300
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          }
+        );
+      }
+
       return new Response(JSON.stringify({ code: "404", message: `unexpected path: ${path}` }), {
         status: 404,
         headers: { "content-type": "application/json" }
@@ -267,6 +306,29 @@ test("oidc4 sdk methods call expected endpoints and preserve legacy auth methods
 
   const credentialRequest = requests.find((entry) => entry.path === "/v1/auth/oidc4vci/credentials");
   assert.equal(credentialRequest.authorization, "Bearer access-token-1");
+
+  const deferredPost = await sdk.oidc4vciCompleteDeferredCredential(
+    { transactionId: "tx-deferred-post-1" },
+    "access-token-1"
+  );
+  assert.equal(deferredPost.transactionId, "tx-deferred-post-1");
+  assert.equal(deferredPost.cNonce, "nonce-deferred-post");
+
+  const deferredGet = await sdk.oidc4vciGetDeferredCredential("tx-deferred-get-1", "access-token-1");
+  assert.equal(deferredGet.transactionId, "tx-deferred-get-1");
+  assert.equal(deferredGet.cNonce, "nonce-deferred-get");
+
+  const deferredPostRequest = requests.find(
+    (entry) => entry.path === "/v1/auth/oidc4vci/deferred-credentials" && entry.method === "POST"
+  );
+  assert.equal(deferredPostRequest.authorization, "Bearer access-token-1");
+  assert.equal(JSON.parse(deferredPostRequest.bodyText).transactionId, "tx-deferred-post-1");
+
+  const deferredGetRequest = requests.find(
+    (entry) => entry.path === "/v1/auth/oidc4vci/deferred-credentials" && entry.method === "GET"
+  );
+  assert.equal(deferredGetRequest.authorization, "Bearer access-token-1");
+  assert.equal(deferredGetRequest.query.transaction_id, "tx-deferred-get-1");
 
   const directPostRequest = requests.find((entry) => entry.path === "/v1/auth/oidc4vp/response/direct-post");
   assert.equal(directPostRequest.contentType, "application/x-www-form-urlencoded");
@@ -374,6 +436,33 @@ test("oidc4vciIssueCredential rejects blank access token before request", async 
   );
 });
 
+test("oidc4vci deferred methods reject invalid inputs before request", async () => {
+  const sdk = new DidSdk({
+    baseUrl: "http://127.0.0.1:8080",
+    fetchFn: async () => {
+      throw new Error("fetch should not be called");
+    }
+  });
+
+  assert.throws(
+    () => sdk.oidc4vciCompleteDeferredCredential({ transactionId: "   " }, "access-token-1"),
+    (error) => {
+      assert.ok(error instanceof DidSdkError);
+      assert.equal(error.code, "invalid_transaction_id");
+      return true;
+    }
+  );
+
+  assert.throws(
+    () => sdk.oidc4vciGetDeferredCredential("tx-1", "   "),
+    (error) => {
+      assert.ok(error instanceof DidSdkError);
+      assert.equal(error.code, "invalid_access_token");
+      return true;
+    }
+  );
+});
+
 test("oidc4vciIssueCredential propagates upstream errors", async () => {
   const sdk = new DidSdk({
     baseUrl: "http://127.0.0.1:8080",
@@ -410,6 +499,45 @@ test("oidc4vciIssueCredential propagates upstream errors", async () => {
       assert.ok(error instanceof DidSdkError);
       assert.equal(error.status, 401);
       assert.equal(error.code, "401");
+      return true;
+    }
+  );
+});
+
+test("oidc4vci deferred methods propagate upstream errors", async () => {
+  const sdk = new DidSdk({
+    baseUrl: "http://127.0.0.1:8080",
+    fetchFn: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname !== "/v1/auth/oidc4vci/deferred-credentials") {
+        return new Response(JSON.stringify({ code: "404", message: "not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({ code: "409", message: "deferred transaction already consumed" }), {
+        status: 409,
+        headers: { "content-type": "application/json" }
+      });
+    }
+  });
+
+  await assert.rejects(
+    () => sdk.oidc4vciCompleteDeferredCredential({ transactionId: "tx-1" }, "access-token-1"),
+    (error) => {
+      assert.ok(error instanceof DidSdkError);
+      assert.equal(error.status, 409);
+      assert.equal(error.code, "409");
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () => sdk.oidc4vciGetDeferredCredential("tx-1", "access-token-1"),
+    (error) => {
+      assert.ok(error instanceof DidSdkError);
+      assert.equal(error.status, 409);
+      assert.equal(error.code, "409");
       return true;
     }
   );

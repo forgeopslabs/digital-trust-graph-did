@@ -388,6 +388,13 @@ pub struct Oidc4VciCredentialResponse {
     pub c_nonce_expires_in: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VciDeferredCredentialRequest {
+    #[serde(alias = "transaction_id")]
+    pub transaction_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VcIssueRequest {
@@ -987,6 +994,24 @@ mod tests {
             request.proofs,
             Some(Oidc4VciCredentialProofSet {
                 jwt: vec!["proof-1.jwt".to_string(), "proof-2.jwt".to_string()]
+            })
+        );
+    }
+
+    #[test]
+    fn oidc4vci_deferred_request_accepts_snake_case_alias() {
+        let payload = json!({
+            "transaction_id": "tx-1"
+        });
+        let request: Oidc4VciDeferredCredentialRequest =
+            serde_json::from_value(payload).expect("oidc4vci deferred request");
+        assert_eq!(request.transaction_id, "tx-1");
+
+        let serialized = serde_json::to_value(&request).expect("serialize deferred request");
+        assert_eq!(
+            serialized,
+            json!({
+                "transactionId": "tx-1"
             })
         );
     }

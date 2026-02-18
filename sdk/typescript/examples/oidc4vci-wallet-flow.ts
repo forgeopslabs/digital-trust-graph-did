@@ -7,6 +7,7 @@ export async function runOidc4vciWalletFlow(params: {
   credentialConfigurationId?: string;
   proofJwt: string;
   txCode?: string;
+  preferDeferred?: boolean;
 }): Promise<void> {
   const sdk = new DidSdk({ baseUrl: params.baseUrl });
   const credentialConfigurationId = params.credentialConfigurationId ?? "IdentityCredential";
@@ -32,7 +33,7 @@ export async function runOidc4vciWalletFlow(params: {
     cNonce: token.cNonce
   });
 
-  const credential = await sdk.oidc4vciIssueCredential(
+  const issued = await sdk.oidc4vciIssueCredential(
     {
       format: "vc+sd-jwt",
       credentialConfigurationId,
@@ -43,9 +44,20 @@ export async function runOidc4vciWalletFlow(params: {
       credentialSubject: {
         id: params.credentialSubjectDid
       },
-      deferred: false
+      deferred: params.preferDeferred ?? false
     },
     token.accessToken
   );
+
+  const credential =
+    issued.deferred === true && typeof issued.transactionId === "string" && issued.transactionId.length > 0
+      ? await sdk.oidc4vciCompleteDeferredCredential(
+          {
+            transactionId: issued.transactionId
+          },
+          token.accessToken
+        )
+      : issued;
+
   console.log("issued credential", credential);
 }

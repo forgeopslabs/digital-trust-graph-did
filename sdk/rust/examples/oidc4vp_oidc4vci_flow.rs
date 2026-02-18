@@ -1,6 +1,7 @@
 use did_api_types::{
     Oidc4VciCreateCredentialOfferRequest, Oidc4VciCredentialProof, Oidc4VciCredentialRequest,
-    Oidc4VpRequestObjectRequest, Oidc4VpValidateRequestObjectRequest, TokenRequest,
+    Oidc4VciDeferredCredentialRequest, Oidc4VpRequestObjectRequest,
+    Oidc4VpValidateRequestObjectRequest, TokenRequest,
 };
 use did_sdk_rust::{DidClient, Oidc4VpDirectPostFormRequest};
 use serde_json::json;
@@ -124,7 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("received pre-authorized access token");
 
-    let credential = client
+    let issued = client
         .oidc4vci_issue_credential(
             &token.access_token,
             &Oidc4VciCredentialRequest {
@@ -139,10 +140,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 proofs: None,
                 credential_subject: Some(json!({ "id": did })),
-                deferred: Some(false),
+                deferred: Some(true),
             },
         )
         .await?;
+    let credential = if issued.deferred {
+        let transaction_id = issued.transaction_id.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "deferred credential response is missing transaction_id",
+            )
+        })?;
+        client
+            .oidc4vci_complete_deferred_credential(
+                &token.access_token,
+                &Oidc4VciDeferredCredentialRequest {
+                    transaction_id: transaction_id.to_string(),
+                },
+            )
+            .await?
+    } else {
+        issued
+    };
     println!(
         "credential issued format={} c_nonce={:?}",
         credential.format, credential.c_nonce

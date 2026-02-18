@@ -342,6 +342,10 @@ export interface Oidc4VciCredentialResponse {
   cNonceExpiresIn?: number;
 }
 
+export interface Oidc4VciDeferredCredentialRequest {
+  transactionId: string;
+}
+
 export interface Oidc4VpSubmissionOptions {
   transport?: "final-form" | "legacy-json";
 }
@@ -1052,14 +1056,50 @@ export class DidSdk {
     payload: Oidc4VciCredentialRequest,
     accessToken: string
   ): Promise<Oidc4VciCredentialResponse> {
-    const trimmedToken = accessToken.trim();
-    if (trimmedToken.length === 0) {
-      throw new DidSdkError("access token is required for OIDC4VCI credential issuance", {
-        code: "invalid_access_token"
-      });
-    }
+    const trimmedToken = this.requireAccessToken(
+      accessToken,
+      "access token is required for OIDC4VCI credential issuance"
+    );
     return this.request<Oidc4VciCredentialResponse>("v1/auth/oidc4vci/credentials", "POST", {
       body: payload,
+      headers: {
+        Authorization: `Bearer ${trimmedToken}`
+      }
+    });
+  }
+
+  oidc4vciCompleteDeferredCredential(
+    payload: Oidc4VciDeferredCredentialRequest,
+    accessToken: string
+  ): Promise<Oidc4VciCredentialResponse> {
+    const trimmedToken = this.requireAccessToken(
+      accessToken,
+      "access token is required for OIDC4VCI deferred credential completion"
+    );
+    const transactionId = this.requireTransactionId(payload.transactionId);
+    return this.request<Oidc4VciCredentialResponse>("v1/auth/oidc4vci/deferred-credentials", "POST", {
+      body: {
+        transactionId
+      },
+      headers: {
+        Authorization: `Bearer ${trimmedToken}`
+      }
+    });
+  }
+
+  oidc4vciGetDeferredCredential(
+    transactionId: string,
+    accessToken: string
+  ): Promise<Oidc4VciCredentialResponse> {
+    const trimmedToken = this.requireAccessToken(
+      accessToken,
+      "access token is required for OIDC4VCI deferred credential retrieval"
+    );
+    const normalizedTransactionId = this.requireTransactionId(transactionId);
+    return this.request<Oidc4VciCredentialResponse>("v1/auth/oidc4vci/deferred-credentials", "GET", {
+      query: {
+        transaction_id: normalizedTransactionId
+      },
       headers: {
         Authorization: `Bearer ${trimmedToken}`
       }
@@ -1114,6 +1154,26 @@ export class DidSdk {
     }
 
     return this.request<AuthorizeResponse>("v1/auth/authorize", "GET", { query });
+  }
+
+  private requireAccessToken(accessToken: string, message: string): string {
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new DidSdkError(message, {
+        code: "invalid_access_token"
+      });
+    }
+    return trimmedToken;
+  }
+
+  private requireTransactionId(transactionId: string): string {
+    const trimmedTransactionId = transactionId.trim();
+    if (trimmedTransactionId.length === 0) {
+      throw new DidSdkError("transactionId is required for OIDC4VCI deferred credential completion", {
+        code: "invalid_transaction_id"
+      });
+    }
+    return trimmedTransactionId;
   }
 
   private async request<T>(
