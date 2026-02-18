@@ -62,6 +62,8 @@ const MAX_ABUSE_CLEANUP_INTERVAL_SECONDS: i64 = 3_600;
 const MAX_ABUSE_REDIS_TIMEOUT_MS: u64 = 60_000;
 const MAX_ABUSE_REDIS_RETRIES: usize = 10;
 const DEFAULT_MIGRATION_STAGE: &str = "full_cutover";
+const GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE: &str =
+    "/v1/auth/oidc4vci/deferred-credentials";
 
 #[derive(Clone, Copy, Debug)]
 enum AbuseProfile {
@@ -1010,6 +1012,10 @@ fn build_app(state: AppState) -> Router {
             post(proxy_oidc4vci_issue_credential),
         )
         .route(
+            GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE,
+            get(proxy_oidc4vci_deferred_credential_get).post(proxy_oidc4vci_deferred_credential_post),
+        )
+        .route(
             "/v1/auth/oidc4vci/nonce",
             get(proxy_oidc4vci_nonce_get).post(proxy_oidc4vci_nonce_post),
         )
@@ -1086,7 +1092,8 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
         "abuseCounterCount": abuse_counter_count,
         "migrationStage": migration_stage(),
         "legacyWriteCompatibilityEnabled": parse_bool_env("LEGACY_WRITE_COMPATIBILITY_ENABLED", false),
-        "compatibilityWindowEndUtc": migration_compatibility_window_end_utc()
+        "compatibilityWindowEndUtc": migration_compatibility_window_end_utc(),
+        "oidc4InteropRoutes": gateway_oidc4_interop_routes()
     })))
 }
 
@@ -1141,6 +1148,21 @@ fn migration_compatibility_window_end_utc() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn gateway_oidc4_interop_routes() -> Value {
+    json!({
+        "oidc4vpMetadataEndpoint": "/v1/auth/oidc4vp/metadata",
+        "oidc4vpRequestObjectEndpoint": "/v1/auth/oidc4vp/request-object",
+        "oidc4vpRequestObjectValidationEndpoint": "/v1/auth/oidc4vp/request-object/validate",
+        "oidc4vpDirectPostEndpoint": "/v1/auth/oidc4vp/response/direct-post",
+        "oidc4vpDirectPostJwtEndpoint": "/v1/auth/oidc4vp/response/direct-post.jwt",
+        "oidc4vciMetadataEndpoint": "/v1/auth/oidc4vci/metadata",
+        "oidc4vciCredentialOfferEndpoint": "/v1/auth/oidc4vci/credential-offers",
+        "oidc4vciCredentialEndpoint": "/v1/auth/oidc4vci/credentials",
+        "oidc4vciDeferredCredentialEndpoint": GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE,
+        "oidc4vciNonceEndpoint": "/v1/auth/oidc4vci/nonce"
+    })
+}
+
 fn gateway_capabilities_payload(resolver_payload: Value) -> Value {
     json!({
         "capabilityVersion": "2026-02-16",
@@ -1149,7 +1171,8 @@ fn gateway_capabilities_payload(resolver_payload: Value) -> Value {
             "migrationStage": migration_stage(),
             "legacyWriteCompatibilityEnabled": parse_bool_env("LEGACY_WRITE_COMPATIBILITY_ENABLED", false),
             "compatibilityWindowEndUtc": migration_compatibility_window_end_utc(),
-            "capabilitiesEndpoint": "/v1/capabilities"
+            "capabilitiesEndpoint": "/v1/capabilities",
+            "oidc4InteropRoutes": gateway_oidc4_interop_routes()
         }
     })
 }
@@ -1392,6 +1415,42 @@ fn parse_authorize_query(query: Option<&str>) -> Result<AuthorizeIdentityQuery, 
     })
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct Oidc4VciDeferredCredentialQuery {
+    #[serde(default)]
+    transaction_id: Option<String>,
+    #[serde(default, rename = "transactionId")]
+    transaction_id_camel_case: Option<String>,
+}
+
+impl Oidc4VciDeferredCredentialQuery {
+    fn transaction_id(&self) -> Option<&str> {
+        self.transaction_id
+            .as_deref()
+            .or(self.transaction_id_camel_case.as_deref())
+    }
+}
+
+fn parse_oidc4vci_deferred_query(
+    query: Option<&str>,
+) -> Result<Oidc4VciDeferredCredentialQuery, ApiError> {
+    let Some(query) = query else {
+        return Ok(Oidc4VciDeferredCredentialQuery::default());
+    };
+    serde_urlencoded::from_str(query).map_err(|error| {
+        ApiError::BadRequest(format!(
+            "invalid oidc4vci deferred-credentials query parameters: {error}"
+        ))
+    })
+}
+
+fn deferred_transaction_id_from_payload(payload: &Value) -> Option<&str> {
+    payload
+        .get("transactionId")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("transaction_id").and_then(Value::as_str))
+}
+
 async fn proxy_authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1565,6 +1624,52 @@ async fn proxy_oidc4vci_issue_credential(
         .await?;
 
     let endpoint = format!("{}/oidc4vci/credentials", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_oidc4vci_deferred_credential_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let deferred_query = parse_oidc4vci_deferred_query(uri.query())?;
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_oidc4vci_deferred_credential_complete",
+            &headers,
+            deferred_query.transaction_id(),
+            None,
+        )
+        .await?;
+
+    let endpoint = if let Some(query) = uri.query() {
+        format!("{}/oidc4vci/deferred-credentials?{query}", state.oidc_base_url)
+    } else {
+        format!("{}/oidc4vci/deferred-credentials", state.oidc_base_url)
+    };
+    proxy_upstream(&state, "oidc", headers, || state.http.get(&endpoint)).await
+}
+
+async fn proxy_oidc4vci_deferred_credential_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce(
+            "gateway_oidc4vci_deferred_credential_complete",
+            &headers,
+            deferred_transaction_id_from_payload(&payload),
+            None,
+        )
+        .await?;
+
+    let endpoint = format!("{}/oidc4vci/deferred-credentials", state.oidc_base_url);
     proxy_upstream(&state, "oidc", headers, || {
         state.http.post(&endpoint).json(&payload)
     })
@@ -2271,6 +2376,10 @@ mod tests {
             payload["gateway"]["migrationStage"],
             json!(DEFAULT_MIGRATION_STAGE)
         );
+        assert_eq!(
+            payload["gateway"]["oidc4InteropRoutes"]["oidc4vciDeferredCredentialEndpoint"],
+            json!(GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE)
+        );
     }
 
     #[tokio::test]
@@ -2311,6 +2420,48 @@ mod tests {
         assert_eq!(
             body["gateway"]["capabilitiesEndpoint"],
             json!("/v1/capabilities")
+        );
+        assert_eq!(
+            body["gateway"]["oidc4InteropRoutes"]["oidc4vciDeferredCredentialEndpoint"],
+            json!(GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE)
+        );
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_readyz_reports_oidc4_deferred_route_contract() {
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:alice",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 1,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_stub().await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
+
+        let client = Client::new();
+        let response = client
+            .get(format!("{gateway_url}/readyz"))
+            .send()
+            .await
+            .expect("readyz request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: Value = response.json().await.expect("readyz json");
+        assert_eq!(
+            payload["oidc4InteropRoutes"]["oidc4vciDeferredCredentialEndpoint"],
+            json!(GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE)
         );
 
         gateway_handle.abort();
@@ -2592,6 +2743,28 @@ mod tests {
         assert_eq!(nonce_payload["c_nonce"], json!("nonce-next-2"));
         assert_eq!(nonce_payload["c_nonce_expires_in"], json!(120));
 
+        let deferred_post_response = client
+            .post(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .header("authorization", "Bearer access-token-1")
+            .json(&json!({
+                "transactionId": "tx-gateway-e2e"
+            }))
+            .send()
+            .await
+            .expect("deferred completion response");
+        assert_eq!(deferred_post_response.status(), StatusCode::OK);
+        let deferred_post_payload: Value = deferred_post_response
+            .json()
+            .await
+            .expect("deferred completion payload");
+        assert_eq!(deferred_post_payload["deferred"], json!(false));
+        assert_eq!(
+            deferred_post_payload["transactionId"],
+            json!("tx-gateway-e2e")
+        );
+
         let create_payload = Oidc4VpRequestObjectRequest {
             client_id: "wallet-ui".to_string(),
             response_uri: Some("http://localhost:3000/callback".to_string()),
@@ -2691,6 +2864,142 @@ mod tests {
             .expect("direct_post.jwt json body");
         assert_eq!(direct_post_jwt_body["accepted"], json!(true));
         assert_eq!(direct_post_jwt_body["mode"], json!("direct_post.jwt"));
+
+        gateway_handle.abort();
+        vc_handle.abort();
+        oidc_handle.abort();
+        resolver_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_proxies_oidc4vci_deferred_credentials_with_deterministic_error_mapping() {
+        let resolver_payload = json!({
+            "document": {
+                "id": "did:dtg:dev:alice",
+                "updatedAt": "2026-02-13T00:00:00Z"
+            },
+            "metadata": {
+                "version": 1,
+                "deactivated": false
+            }
+        });
+        let (resolver_url, resolver_handle) =
+            spawn_resolver_stub(resolver_payload, Arc::new(AtomicUsize::new(0)), false).await;
+        let (oidc_url, oidc_handle) = spawn_oidc_deferred_completion_stub().await;
+        let (vc_url, vc_handle) = spawn_vc_stub().await;
+        let (gateway_url, gateway_handle) =
+            spawn_gateway(resolver_url, oidc_url, vc_url, 500, 0).await;
+        let client = Client::new();
+
+        let post_success = client
+            .post(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .header("authorization", "Bearer access-token-1")
+            .json(&json!({
+                "transactionId": "tx-post-success"
+            }))
+            .send()
+            .await
+            .expect("deferred post success");
+        assert_eq!(post_success.status(), StatusCode::OK);
+        let post_success_payload: Value = post_success.json().await.expect("deferred post payload");
+        assert_eq!(post_success_payload["deferred"], json!(false));
+        assert_eq!(
+            post_success_payload["credentials"][0]["credential"],
+            json!("stub-sd-jwt-deferred")
+        );
+
+        let get_success = client
+            .get(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .query(&[("transaction_id", "tx-get-success")])
+            .header("authorization", "Bearer access-token-1")
+            .send()
+            .await
+            .expect("deferred get success");
+        assert_eq!(get_success.status(), StatusCode::OK);
+        let get_success_payload: Value = get_success.json().await.expect("deferred get payload");
+        assert_eq!(get_success_payload["deferred"], json!(false));
+
+        let missing_auth = client
+            .post(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .json(&json!({
+                "transactionId": "tx-auth-fail"
+            }))
+            .send()
+            .await
+            .expect("missing auth response");
+        assert_eq!(missing_auth.status(), StatusCode::UNAUTHORIZED);
+        let missing_auth_payload: Value = missing_auth.json().await.expect("missing auth payload");
+        assert_eq!(missing_auth_payload["error"], json!("invalid_token"));
+
+        let mismatch = client
+            .post(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .header("authorization", "Bearer access-token-1")
+            .json(&json!({
+                "transactionId": "tx-mismatch"
+            }))
+            .send()
+            .await
+            .expect("transaction mismatch response");
+        assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+        let mismatch_payload: Value = mismatch.json().await.expect("transaction mismatch payload");
+        assert_eq!(mismatch_payload["error"], json!("invalid_request"));
+
+        let replay_first = client
+            .post(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .header("authorization", "Bearer access-token-1")
+            .json(&json!({
+                "transactionId": "tx-replay"
+            }))
+            .send()
+            .await
+            .expect("replay first response");
+        assert_eq!(replay_first.status(), StatusCode::OK);
+
+        let replay_second = client
+            .post(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .header("authorization", "Bearer access-token-1")
+            .json(&json!({
+                "transactionId": "tx-replay"
+            }))
+            .send()
+            .await
+            .expect("replay second response");
+        assert_eq!(replay_second.status(), StatusCode::CONFLICT);
+        let replay_payload: Value = replay_second.json().await.expect("replay payload");
+        assert_eq!(replay_payload["error"], json!("invalid_grant"));
+
+        let upstream_failure = client
+            .get(format!(
+                "{gateway_url}{GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE}"
+            ))
+            .query(&[("transaction_id", "tx-upstream-failure")])
+            .header("authorization", "Bearer access-token-1")
+            .send()
+            .await
+            .expect("upstream failure response");
+        assert_eq!(upstream_failure.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let upstream_failure_payload: Value =
+            upstream_failure.json().await.expect("upstream failure payload");
+        assert_eq!(
+            upstream_failure_payload["error"],
+            json!("temporarily_unavailable")
+        );
+        assert_eq!(
+            upstream_failure_payload["error_description"],
+            json!("upstream deferred store unavailable")
+        );
 
         gateway_handle.abort();
         vc_handle.abort();
@@ -3067,6 +3376,136 @@ mod tests {
         spawn_server(resolver_app).await
     }
 
+    async fn deferred_stub_completion_response(
+        headers: HeaderMap,
+        transaction_id: Option<String>,
+        completion_attempts: Arc<RwLock<HashMap<String, usize>>>,
+    ) -> (StatusCode, Json<Value>) {
+        if headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            != Some("Bearer access-token-1")
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "invalid_token",
+                    "error_description": "missing or invalid bearer token"
+                })),
+            );
+        }
+
+        let Some(transaction_id) = transaction_id.filter(|value| !value.trim().is_empty()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_request",
+                    "error_description": "transaction_id is required"
+                })),
+            );
+        };
+
+        if transaction_id == "tx-mismatch" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_request",
+                    "error_description": "deferred transaction binding does not match token subject/client"
+                })),
+            );
+        }
+
+        if transaction_id == "tx-upstream-failure" {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": "temporarily_unavailable",
+                    "error_description": "upstream deferred store unavailable"
+                })),
+            );
+        }
+
+        let mut completion_attempts = completion_attempts.write().await;
+        let attempts = completion_attempts.entry(transaction_id.clone()).or_insert(0);
+        if *attempts > 0 {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "invalid_grant",
+                    "error_description": "deferred transaction already consumed"
+                })),
+            );
+        }
+        *attempts += 1;
+
+        (
+            StatusCode::OK,
+            Json(json!({
+                "format": "dc+sd-jwt",
+                "credential": null,
+                "credentials": [{
+                    "format": "dc+sd-jwt",
+                    "credential": "stub-sd-jwt-deferred"
+                }],
+                "deferred": false,
+                "transactionId": transaction_id,
+                "acceptanceToken": null,
+                "cNonce": "nonce-next-deferred",
+                "cNonceExpiresIn": 120
+            })),
+        )
+    }
+
+    async fn spawn_oidc_deferred_completion_stub() -> (String, tokio::task::JoinHandle<()>) {
+        let completion_attempts = Arc::new(RwLock::new(HashMap::<String, usize>::new()));
+        let app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+            .route(
+                "/oidc4vci/deferred-credentials",
+                get({
+                    let completion_attempts = Arc::clone(&completion_attempts);
+                    move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| {
+                        let completion_attempts = Arc::clone(&completion_attempts);
+                        async move {
+                            deferred_stub_completion_response(
+                                headers,
+                                query
+                                    .get("transaction_id")
+                                    .cloned()
+                                    .or_else(|| query.get("transactionId").cloned()),
+                                completion_attempts,
+                            )
+                            .await
+                        }
+                    }
+                })
+                .post({
+                    let completion_attempts = Arc::clone(&completion_attempts);
+                    move |headers: HeaderMap, Json(payload): Json<Value>| {
+                        let completion_attempts = Arc::clone(&completion_attempts);
+                        async move {
+                            deferred_stub_completion_response(
+                                headers,
+                                payload
+                                    .get("transactionId")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .or_else(|| {
+                                        payload
+                                            .get("transaction_id")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned)
+                                    }),
+                                completion_attempts,
+                            )
+                            .await
+                        }
+                    }
+                }),
+            );
+        spawn_server(app).await
+    }
+
     async fn spawn_oidc_stub() -> (String, tokio::task::JoinHandle<()>) {
         let app = Router::new()
             .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
@@ -3244,6 +3683,101 @@ mod tests {
                             "transactionId": null,
                             "acceptanceToken": null,
                             "cNonce": "nonce-next-1",
+                            "cNonceExpiresIn": 120
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vci/deferred-credentials",
+                get(
+                    |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| async move {
+                        if headers
+                            .get(AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            != Some("Bearer access-token-1")
+                        {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({
+                                    "error": "invalid_token"
+                                })),
+                            );
+                        }
+
+                        let Some(transaction_id) = query
+                            .get("transaction_id")
+                            .cloned()
+                            .or_else(|| query.get("transactionId").cloned())
+                        else {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": "invalid_request",
+                                    "error_description": "transaction_id is required"
+                                })),
+                            );
+                        };
+
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "format": "dc+sd-jwt",
+                                "credential": null,
+                                "credentials": [{
+                                    "format": "dc+sd-jwt",
+                                    "credential": "stub-sd-jwt-deferred"
+                                }],
+                                "deferred": false,
+                                "transactionId": transaction_id,
+                                "acceptanceToken": null,
+                                "cNonce": "nonce-next-deferred",
+                                "cNonceExpiresIn": 120
+                            })),
+                        )
+                    },
+                )
+                .post(|headers: HeaderMap, Json(payload): Json<Value>| async move {
+                    if headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer access-token-1")
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "error": "invalid_token"
+                            })),
+                        );
+                    }
+
+                    let Some(transaction_id) = payload
+                        .get("transactionId")
+                        .and_then(Value::as_str)
+                        .or_else(|| payload.get("transaction_id").and_then(Value::as_str))
+                    else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": "invalid_request",
+                                "error_description": "transaction_id is required"
+                            })),
+                        );
+                    };
+
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "format": "dc+sd-jwt",
+                            "credential": null,
+                            "credentials": [{
+                                "format": "dc+sd-jwt",
+                                "credential": "stub-sd-jwt-deferred"
+                            }],
+                            "deferred": false,
+                            "transactionId": transaction_id,
+                            "acceptanceToken": null,
+                            "cNonce": "nonce-next-deferred",
                             "cNonceExpiresIn": 120
                         })),
                     )
