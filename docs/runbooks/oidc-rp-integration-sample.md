@@ -372,6 +372,8 @@ Expected fields:
 - `batch_credential_issuance_supported`
 - `deferred_credential_supported`
 - `multi_proof_supported`
+- `deferred_credential_profile` (`strict` by default, `legacy_compat` when migration toggle is enabled)
+- `deferred_credential_http_methods_supported`
 
 ### 2. Create a credential offer
 
@@ -588,15 +590,22 @@ DEFERRED_BATCH_RESPONSE="$(
 printf '%s' "${DEFERRED_BATCH_RESPONSE}" | jq .
 
 DEFERRED_TRANSACTION_ID="$(printf '%s' "${DEFERRED_BATCH_RESPONSE}" | jq -r '.transactionId')"
-DEFERRED_ACCEPTANCE_TOKEN="$(printf '%s' "${DEFERRED_BATCH_RESPONSE}" | jq -r '.acceptanceToken')"
 
 DEFERRED_COMPLETED_RESPONSE="$(
-  curl -sS \
-    "${BASE_AUTH}/oidc4vci/deferred-credentials?transaction_id=${DEFERRED_TRANSACTION_ID}" \
-    -H "authorization: Bearer ${DEFERRED_ACCEPTANCE_TOKEN}"
+  curl -sS "${BASE_AUTH}/oidc4vci/deferred-credentials" \
+    -H 'content-type: application/json' \
+    -H "authorization: Bearer ${ACCESS_TOKEN}" \
+    --data "$(
+      jq -n \
+        --arg transactionId "${DEFERRED_TRANSACTION_ID}" \
+        '{ transactionId: $transactionId }'
+    )"
 )"
 printf '%s' "${DEFERRED_COMPLETED_RESPONSE}" | jq .
 ```
+
+Compatibility note (migration only):
+- If `OIDC4VCI_DEFERRED_LEGACY_COMPAT=true`, deferred completion also accepts legacy transport (`GET`/`POST` with `transaction_id` plus `acceptanceToken` bearer token).
 
 Deterministic error behavior:
 - unsupported `credentialConfigurationId` returns HTTP `400`
