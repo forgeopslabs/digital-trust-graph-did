@@ -345,12 +345,10 @@ impl DidClient {
         &self,
         request: &Oidc4VpDirectPostFormRequest,
     ) -> Result<Oidc4VpPresentationResponse, DidClientError> {
-        let presentation_submission =
-            serde_json::to_string(&request.presentation_submission).map_err(|source| {
-                DidClientError::InvalidJson {
-                    operation: "oidc4vp_submit_direct_post_form",
-                    source,
-                }
+        let presentation_submission = serde_json::to_string(&request.presentation_submission)
+            .map_err(|source| DidClientError::InvalidJson {
+                operation: "oidc4vp_submit_direct_post_form",
+                source,
             })?;
         let state = request.state.clone();
         let vp_token = request.vp_token.clone();
@@ -807,8 +805,8 @@ mod tests {
 
     use super::*;
     use axum::{
-        extract::Query,
         Json, Router,
+        extract::Query,
         http::HeaderMap,
         routing::{get, post},
     };
@@ -1599,7 +1597,10 @@ mod tests {
             deferred_post.transaction_id.as_deref(),
             Some("tx-deferred-post-1")
         );
-        assert_eq!(deferred_post.c_nonce.as_deref(), Some("nonce-deferred-post"));
+        assert_eq!(
+            deferred_post.c_nonce.as_deref(),
+            Some("nonce-deferred-post")
+        );
 
         let deferred_get = client
             .oidc4vci_get_deferred_credential("access-token-1", "tx-deferred-get-1")

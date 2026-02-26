@@ -1,0 +1,411 @@
+{
+  "version": "2026Q1",
+  "generatedAt": "2026-02-26",
+  "testCatalog": [
+    {
+      "id": "issue_matrix_validator",
+      "command": "bash scripts/ops/validate_issue_test_matrix.sh"
+    },
+    {
+      "id": "issue_matrix_validator_test",
+      "command": "bash scripts/ops/tests/validate_issue_test_matrix_test.sh"
+    },
+    {
+      "id": "issue_matrix_runner_smoke_test",
+      "command": "bash scripts/ops/tests/run_issue_test_matrix_smoke_test.sh"
+    },
+    {
+      "id": "wallet_mobile_controls_test",
+      "command": "bash scripts/ops/tests/validate_wallet_mobile_controls_test.sh"
+    },
+    {
+      "id": "sample_rp_wallet_tests",
+      "command": "pnpm --dir apps/sample-rp-wallet test"
+    },
+    {
+      "id": "did_core_lifecycle",
+      "command": "cargo test -p did-core lifecycle_happy_path --locked"
+    },
+    {
+      "id": "did_runtime_lifecycle",
+      "command": "cargo test -p did-runtime runtime_dispatch_lifecycle_flow --locked"
+    },
+    {
+      "id": "did_api_oidc_aliases",
+      "command": "cargo test -p did-api-types oidc4vci_credential_request_accepts_final_model_proofs_shape --locked"
+    },
+    {
+      "id": "oidc4vci_offer_roundtrip",
+      "command": "cargo test -p oidc-bridge-service oidc4vci_credential_offer_roundtrip_and_expiry_are_enforced --locked"
+    },
+    {
+      "id": "oidc4vci_proof_validation",
+      "command": "cargo test -p oidc-bridge-service oidc4vci_credential_issue_rejects_invalid_proof_or_grant --locked"
+    },
+    {
+      "id": "oidc4vci_nonce_rotation",
+      "command": "cargo test -p oidc-bridge-service oidc4vci_c_nonce_rotation_and_expiry_are_enforced --locked"
+    },
+    {
+      "id": "oidc4vp_request_object_security",
+      "command": "cargo test -p oidc-bridge-service oidc4vp_request_object_rejects_tampered_signature_and_binding_mismatch --locked"
+    },
+    {
+      "id": "oidc4vp_validation_pipeline",
+      "command": "cargo test -p oidc-bridge-service oidc4vp_direct_post_response_accepts_valid_and_rejects_replay --locked"
+    },
+    {
+      "id": "oidc4vp_anchor_trust_check",
+      "command": "cargo test -p oidc-bridge-service oidc4vp_direct_post_rejects_anchor_mismatch --locked"
+    },
+    {
+      "id": "oidc4vp_policy_scope_guard",
+      "command": "cargo test -p oidc-bridge-service security_oidc4_high_risk_scopes_use_tighter_rate_limit_cap --locked"
+    },
+    {
+      "id": "api_gateway_oidc_proxy",
+      "command": "cargo test -p api-gateway gateway_proxies_oidc4vp_and_oidc4vci_endpoints --locked"
+    },
+    {
+      "id": "resolver_contract",
+      "command": "cargo test -p resolver-service contract_resolver_behavior_matches_method_profile --locked"
+    },
+    {
+      "id": "resolver_security_rate_limit",
+      "command": "cargo test -p resolver-service security_rate_limit_blocks_repeated_mutation_requests --locked"
+    },
+    {
+      "id": "vc_revocation",
+      "command": "cargo test -p vc-service revoked_credential_fails_verification --locked"
+    },
+    {
+      "id": "api_gateway_redis_ha",
+      "command": "cargo test -p api-gateway redis_abuse_limits_are_consistent_across_replicas --locked"
+    },
+    {
+      "id": "oidc_redis_ha",
+      "command": "cargo test -p oidc-bridge-service redis_auth_state_enforces_one_time_use_across_replicas --locked"
+    },
+    {
+      "id": "k8s_hardening_test",
+      "command": "bash scripts/ops/tests/validate_k8s_hardening_test.sh"
+    },
+    {
+      "id": "alerting_stack_test",
+      "command": "bash scripts/ops/tests/validate_alerting_stack_test.sh"
+    },
+    {
+      "id": "security_automation_test",
+      "command": "bash scripts/security/tests/security_automation_test.sh"
+    },
+    {
+      "id": "log_redaction_test",
+      "command": "bash scripts/security/tests/check_log_redaction_test.sh"
+    },
+    {
+      "id": "retention_cleanup_test",
+      "command": "bash scripts/governance/tests/simulate_retention_cleanup_test.sh"
+    },
+    {
+      "id": "pentest_tracker_test",
+      "command": "bash scripts/security/tests/validate_pentest_tracker_test.sh"
+    },
+    {
+      "id": "reliability_governance_test",
+      "command": "bash scripts/reliability/tests/validate_reliability_governance_test.sh"
+    },
+    {
+      "id": "release_signoff_test",
+      "command": "bash scripts/release/tests/validate_go_live_signoff_test.sh"
+    },
+    {
+      "id": "external_matrix_test",
+      "command": "bash scripts/interop/tests/validate_external_interop_matrix_test.sh"
+    },
+    {
+      "id": "oidc_contract_drift_test",
+      "command": "bash scripts/interop/tests/validate_oidc4_contract_drift_test.sh"
+    },
+    {
+      "id": "m9_conformance_gate_test",
+      "command": "bash scripts/interop/tests/run_m9_oidc4_conformance_gate_test.sh"
+    },
+    {
+      "id": "compatibility_pipeline_external_matrix_test",
+      "command": "bash scripts/interop/tests/run_compatibility_pipeline_external_matrix_test.sh"
+    },
+    {
+      "id": "compliance_evidence_index_test",
+      "command": "bash scripts/compliance/tests/generate_evidence_index_test.sh"
+    },
+    {
+      "id": "compliance_evidence_package_test",
+      "command": "bash scripts/compliance/tests/validate_evidence_package_test.sh"
+    },
+    {
+      "id": "oidc4_ui_demo_test",
+      "command": "bash scripts/interop/tests/run_oidc4_ui_demo_test.sh"
+    }
+  ],
+  "issues": [
+    {
+      "id": "#106",
+      "title": "WAL-00: Wallet mobile app production epic",
+      "track": "WAL",
+      "dependencies": [],
+      "testIds": ["issue_matrix_validator", "wallet_mobile_controls_test"]
+    },
+    {
+      "id": "#107",
+      "title": "WAL-01: Mobile app shell and secure key store",
+      "track": "WAL",
+      "dependencies": ["#106"],
+      "testIds": ["wallet_mobile_controls_test"]
+    },
+    {
+      "id": "#108",
+      "title": "WAL-02: DID lifecycle in wallet (create and rotate)",
+      "track": "WAL",
+      "dependencies": ["#107"],
+      "testIds": ["did_runtime_lifecycle"]
+    },
+    {
+      "id": "#109",
+      "title": "WAL-03: User-friendly identity onboarding UX",
+      "track": "WAL",
+      "dependencies": ["#107"],
+      "testIds": ["wallet_mobile_controls_test"]
+    },
+    {
+      "id": "#110",
+      "title": "WAL-04: OIDC4VCI issuance client in wallet",
+      "track": "WAL",
+      "dependencies": ["#108", "#113"],
+      "testIds": ["oidc4vci_offer_roundtrip", "oidc4vci_proof_validation"]
+    },
+    {
+      "id": "#111",
+      "title": "WAL-05: Credential vault UI and lifecycle states",
+      "track": "WAL",
+      "dependencies": ["#110"],
+      "testIds": ["wallet_mobile_controls_test", "vc_revocation"]
+    },
+    {
+      "id": "#112",
+      "title": "WAL-06: OIDC4VP presentation and consent UX",
+      "track": "WAL",
+      "dependencies": ["#111", "#113"],
+      "testIds": ["oidc4vp_validation_pipeline", "oidc4vp_request_object_security", "oidc4_ui_demo_test"]
+    },
+    {
+      "id": "#113",
+      "title": "WAL-07: Deep link and QR interoperability",
+      "track": "WAL",
+      "dependencies": ["#107"],
+      "testIds": ["wallet_mobile_controls_test", "sample_rp_wallet_tests"]
+    },
+    {
+      "id": "#114",
+      "title": "WAL-08: Wallet recovery and device migration",
+      "track": "WAL",
+      "dependencies": ["#108", "#111"],
+      "testIds": ["did_core_lifecycle", "wallet_mobile_controls_test"]
+    },
+    {
+      "id": "#115",
+      "title": "WAL-09: Mobile wallet security hardening",
+      "track": "WAL",
+      "dependencies": ["#107", "#112", "#114"],
+      "testIds": ["wallet_mobile_controls_test", "log_redaction_test"]
+    },
+    {
+      "id": "#116",
+      "title": "ISS-00: Issuer production hardening epic",
+      "track": "ISS",
+      "dependencies": [],
+      "testIds": ["issue_matrix_validator", "release_signoff_test"]
+    },
+    {
+      "id": "#117",
+      "title": "ISS-01: Issuer signing key management via HSM/KMS",
+      "track": "ISS",
+      "dependencies": ["#116"],
+      "testIds": ["security_automation_test", "oidc4vci_nonce_rotation"]
+    },
+    {
+      "id": "#118",
+      "title": "ISS-02: OIDC4VCI issuer metadata compliance hardening",
+      "track": "ISS",
+      "dependencies": ["#116"],
+      "testIds": ["oidc4vci_offer_roundtrip", "did_api_oidc_aliases"]
+    },
+    {
+      "id": "#119",
+      "title": "ISS-03: Token and grant hardening for issuance",
+      "track": "ISS",
+      "dependencies": ["#116"],
+      "testIds": ["oidc4vci_nonce_rotation", "oidc_redis_ha"]
+    },
+    {
+      "id": "#120",
+      "title": "ISS-04: Credential proof validation hardening",
+      "track": "ISS",
+      "dependencies": ["#119"],
+      "testIds": ["oidc4vci_proof_validation"]
+    },
+    {
+      "id": "#121",
+      "title": "ISS-05: Status and revocation service hardening",
+      "track": "ISS",
+      "dependencies": ["#116"],
+      "testIds": ["vc_revocation", "oidc4vp_anchor_trust_check"]
+    },
+    {
+      "id": "#122",
+      "title": "ISS-06: Issuer abuse and fraud controls",
+      "track": "ISS",
+      "dependencies": ["#120", "#121"],
+      "testIds": ["api_gateway_redis_ha", "alerting_stack_test"]
+    },
+    {
+      "id": "#123",
+      "title": "ISS-07: Issuer audit and compliance evidence",
+      "track": "ISS",
+      "dependencies": ["#117", "#121", "#122"],
+      "testIds": ["compliance_evidence_index_test", "compliance_evidence_package_test"]
+    },
+    {
+      "id": "#124",
+      "title": "ISS-08: Issuer reliability and SLO hardening",
+      "track": "ISS",
+      "dependencies": ["#117", "#119", "#120", "#121", "#122", "#123"],
+      "testIds": ["reliability_governance_test", "release_signoff_test"]
+    },
+    {
+      "id": "#125",
+      "title": "VRP-00: Verifier and RP production integration epic",
+      "track": "VRP",
+      "dependencies": [],
+      "testIds": ["issue_matrix_validator", "sample_rp_wallet_tests"]
+    },
+    {
+      "id": "#126",
+      "title": "VRP-01: RP login with wallet entrypoint",
+      "track": "VRP",
+      "dependencies": ["#125"],
+      "testIds": ["sample_rp_wallet_tests", "api_gateway_oidc_proxy"]
+    },
+    {
+      "id": "#127",
+      "title": "VRP-02: Request-object and authorization request hardening",
+      "track": "VRP",
+      "dependencies": ["#125"],
+      "testIds": ["oidc4vp_request_object_security"]
+    },
+    {
+      "id": "#128",
+      "title": "VRP-03: VP response validation pipeline",
+      "track": "VRP",
+      "dependencies": ["#127"],
+      "testIds": ["oidc4vp_validation_pipeline"]
+    },
+    {
+      "id": "#129",
+      "title": "VRP-04: Resolver and blockchain trust checks in verifier",
+      "track": "VRP",
+      "dependencies": ["#128"],
+      "testIds": ["oidc4vp_anchor_trust_check", "resolver_contract"]
+    },
+    {
+      "id": "#130",
+      "title": "VRP-05: Claims-to-policy mapping for RP authorization",
+      "track": "VRP",
+      "dependencies": ["#129"],
+      "testIds": ["oidc4vp_policy_scope_guard", "api_gateway_oidc_proxy"]
+    },
+    {
+      "id": "#131",
+      "title": "VRP-06: RP session and token issuance lifecycle",
+      "track": "VRP",
+      "dependencies": ["#130"],
+      "testIds": ["api_gateway_oidc_proxy", "oidc4vp_validation_pipeline"]
+    },
+    {
+      "id": "#132",
+      "title": "VRP-07: RP consent transparency and event logging",
+      "track": "VRP",
+      "dependencies": ["#126", "#131"],
+      "testIds": ["oidc4_ui_demo_test", "sample_rp_wallet_tests"]
+    },
+    {
+      "id": "#133",
+      "title": "VRP-08: Legacy coexistence and migration controls",
+      "track": "VRP",
+      "dependencies": ["#127", "#131", "#132"],
+      "testIds": ["external_matrix_test", "compatibility_pipeline_external_matrix_test"]
+    },
+    {
+      "id": "#134",
+      "title": "OPS-00: DevSecOps and certification readiness epic",
+      "track": "OPS",
+      "dependencies": [],
+      "testIds": ["issue_matrix_validator_test", "issue_matrix_runner_smoke_test"]
+    },
+    {
+      "id": "#135",
+      "title": "OPS-01: Environment and IaC production baseline",
+      "track": "OPS",
+      "dependencies": ["#134"],
+      "testIds": ["k8s_hardening_test"]
+    },
+    {
+      "id": "#136",
+      "title": "OPS-02: CI quality gates and policy enforcement",
+      "track": "OPS",
+      "dependencies": ["#134"],
+      "testIds": ["issue_matrix_validator", "release_signoff_test"]
+    },
+    {
+      "id": "#137",
+      "title": "OPS-03: Supply chain security and artifact signing",
+      "track": "OPS",
+      "dependencies": ["#135", "#136"],
+      "testIds": ["security_automation_test", "k8s_hardening_test"]
+    },
+    {
+      "id": "#138",
+      "title": "OPS-04: Security testing pipeline (SAST/DAST/fuzz/mobile)",
+      "track": "OPS",
+      "dependencies": ["#136"],
+      "testIds": ["security_automation_test", "pentest_tracker_test"]
+    },
+    {
+      "id": "#139",
+      "title": "OPS-05: Observability, SIEM integration, and alerting",
+      "track": "OPS",
+      "dependencies": ["#136"],
+      "testIds": ["alerting_stack_test", "resolver_security_rate_limit"]
+    },
+    {
+      "id": "#140",
+      "title": "OPS-06: Disaster recovery and incident runbooks",
+      "track": "OPS",
+      "dependencies": ["#136"],
+      "testIds": ["reliability_governance_test", "compliance_evidence_index_test"]
+    },
+    {
+      "id": "#141",
+      "title": "OPS-07: OIDC4 conformance automation in CI",
+      "track": "OPS",
+      "dependencies": ["#136"],
+      "testIds": ["m9_conformance_gate_test", "oidc_contract_drift_test"]
+    },
+    {
+      "id": "#142",
+      "title": "OPS-08: Certification evidence package readiness",
+      "track": "OPS",
+      "dependencies": ["#137", "#138", "#139", "#140", "#141"],
+      "testIds": ["compliance_evidence_index_test", "compliance_evidence_package_test"]
+    }
+  ]
+}

@@ -67,20 +67,26 @@ export function signEd25519CompactJwt({ privateKeyPem, kid, typ, claims }) {
   return `${signingInput}.${signature}`;
 }
 
-export function createDemoVpToken({ did, aud, nonce, transactionId }) {
-  const header = {
-    alg: "none",
-    typ: "JWT"
-  };
-  const payload = {
-    iss: did,
-    aud,
-    nonce,
-    tx: transactionId,
-    iat: Math.floor(Date.now() / 1000)
-  };
-  const encodedHeader = Buffer.from(JSON.stringify(header)).toString("base64url");
-  const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const signature = Buffer.from("demo-vp-token", "utf8").toString("base64url");
-  return `${encodedHeader}.${encodedPayload}.${signature}`;
+export function createDemoVpToken({ privateKeyPem, kid, did, aud, nonce, transactionId }) {
+  const now = Math.floor(Date.now() / 1000);
+  return signEd25519CompactJwt({
+    privateKeyPem,
+    kid,
+    typ: "openid4vp+jwt",
+    claims: {
+      iss: did,
+      sub: did,
+      aud,
+      nonce,
+      iat: now,
+      exp: now + 300,
+      jti: `vp-${transactionId}`,
+      vp: {
+        "@context": ["https://www.w3.org/2018/credentials/v1"],
+        type: ["VerifiablePresentation"],
+        holder: did,
+        id: `urn:uuid:${transactionId}`
+      }
+    }
+  });
 }

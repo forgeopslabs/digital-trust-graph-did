@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Digital Trust Graph — Trust Dashboard</title>
+  <meta name="description" content="Interactive dashboard for DID management, OIDC4VCI credential issuance, and OIDC4VP verifiable presentations" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233b82f6'/%3E%3Ctext x='50%25' y='56%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='system-ui' font-size='18' font-weight='700'%3EDT%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles/tokens.css" />
+  <link rel="stylesheet" href="/styles/base.css" />
+  <link rel="stylesheet" href="/styles/components.css" />
+  <link rel="stylesheet" href="/styles/pages.css" />
+</head>
+<body>
+  <div class="app" id="app">
+    <!-- Sidebar Navigation -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <h1>Digital Trust Graph</h1>
+        <p>Identity &amp; Credential Platform</p>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav">
+        <button class="nav-item active" data-page="dashboard">
+          <span class="nav-icon">📊</span>
+          <span class="nav-label">Dashboard</span>
+        </button>
+        <button class="nav-item" data-page="did">
+          <span class="nav-icon">🔑</span>
+          <span class="nav-label">DID Management</span>
+        </button>
+        <button class="nav-item" data-page="oidc4vci">
+          <span class="nav-icon">📜</span>
+          <span class="nav-label">OIDC4VCI</span>
+          <span class="nav-badge">Issue</span>
+        </button>
+        <button class="nav-item" data-page="oidc4vp">
+          <span class="nav-icon">🛡️</span>
+          <span class="nav-label">OIDC4VP</span>
+          <span class="nav-badge">Present</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="key-status" style="margin-bottom:8px;">
+          <span class="status-dot offline"></span>
+          <span style="margin-left:6px; font-size: var(--fs-xs);">No wallet key loaded</span>
+        </div>
+        <div style="color: var(--clr-text-dim);">v0.1.0 · did:dtg method</div>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <!-- Page: Dashboard -->
+      <div class="page" id="page-dashboard">
+        <div class="page-header">
+          <h2>📊 Dashboard</h2>
+          <p class="page-header-subtitle">System health and session overview</p>
+        </div>
+        <div class="page-body" id="dashboard-body"></div>
+      </div>
+
+      <!-- Page: DID Management -->
+      <div class="page" id="page-did" style="display:none;">
+        <div class="page-header">
+          <h2>🔑 DID Management</h2>
+          <p class="page-header-subtitle">Create, resolve, update, and deactivate Decentralized Identifiers</p>
+        </div>
+        <div class="page-body" id="did-body"></div>
+      </div>
+
+      <!-- Page: OIDC4VCI -->
+      <div class="page" id="page-oidc4vci" style="display:none;">
+        <div class="page-header">
+          <h2>📜 OIDC4VCI — Credential Issuance</h2>
+          <p class="page-header-subtitle">Issue verifiable credentials using OpenID for Verifiable Credential Issuance</p>
+        </div>
+        <div class="page-body" id="oidc4vci-body"></div>
+      </div>
+
+      <!-- Page: OIDC4VP -->
+      <div class="page" id="page-oidc4vp" style="display:none;">
+        <div class="page-header">
+          <h2>🛡️ OIDC4VP — Verifiable Presentation</h2>
+          <p class="page-header-subtitle">Present verifiable credentials using OpenID for Verifiable Presentations</p>
+        </div>
+        <div class="page-body" id="oidc4vp-body"></div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Toast container -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

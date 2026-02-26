@@ -506,10 +506,7 @@ fn resolver_capabilities_payload(
         "/v1/dids/{did}/deactivate",
         "/v1/dids/{did}/recover"
     ]);
-    let anchor_endpoints = json!([
-        "/v1/anchors",
-        "/v1/anchors/{anchorId}"
-    ]);
+    let anchor_endpoints = json!(["/v1/anchors", "/v1/anchors/{anchorId}"]);
 
     let direct_mutation_endpoints_enabled =
         direct_mutations_supported && migration.legacy_write_compatibility_enabled;
@@ -633,7 +630,9 @@ fn normalize_anchor_hash_hex(value: &str) -> Result<String, ApiError> {
 
 fn to_anchor_input(request: AnchorUpsertRequest) -> Result<AnchorInput, ApiError> {
     if request.anchor_id.trim().is_empty() {
-        return Err(ApiError::BadRequest("anchorId must not be empty".to_string()));
+        return Err(ApiError::BadRequest(
+            "anchorId must not be empty".to_string(),
+        ));
     }
     if request.owner.trim().is_empty() {
         return Err(ApiError::BadRequest("owner must not be empty".to_string()));
@@ -728,7 +727,9 @@ async fn get_anchor(
     Query(query): Query<BlockQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if anchor_id.trim().is_empty() {
-        return Err(ApiError::BadRequest("anchorId must not be empty".to_string()));
+        return Err(ApiError::BadRequest(
+            "anchorId must not be empty".to_string(),
+        ));
     }
     let anchor = match &state.backend {
         ResolverBackend::Chain(engine) => engine

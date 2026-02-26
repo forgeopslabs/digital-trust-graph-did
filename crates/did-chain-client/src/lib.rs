@@ -832,16 +832,15 @@ impl DidChainClient {
                     .await
                     .map_err(|error| ChainClientError::Rpc(error.to_string()))?
             }
-            None => {
-                self.client
-                    .storage()
-                    .at_latest()
-                    .await
-                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
-                    .fetch_raw(key)
-                    .await
-                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
-            }
+            None => self
+                .client
+                .storage()
+                .at_latest()
+                .await
+                .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+                .fetch_raw(key)
+                .await
+                .map_err(|error| ChainClientError::Rpc(error.to_string()))?,
         };
 
         let Some(value) = value else {
@@ -871,16 +870,15 @@ impl DidChainClient {
                     .await
                     .map_err(|error| ChainClientError::Rpc(error.to_string()))?
             }
-            None => {
-                self.client
-                    .storage()
-                    .at_latest()
-                    .await
-                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
-                    .fetch_raw(key)
-                    .await
-                    .map_err(|error| ChainClientError::Rpc(error.to_string()))?
-            }
+            None => self
+                .client
+                .storage()
+                .at_latest()
+                .await
+                .map_err(|error| ChainClientError::Rpc(error.to_string()))?
+                .fetch_raw(key)
+                .await
+                .map_err(|error| ChainClientError::Rpc(error.to_string()))?,
         };
 
         let anchor_ids = decode_anchor_owner_index(value)?;
@@ -1641,7 +1639,10 @@ fn decode_anchor_owner_index(value: Option<Vec<u8>>) -> Result<Vec<String>, Chai
             "anchor owner index contains trailing bytes".to_string(),
         ));
     }
-    Ok(decoded.into_iter().map(|value| bytes_to_string(&value)).collect())
+    Ok(decoded
+        .into_iter()
+        .map(|value| bytes_to_string(&value))
+        .collect())
 }
 
 fn map_anchor_record(record: RawAnchorRecord) -> AnchorRecord {
@@ -1685,12 +1686,11 @@ fn decode_prefixed_hex(value: &str, field_name: &str) -> Result<Vec<u8>, ChainCl
 
 fn decode_anchor_hash_hex(value: &str) -> Result<Vec<u8>, ChainClientError> {
     let trimmed = value.trim();
-    let normalized =
-        if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
-            trimmed.to_string()
-        } else {
-            format!("0x{trimmed}")
-        };
+    let normalized = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed.to_string()
+    } else {
+        format!("0x{trimmed}")
+    };
     let bytes = decode_prefixed_hex(&normalized, "anchor content hash")?;
     if bytes.len() != 32 {
         return Err(ChainClientError::InvalidData(format!(
@@ -1992,10 +1992,7 @@ mod tests {
         assert_eq!(mapped.artifact_type, 0);
         assert_eq!(mapped.status, 2);
         assert_eq!(mapped.version, 4);
-        assert_eq!(
-            mapped.content_hash_hex,
-            format!("0x{}", "ab".repeat(32))
-        );
+        assert_eq!(mapped.content_hash_hex, format!("0x{}", "ab".repeat(32)));
 
         let index_bytes = vec![b"anchor:test:1".to_vec(), b"anchor:test:2".to_vec()].encode();
         let owner_index = decode_anchor_owner_index(Some(index_bytes)).expect("decode owner index");
@@ -2205,7 +2202,11 @@ mod tests {
             .list_anchors_by_owner(anchor.owner.as_str(), None)
             .await
             .expect("list anchors");
-        assert!(anchors.iter().any(|entry| entry.anchor_id == anchor.anchor_id));
+        assert!(
+            anchors
+                .iter()
+                .any(|entry| entry.anchor_id == anchor.anchor_id)
+        );
     }
 
     #[tokio::test]

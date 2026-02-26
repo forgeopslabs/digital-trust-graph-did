@@ -280,12 +280,77 @@ pub struct Oidc4VpDirectPostJwtResponseRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct Oidc4VpPolicyDecision {
+    pub decision: String,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    pub claim_set_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpSessionTokenSet {
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+    #[serde(alias = "session_token")]
+    pub session_token: String,
+    #[serde(alias = "refresh_token")]
+    pub refresh_token: String,
+    pub token_type: String,
+    pub expires_in: u64,
+    pub refresh_expires_in: u64,
+    pub expires_at: DateTime<Utc>,
+    pub refresh_expires_at: DateTime<Utc>,
+    pub subject_did: String,
+    pub client_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct Oidc4VpPresentationResponse {
     pub accepted: bool,
     pub mode: String,
     pub request_object_id: String,
     pub transaction_id: String,
     pub verification_result: String,
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Oidc4VpPolicyDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Oidc4VpSessionTokenSet>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpSessionRefreshRequest {
+    #[serde(alias = "refresh_token")]
+    pub refresh_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpSessionLogoutRequest {
+    #[serde(alias = "session_token")]
+    pub session_token: Option<String>,
+    #[serde(alias = "refresh_token")]
+    pub refresh_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Oidc4VpSessionLogoutResponse {
+    pub revoked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -889,6 +954,63 @@ mod tests {
         let request: Oidc4VpDirectPostJwtResponseRequest =
             serde_json::from_value(payload).expect("direct_post.jwt payload should deserialize");
         assert_eq!(request.response_jwt, "a.b.c");
+    }
+
+    #[test]
+    fn oidc4vp_session_refresh_request_accepts_oidc_snake_case_aliases() {
+        let payload = json!({
+            "refresh_token": "refresh-1"
+        });
+        let request: Oidc4VpSessionRefreshRequest =
+            serde_json::from_value(payload).expect("session refresh payload should deserialize");
+        assert_eq!(request.refresh_token, "refresh-1");
+    }
+
+    #[test]
+    fn oidc4vp_presentation_response_supports_policy_and_session_payloads() {
+        let payload = json!({
+            "accepted": true,
+            "mode": "direct_post",
+            "requestObjectId": "req-1",
+            "transactionId": "tx-1",
+            "verificationResult": "accepted",
+            "reason": null,
+            "policy": {
+                "decision": "allow",
+                "roles": ["member"],
+                "scopes": ["rp:basic"],
+                "claimSetHash": "0xabc",
+                "reason": null
+            },
+            "session": {
+                "sessionId": "session-1",
+                "sessionToken": "session-token-1",
+                "refreshToken": "refresh-token-1",
+                "tokenType": "Bearer",
+                "expiresIn": 600,
+                "refreshExpiresIn": 1800,
+                "expiresAt": "2026-02-20T00:10:00Z",
+                "refreshExpiresAt": "2026-02-20T00:30:00Z",
+                "subjectDid": "did:dtg:dev:alice",
+                "clientId": "wallet-ui"
+            }
+        });
+        let response: Oidc4VpPresentationResponse =
+            serde_json::from_value(payload).expect("presentation response should deserialize");
+        assert_eq!(
+            response
+                .policy
+                .as_ref()
+                .map(|policy| policy.decision.as_str()),
+            Some("allow")
+        );
+        assert_eq!(
+            response
+                .session
+                .as_ref()
+                .map(|session| session.session_token.as_str()),
+            Some("session-token-1")
+        );
     }
 
     #[test]

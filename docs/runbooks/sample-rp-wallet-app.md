@@ -6,9 +6,42 @@ This runbook covers `apps/sample-rp-wallet`, a local RP/wallet emulator for:
 - OIDC4VCI issuer flow (`credential-offer` -> `token` -> `credentials`)
 - Legacy DID-auth (`challenge` -> `verify` -> `token`) for migration compatibility
 
+## Quickstart (From Zero)
+
+From repository root, start the full local stack + UI:
+
+```bash
+scripts/interop/run_oidc4_ui_demo.sh start
+```
+
+Open:
+
+```text
+http://127.0.0.1:3000
+```
+
+Run the guided UI sequence:
+1. `A) User DID Login Experience` (realistic RP + wallet approve + callback + token flow)
+2. `0) Run Full Demo`
+3. `1) Stack Health`
+4. `5) Show Config`
+
+Stop when done:
+
+```bash
+scripts/interop/run_oidc4_ui_demo.sh stop
+```
+
+Inspect status/logs:
+
+```bash
+scripts/interop/run_oidc4_ui_demo.sh status
+scripts/interop/run_oidc4_ui_demo.sh logs
+```
+
 ## Prerequisites
 
-1. Start services (runtime resolver recommended for local auth loops):
+1. Start services manually (skip if using `run_oidc4_ui_demo.sh start`):
 
 ```bash
 RESOLVER_BACKEND=runtime cargo run -p resolver-service
@@ -56,12 +89,30 @@ pnpm --dir apps/sample-rp-wallet test
 
 ## UI Actions
 
-1. `Setup DID`
+1. `User DID Login Experience`
+- Starts DID-auth as a relying-party session (`/api/ux/start-login`).
+- Opens wallet approval page (`/wallet/approve`) to simulate user consent/signature.
+- Approves challenge and redirects through `/authorize` to RP callback.
+- Callback exchanges authorization code for token and renders token/session details.
+- Use this to visualize the actual browser flow users will experience.
+
+2. `Run Full Demo`
+- Runs stack health validation.
+- Ensures DID exists.
+- Executes OIDC4VP + OIDC4VCI flow.
+- Executes legacy DID-auth flow.
+- Returns aggregated validation summary for the full end-to-end path.
+
+3. `Stack Health`
+- Checks resolver, OIDC bridge, and API gateway readiness.
+- Use this before running individual actions.
+
+4. `Setup DID`
 - Resolves `did` from resolver.
 - If missing, creates DID with verification method `<did>#key-1` using local public key.
 - Expected result: `status` is `created` or `exists`.
 
-2. `OIDC4VP + OIDC4VCI`
+5. `OIDC4VP + OIDC4VCI`
 - Fetches OIDC4VP metadata (`/v1/auth/oidc4vp/metadata`).
 - Creates and validates request-object with `responseUri` binding (final mode).
 - Submits OIDC4VP `direct_post` using `application/x-www-form-urlencoded` transport (final mode).
@@ -85,13 +136,16 @@ Expected output artifacts:
 - `credentialId` (from JWT `jti`)
 - `anchorLookup.found = true` in healthy flow
 
-3. `Legacy DID-auth`
+6. `Legacy DID-auth`
 - Executes existing `/authorize` + `/challenge` + `/verify` + `/token` flow with PKCE `S256` (`code_challenge`/`code_verifier`) for strict RP compatibility.
 - Use this during migration when RP clients still rely on legacy DID-auth.
 
 OIDC4VP compatibility mode:
 - Set `OIDC4VP_MODE=compat` if you must validate legacy JSON direct-post payload behavior.
 - In compatibility mode, the app submits both `responseUri` and `redirectUri`, and uses JSON transport for `/oidc4vp/response/direct-post`.
+
+7. `Show Config`
+- Displays all resolved runtime configuration values in the UI, including gateway/resolver URLs and signing key path.
 
 ## Environment Variables
 
@@ -110,6 +164,7 @@ OIDC4VP compatibility mode:
 - `OIDC4VP_MODE` (default `final`; set to `compat` for legacy JSON direct-post compatibility checks)
 - `CREDENTIAL_CONFIGURATION_ID` (default `IdentityCredential`)
 - `SIGNING_KEY_PATH` (default `.local/keys/alice/did_ed25519_private.pem`)
+- `SAMPLE_APP_LOGIN_SESSION_TTL_MS` (default `900000`; login UX session expiry window in ms)
 
 Example override:
 
@@ -135,3 +190,6 @@ pnpm --dir apps/sample-rp-wallet start
   - Check resolver `/readyz`; in chain mode ensure finality advances and anchor signer is configured.
 - 5xx from `/v1/auth/*`
   - Verify resolver and OIDC bridge are both healthy and reachable from gateway.
+- `oidc4vp metadata failed ... status=404`
+  - Gateway is reachable but does not expose OIDC4 metadata route.
+  - Restart stack with `scripts/interop/run_oidc4_ui_demo.sh restart` or restart `api-gateway` from current source.

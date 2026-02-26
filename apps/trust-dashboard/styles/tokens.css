@@ -1,0 +1,84 @@
+/* ───────────────────────── Design Tokens ───────────────────────── */
+:root {
+  /* Palette – deep navy to electric blue */
+  --clr-bg-primary: #0a0e27;
+  --clr-bg-secondary: #111638;
+  --clr-bg-card: rgba(17, 22, 56, 0.65);
+  --clr-bg-card-hover: rgba(25, 32, 72, 0.8);
+  --clr-bg-glass: rgba(255, 255, 255, 0.04);
+  --clr-bg-glass-strong: rgba(255, 255, 255, 0.08);
+  --clr-border: rgba(255, 255, 255, 0.08);
+  --clr-border-active: rgba(59, 130, 246, 0.5);
+
+  --clr-accent: #3b82f6;
+  --clr-accent-light: #60a5fa;
+  --clr-accent-dim: rgba(59, 130, 246, 0.15);
+  --clr-violet: #7c3aed;
+  --clr-violet-dim: rgba(124, 58, 237, 0.15);
+  --clr-success: #10b981;
+  --clr-success-dim: rgba(16, 185, 129, 0.15);
+  --clr-warning: #f59e0b;
+  --clr-warning-dim: rgba(245, 158, 11, 0.15);
+  --clr-error: #ef4444;
+  --clr-error-dim: rgba(239, 68, 68, 0.15);
+
+  --clr-text: #e2e8f0;
+  --clr-text-muted: #94a3b8;
+  --clr-text-dim: #64748b;
+
+  /* Typography */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
+
+  --fs-xs: 0.6875rem;    /* 11px */
+  --fs-sm: 0.75rem;      /* 12px */
+  --fs-base: 0.875rem;   /* 14px */
+  --fs-md: 1rem;         /* 16px */
+  --fs-lg: 1.125rem;     /* 18px */
+  --fs-xl: 1.375rem;     /* 22px */
+  --fs-2xl: 1.75rem;     /* 28px */
+  --fs-3xl: 2.25rem;     /* 36px */
+
+  --fw-normal: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --fw-bold: 700;
+
+  /* Spacing – 4px scale */
+  --sp-1: 0.25rem;
+  --sp-2: 0.5rem;
+  --sp-3: 0.75rem;
+  --sp-4: 1rem;
+  --sp-5: 1.25rem;
+  --sp-6: 1.5rem;
+  --sp-8: 2rem;
+  --sp-10: 2.5rem;
+  --sp-12: 3rem;
+  --sp-16: 4rem;
+
+  /* Radius */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-xl: 24px;
+  --radius-full: 9999px;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.4);
+  --shadow-glow-blue: 0 0 20px rgba(59, 130, 246, 0.2);
+  --shadow-glow-violet: 0 0 20px rgba(124, 58, 237, 0.2);
+  --shadow-glow-success: 0 0 16px rgba(16, 185, 129, 0.2);
+
+  /* Transitions */
+  --ease-out: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --dur-fast: 150ms;
+  --dur-normal: 250ms;
+  --dur-slow: 400ms;
+
+  /* Layout */
+  --sidebar-width: 260px;
+  --header-height: 60px;
+}

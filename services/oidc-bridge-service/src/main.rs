@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     net::SocketAddr,
     path::PathBuf,
@@ -22,10 +22,11 @@ use did_api_types::{
     ChallengeRequest, ChallengeResponse, ErrorResponse, Oidc4VciCreateCredentialOfferRequest,
     Oidc4VciCredentialOfferResponse, Oidc4VciCredentialRequest, Oidc4VciCredentialResponse,
     Oidc4VciIssuedCredential, Oidc4VciTxCode, Oidc4VpDirectPostJwtResponseRequest,
-    Oidc4VpDirectPostResponseRequest, Oidc4VpPresentationResponse, Oidc4VpRequestObjectRequest,
-    Oidc4VpRequestObjectResponse, Oidc4VpValidateRequestObjectRequest,
-    Oidc4VpValidateRequestObjectResponse, OidcAuthorizationDetail, TokenRequest, TokenResponse,
-    VerifyRequest, VerifyResponse,
+    Oidc4VpDirectPostResponseRequest, Oidc4VpPolicyDecision, Oidc4VpPresentationResponse,
+    Oidc4VpRequestObjectRequest, Oidc4VpRequestObjectResponse, Oidc4VpSessionLogoutRequest,
+    Oidc4VpSessionLogoutResponse, Oidc4VpSessionRefreshRequest, Oidc4VpSessionTokenSet,
+    Oidc4VpValidateRequestObjectRequest, Oidc4VpValidateRequestObjectResponse,
+    OidcAuthorizationDetail, TokenRequest, TokenResponse, VerifyRequest, VerifyResponse,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use reqwest::Client;
@@ -98,6 +99,8 @@ struct Oidc4VpRequestObjectRecord {
     state: String,
     session_id: String,
     #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
     presentation_definition: Option<serde_json::Value>,
     #[serde(default)]
     dcql: Option<serde_json::Value>,
@@ -161,6 +164,36 @@ struct Oidc4VciDeferredIssuanceRecord {
     expires_at: chrono::DateTime<Utc>,
 }
 
+#[derive(Clone, Debug)]
+struct Oidc4VpRpSessionRecord {
+    session_id: String,
+    request_object_id: String,
+    transaction_id: String,
+    subject_did: String,
+    client_id: String,
+    policy_roles: Vec<String>,
+    policy_scopes: Vec<String>,
+    policy_claim_set_hash: String,
+    session_token: String,
+    refresh_token: String,
+    issued_at: chrono::DateTime<Utc>,
+    expires_at: chrono::DateTime<Utc>,
+    refresh_expires_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+struct Oidc4VpPolicyEvaluation {
+    decision: Oidc4VpPolicyDecision,
+    allowed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedOidc4VpContext {
+    holder_did: String,
+    verification_method_id: String,
+    vp: serde_json::Value,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct DidStateSnapshot {
@@ -183,6 +216,8 @@ struct AppRuntimeConfig {
     oidc4vp_request_object_ttl_seconds: i64,
     oidc4vp_legacy_redirect_uri_compat: bool,
     oidc4vp_legacy_transport_json_compat: bool,
+    oidc4vp_rp_session_ttl_seconds: i64,
+    oidc4vp_rp_refresh_ttl_seconds: i64,
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     oidc4vci_legacy_contract_compat: bool,
@@ -233,6 +268,18 @@ impl AppRuntimeConfig {
             oidc4vp_legacy_transport_json_compat: parse_env_bool(
                 "OIDC4VP_LEGACY_TRANSPORT_JSON_COMPAT",
                 true,
+            ),
+            oidc4vp_rp_session_ttl_seconds: parse_env_i64_in_range(
+                "OIDC4VP_RP_SESSION_TTL_SECONDS",
+                DEFAULT_OIDC4VP_RP_SESSION_TTL_SECONDS,
+                60,
+                MAX_OIDC4VP_RP_SESSION_TTL_SECONDS,
+            ),
+            oidc4vp_rp_refresh_ttl_seconds: parse_env_i64_in_range(
+                "OIDC4VP_RP_REFRESH_TTL_SECONDS",
+                DEFAULT_OIDC4VP_RP_REFRESH_TTL_SECONDS,
+                60,
+                MAX_OIDC4VP_RP_REFRESH_TTL_SECONDS,
             ),
             oidc4vci_offer_ttl_seconds: parse_env_i64_in_range(
                 "OIDC4VCI_OFFER_TTL_SECONDS",
@@ -343,6 +390,8 @@ struct AppState {
     oidc4vp_request_object_ttl_seconds: i64,
     oidc4vp_legacy_redirect_uri_compat: bool,
     oidc4vp_legacy_transport_json_compat: bool,
+    oidc4vp_rp_session_ttl_seconds: i64,
+    oidc4vp_rp_refresh_ttl_seconds: i64,
     oidc4vci_offer_ttl_seconds: i64,
     oidc4vci_c_nonce_ttl_seconds: i64,
     oidc4vci_legacy_contract_compat: bool,
@@ -352,6 +401,7 @@ struct AppState {
     last_auth_state_cleanup_at: Arc<RwLock<chrono::DateTime<Utc>>>,
     oidc4vp_request_objects: Arc<RwLock<HashMap<String, Oidc4VpRequestObjectRecord>>>,
     oidc4vp_seen_submissions: Arc<RwLock<HashSet<String>>>,
+    oidc4vp_rp_sessions: Arc<RwLock<HashMap<String, Oidc4VpRpSessionRecord>>>,
     oidc4vci_offers: Arc<RwLock<HashMap<String, Oidc4VciCredentialOfferRecord>>>,
     oidc4vci_nonce_store: Arc<RwLock<HashMap<String, Oidc4VciNonceRecord>>>,
     oidc4vci_deferred_issuance_store: Arc<RwLock<HashMap<String, Oidc4VciDeferredIssuanceRecord>>>,
@@ -1448,6 +1498,8 @@ impl AppState {
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 oidc4vp_legacy_redirect_uri_compat: true,
                 oidc4vp_legacy_transport_json_compat: true,
+                oidc4vp_rp_session_ttl_seconds: DEFAULT_OIDC4VP_RP_SESSION_TTL_SECONDS,
+                oidc4vp_rp_refresh_ttl_seconds: DEFAULT_OIDC4VP_RP_REFRESH_TTL_SECONDS,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
@@ -1501,6 +1553,8 @@ impl AppState {
             oidc4vp_request_object_ttl_seconds: config.oidc4vp_request_object_ttl_seconds,
             oidc4vp_legacy_redirect_uri_compat: config.oidc4vp_legacy_redirect_uri_compat,
             oidc4vp_legacy_transport_json_compat: config.oidc4vp_legacy_transport_json_compat,
+            oidc4vp_rp_session_ttl_seconds: config.oidc4vp_rp_session_ttl_seconds,
+            oidc4vp_rp_refresh_ttl_seconds: config.oidc4vp_rp_refresh_ttl_seconds,
             oidc4vci_offer_ttl_seconds: config.oidc4vci_offer_ttl_seconds,
             oidc4vci_c_nonce_ttl_seconds: config.oidc4vci_c_nonce_ttl_seconds,
             oidc4vci_legacy_contract_compat: config.oidc4vci_legacy_contract_compat,
@@ -1511,6 +1565,7 @@ impl AppState {
             last_auth_state_cleanup_at: Arc::new(RwLock::new(Utc::now())),
             oidc4vp_request_objects: Arc::new(RwLock::new(HashMap::new())),
             oidc4vp_seen_submissions: Arc::new(RwLock::new(HashSet::new())),
+            oidc4vp_rp_sessions: Arc::new(RwLock::new(HashMap::new())),
             oidc4vci_offers: Arc::new(RwLock::new(HashMap::new())),
             oidc4vci_nonce_store: Arc::new(RwLock::new(HashMap::new())),
             oidc4vci_deferred_issuance_store: Arc::new(RwLock::new(HashMap::new())),
@@ -1557,6 +1612,19 @@ impl AppState {
                 event = "oidc4vp_request_object_cleanup",
                 removed_request_objects = removed_oidc4vp,
                 "removed expired oidc4vp request-object records"
+            );
+        }
+        let removed_oidc4vp_sessions = {
+            let mut sessions = self.oidc4vp_rp_sessions.write().await;
+            let before = sessions.len();
+            sessions.retain(|_, item| item.refresh_expires_at > now);
+            before.saturating_sub(sessions.len())
+        };
+        if removed_oidc4vp_sessions > 0 {
+            info!(
+                event = "oidc4vp_session_cleanup",
+                removed_sessions = removed_oidc4vp_sessions,
+                "removed expired oidc4vp rp sessions"
             );
         }
         let removed_oidc4vci_offers = {
@@ -1807,6 +1875,8 @@ impl RateLimiter {
             scope,
             "oidc4vp_direct_post_response"
                 | "oidc4vp_direct_post_jwt_response"
+                | "oidc4vp_session_refresh"
+                | "oidc4vp_session_logout"
                 | "oidc4vci_credential_issue"
                 | "oidc4vci_deferred_credential_issue"
                 | "oidc4vci_nonce_issue"
@@ -1924,6 +1994,8 @@ const PKCE_CODE_MAX_LENGTH: usize = 128;
 const DEFAULT_CHALLENGE_TTL_SECONDS: i64 = 300;
 const DEFAULT_AUTH_CODE_TTL_SECONDS: i64 = 120;
 const DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS: i64 = 300;
+const DEFAULT_OIDC4VP_RP_SESSION_TTL_SECONDS: i64 = 900;
+const DEFAULT_OIDC4VP_RP_REFRESH_TTL_SECONDS: i64 = 3_600;
 const DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS: i64 = 300;
 const DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS: i64 = 120;
 const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
@@ -1937,6 +2009,8 @@ const DEFAULT_REDIS_OPERATION_RETRIES: usize = 2;
 const MAX_CHALLENGE_TTL_SECONDS: i64 = 900;
 const MAX_AUTH_CODE_TTL_SECONDS: i64 = 600;
 const MAX_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS: i64 = 900;
+const MAX_OIDC4VP_RP_SESSION_TTL_SECONDS: i64 = 86_400;
+const MAX_OIDC4VP_RP_REFRESH_TTL_SECONDS: i64 = 604_800;
 const MAX_OIDC4VCI_OFFER_TTL_SECONDS: i64 = 900;
 const MAX_OIDC4VCI_C_NONCE_TTL_SECONDS: i64 = 900;
 const MAX_ACCESS_TOKEN_TTL_SECONDS: i64 = 3600;
@@ -1993,6 +2067,8 @@ async fn main() {
         oidc4vp_request_object_ttl_seconds = config.oidc4vp_request_object_ttl_seconds,
         oidc4vp_legacy_redirect_uri_compat = config.oidc4vp_legacy_redirect_uri_compat,
         oidc4vp_legacy_transport_json_compat = config.oidc4vp_legacy_transport_json_compat,
+        oidc4vp_rp_session_ttl_seconds = config.oidc4vp_rp_session_ttl_seconds,
+        oidc4vp_rp_refresh_ttl_seconds = config.oidc4vp_rp_refresh_ttl_seconds,
         oidc4vci_offer_ttl_seconds = config.oidc4vci_offer_ttl_seconds,
         oidc4vci_c_nonce_ttl_seconds = config.oidc4vci_c_nonce_ttl_seconds,
         oidc4vci_legacy_contract_compat = config.oidc4vci_legacy_contract_compat,
@@ -2056,6 +2132,8 @@ fn build_app(state: AppState) -> Router {
             "/oidc4vp/response/direct-post.jwt",
             post(handle_oidc4vp_direct_post_jwt_response),
         )
+        .route("/oidc4vp/session/refresh", post(refresh_oidc4vp_session))
+        .route("/oidc4vp/session/logout", post(logout_oidc4vp_session))
         .route(
             "/oidc4vci/credential-offers",
             post(create_oidc4vci_credential_offer),
@@ -2112,6 +2190,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
     state.maybe_cleanup_expired_auth_state().await?;
     let (challenge_count, auth_code_count) = state.auth_state_backend.counts().await?;
     let oidc4vp_request_object_count = state.oidc4vp_request_objects.read().await.len();
+    let oidc4vp_session_count = state.oidc4vp_rp_sessions.read().await.len();
     let oidc4vci_offer_count = state.oidc4vci_offers.read().await.len();
     let oidc4vci_nonce_count = state.oidc4vci_nonce_store.read().await.len();
     let oidc4vci_deferred_count = state.oidc4vci_deferred_issuance_store.read().await.len();
@@ -2131,6 +2210,7 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "challengeStoreSize": challenge_count,
         "authCodeStoreSize": auth_code_count,
         "oidc4vpRequestObjectStoreSize": oidc4vp_request_object_count,
+        "oidc4vpSessionStoreSize": oidc4vp_session_count,
         "oidc4vciCredentialOfferStoreSize": oidc4vci_offer_count,
         "oidc4vciNonceStoreSize": oidc4vci_nonce_count,
         "oidc4vciDeferredStoreSize": oidc4vci_deferred_count,
@@ -2145,6 +2225,8 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         "oidc4vpRequestObjectTtlSeconds": state.oidc4vp_request_object_ttl_seconds,
         "oidc4vpLegacyRedirectUriCompat": state.oidc4vp_legacy_redirect_uri_compat,
         "oidc4vpLegacyTransportJsonCompat": state.oidc4vp_legacy_transport_json_compat,
+        "oidc4vpRpSessionTtlSeconds": state.oidc4vp_rp_session_ttl_seconds,
+        "oidc4vpRpRefreshTtlSeconds": state.oidc4vp_rp_refresh_ttl_seconds,
         "oidc4vciOfferTtlSeconds": state.oidc4vci_offer_ttl_seconds,
         "oidc4vciCNonceTtlSeconds": state.oidc4vci_c_nonce_ttl_seconds,
         "oidc4vciLegacyContractCompat": state.oidc4vci_legacy_contract_compat,
@@ -2266,6 +2348,8 @@ async fn oidc4vp_configuration(State(state): State<AppState>) -> Json<serde_json
         "request_object_validation_endpoint": format!("{}/oidc4vp/request-object/validate", state.issuer),
         "direct_post_endpoint": format!("{}/oidc4vp/response/direct-post", state.issuer),
         "direct_post_jwt_endpoint": format!("{}/oidc4vp/response/direct-post.jwt", state.issuer),
+        "session_refresh_endpoint": format!("{}/oidc4vp/session/refresh", state.issuer),
+        "session_logout_endpoint": format!("{}/oidc4vp/session/logout", state.issuer),
         "jwks_uri": format!("{}/jwks.json", state.issuer),
         "response_types_supported": ["vp_token"],
         "response_modes_supported": ["direct_post", "direct_post.jwt"],
@@ -2776,12 +2860,12 @@ fn resolve_oidc4vci_request_items(
         return Ok(configuration_ids
             .into_iter()
             .zip(identifiers)
-            .map(
-                |(credential_configuration_id, credential_identifier)| Oidc4VciCredentialBatchItem {
+            .map(|(credential_configuration_id, credential_identifier)| {
+                Oidc4VciCredentialBatchItem {
                     credential_configuration_id,
                     credential_identifier: Some(credential_identifier),
-                },
-            )
+                }
+            })
             .collect());
     }
 
@@ -3074,11 +3158,15 @@ fn resolve_oidc4vci_issuance_plan(
     }
 
     if request_item_count == 1 {
-        return Ok((0..proof_count).map(|proof_index| (0, proof_index)).collect());
+        return Ok((0..proof_count)
+            .map(|proof_index| (0, proof_index))
+            .collect());
     }
 
     if proof_count == 1 {
-        return Ok((0..request_item_count).map(|item_index| (item_index, 0)).collect());
+        return Ok((0..request_item_count)
+            .map(|item_index| (item_index, 0))
+            .collect());
     }
 
     if request_item_count == proof_count {
@@ -3107,7 +3195,8 @@ async fn issue_oidc4vci_credentials_for_request_items(
         proof_verification_method_ids,
     } = input;
 
-    let plan = resolve_oidc4vci_issuance_plan(request_items.len(), proof_verification_method_ids.len())?;
+    let plan =
+        resolve_oidc4vci_issuance_plan(request_items.len(), proof_verification_method_ids.len())?;
     if contract_mode == Oidc4VciContractMode::Legacy && plan.len() != 1 {
         return Err(ApiError::BadRequest(
             "legacy vc+sd-jwt format does not support multi-proof or batch issuance".to_string(),
@@ -3119,9 +3208,11 @@ async fn issue_oidc4vci_credentials_for_request_items(
         let request_item = request_items.get(item_index).ok_or_else(|| {
             ApiError::Internal("issue plan item index was out of bounds".to_string())
         })?;
-        let proof_verification_method_id = proof_verification_method_ids.get(proof_index).ok_or_else(|| {
-            ApiError::Internal("issue plan proof index was out of bounds".to_string())
-        })?;
+        let proof_verification_method_id = proof_verification_method_ids
+            .get(proof_index)
+            .ok_or_else(|| {
+                ApiError::Internal("issue plan proof index was out of bounds".to_string())
+            })?;
         let now = Utc::now();
         let credential_id = format!("vc:{}", Uuid::new_v4());
         let credential_jwt = sign_jwt(
@@ -3246,8 +3337,9 @@ fn validate_oidc4vci_deferred_acceptance_token(
     headers: &HeaderMap,
 ) -> Result<Oidc4VciDeferredAcceptanceClaims, ApiError> {
     let acceptance_token = extract_bearer_access_token(headers)?;
-    let claims_value = decode_and_verify_jwt(state, &acceptance_token)
-        .map_err(|_| ApiError::BadRequest("acceptance_token signature verification failed".to_string()))?;
+    let claims_value = decode_and_verify_jwt(state, &acceptance_token).map_err(|_| {
+        ApiError::BadRequest("acceptance_token signature verification failed".to_string())
+    })?;
     let claims: Oidc4VciDeferredAcceptanceClaims = serde_json::from_value(claims_value)
         .map_err(|_| ApiError::BadRequest("acceptance_token claims are invalid".to_string()))?;
     if claims.token_use != "deferred_acceptance" {
@@ -3437,11 +3529,11 @@ async fn issue_oidc4vci_credential_internal(
             item.credential_identifier.as_deref(),
         )?;
         let expected_scope = format!("credential:{}", item.credential_configuration_id);
-        if !access_token_claims
-            .scope
-            .as_deref()
-            .is_some_and(|scope| scope.split_whitespace().any(|scope_item| scope_item == expected_scope))
-        {
+        if !access_token_claims.scope.as_deref().is_some_and(|scope| {
+            scope
+                .split_whitespace()
+                .any(|scope_item| scope_item == expected_scope)
+        }) {
             return Err(ApiError::BadRequest(
                 "access_token scope does not allow requested credential configuration".to_string(),
             ));
@@ -3886,8 +3978,7 @@ async fn issue_oidc4vci_deferred_credential_internal(
         && deferred_record.issuance_session_id != expected_session_id
     {
         return Err(ApiError::BadRequest(
-            "deferred transaction binding does not match access_token issuance session"
-                .to_string(),
+            "deferred transaction binding does not match access_token issuance session".to_string(),
         ));
     }
 
@@ -3896,9 +3987,7 @@ async fn issue_oidc4vci_deferred_credential_internal(
         .write()
         .await
         .remove(&transaction_id)
-        .ok_or_else(|| {
-            ApiError::Conflict("deferred transaction already consumed".to_string())
-        })?;
+        .ok_or_else(|| ApiError::Conflict("deferred transaction already consumed".to_string()))?;
 
     let issuance_result = issue_oidc4vci_credentials_for_request_items(
         state,
@@ -4430,13 +4519,19 @@ async fn decode_and_verify_oidc4vp_direct_post_jwt(
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(parts[0])
-        .map_err(|_| ApiError::BadRequest("direct_post.jwt header is invalid base64url".to_string()))?;
+        .map_err(|_| {
+            ApiError::BadRequest("direct_post.jwt header is invalid base64url".to_string())
+        })?;
     let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(parts[1])
-        .map_err(|_| ApiError::BadRequest("direct_post.jwt payload is invalid base64url".to_string()))?;
+        .map_err(|_| {
+            ApiError::BadRequest("direct_post.jwt payload is invalid base64url".to_string())
+        })?;
     let signature_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(parts[2])
-        .map_err(|_| ApiError::BadRequest("direct_post.jwt signature is invalid base64url".to_string()))?;
+        .map_err(|_| {
+            ApiError::BadRequest("direct_post.jwt signature is invalid base64url".to_string())
+        })?;
 
     let header: JwtDecodedHeader = serde_json::from_slice(&header_bytes)
         .map_err(|_| ApiError::BadRequest("direct_post.jwt header is invalid JSON".to_string()))?;
@@ -4559,6 +4654,7 @@ async fn create_oidc4vp_request_object(
         nonce: request.nonce.clone(),
         state: request.state.clone(),
         session_id: request.session_id.clone(),
+        scope: request.scope.clone(),
         presentation_definition: request.presentation_definition.clone(),
         dcql: request.dcql.clone(),
         expires_at,
@@ -4672,6 +4768,7 @@ async fn validate_oidc4vp_request_object(
         || record.state != request.state
         || record.session_id != request.session_id
         || record.transaction_id != claims.transaction_id
+        || record.scope != claims.scope
         || record.presentation_definition != claims.presentation_definition
         || record.dcql != claims.dcql
     {
@@ -5023,7 +5120,7 @@ async fn verify_oidc4vp_vp_token(
     vp_token: &str,
     expected_nonce: &str,
     expected_audience: &str,
-) -> Result<(String, String), ApiError> {
+) -> Result<VerifiedOidc4VpContext, ApiError> {
     ensure_non_empty("vp_token", vp_token)?;
     ensure_non_empty("expected_nonce", expected_nonce)?;
     ensure_non_empty("expected_audience", expected_audience)?;
@@ -5134,7 +5231,204 @@ async fn verify_oidc4vp_vp_token(
         .verify(signing_input.as_bytes(), &signature)
         .map_err(|_| ApiError::BadRequest("vp_token signature verification failed".to_string()))?;
 
-    Ok((claims.iss, header.kid))
+    Ok(VerifiedOidc4VpContext {
+        holder_did: claims.iss,
+        verification_method_id: header.kid,
+        vp: claims.vp,
+    })
+}
+
+fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut normalized = BTreeMap::new();
+            for (key, nested_value) in map {
+                normalized.insert(key.clone(), canonicalize_json(nested_value));
+            }
+            serde_json::Value::Object(normalized.into_iter().collect())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
+        }
+        _ => value.clone(),
+    }
+}
+
+fn split_scope_items(scope: Option<&str>) -> Vec<String> {
+    let mut items = BTreeSet::new();
+    if let Some(scope) = scope {
+        for item in scope.split_whitespace() {
+            let normalized = item.trim().to_ascii_lowercase();
+            if !normalized.is_empty() {
+                items.insert(normalized);
+            }
+        }
+    }
+    items.into_iter().collect()
+}
+
+fn extend_string_claims(
+    target: &mut BTreeSet<String>,
+    value: Option<&serde_json::Value>,
+    normalize: fn(&str) -> String,
+) {
+    let Some(value) = value else {
+        return;
+    };
+    match value {
+        serde_json::Value::String(item) => {
+            let normalized = normalize(item);
+            if !normalized.is_empty() {
+                target.insert(normalized);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(item) = item.as_str() {
+                    let normalized = normalize(item);
+                    if !normalized.is_empty() {
+                        target.insert(normalized);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_claim_roles(vp: &serde_json::Value) -> Vec<String> {
+    let mut roles = BTreeSet::new();
+    let normalize = |value: &str| value.trim().to_ascii_lowercase();
+
+    if let Some(credential_subject) = vp.get("credentialSubject") {
+        extend_string_claims(&mut roles, credential_subject.get("role"), normalize);
+        extend_string_claims(&mut roles, credential_subject.get("roles"), normalize);
+    }
+    extend_string_claims(&mut roles, vp.get("role"), normalize);
+    extend_string_claims(&mut roles, vp.get("roles"), normalize);
+
+    if let Some(verifiable_credentials) = vp
+        .get("verifiableCredential")
+        .and_then(serde_json::Value::as_array)
+    {
+        for credential in verifiable_credentials {
+            if let Some(credential_subject) = credential.get("credentialSubject") {
+                extend_string_claims(&mut roles, credential_subject.get("role"), normalize);
+                extend_string_claims(&mut roles, credential_subject.get("roles"), normalize);
+            }
+        }
+    }
+
+    roles.into_iter().collect()
+}
+
+fn allowed_rp_scopes_for_roles(roles: &[String]) -> BTreeSet<String> {
+    let mut scopes = BTreeSet::new();
+    for role in roles {
+        match role.as_str() {
+            "member" => {
+                scopes.insert("rp:basic".to_string());
+            }
+            "admin" => {
+                scopes.insert("rp:basic".to_string());
+                scopes.insert("rp:admin".to_string());
+            }
+            "auditor" => {
+                scopes.insert("rp:basic".to_string());
+                scopes.insert("rp:audit".to_string());
+            }
+            _ => {}
+        }
+    }
+    scopes
+}
+
+fn evaluate_oidc4vp_policy(
+    verified_context: &VerifiedOidc4VpContext,
+    requested_scope: Option<&str>,
+) -> Oidc4VpPolicyEvaluation {
+    let roles = extract_claim_roles(&verified_context.vp);
+    let requested_scopes = split_scope_items(requested_scope);
+    let requested_scope_set: BTreeSet<String> = requested_scopes.into_iter().collect();
+    let requested_rp_scopes: BTreeSet<String> = requested_scope_set
+        .iter()
+        .filter(|scope| scope.starts_with("rp:"))
+        .cloned()
+        .collect();
+    let mut granted_scopes: BTreeSet<String> = requested_scope_set
+        .iter()
+        .filter(|scope| !scope.starts_with("rp:"))
+        .cloned()
+        .collect();
+    let allowed_rp_scopes = allowed_rp_scopes_for_roles(&roles);
+    let denied_rp_scopes: Vec<String> = requested_rp_scopes
+        .difference(&allowed_rp_scopes)
+        .cloned()
+        .collect();
+
+    for scope in requested_rp_scopes.intersection(&allowed_rp_scopes) {
+        granted_scopes.insert(scope.clone());
+    }
+
+    let canonical_claims = canonicalize_json(&json!({
+        "holderDid": verified_context.holder_did.clone(),
+        "verificationMethodId": verified_context.verification_method_id.clone(),
+        "requestedScope": requested_scope_set.iter().cloned().collect::<Vec<_>>(),
+        "roles": roles.clone(),
+        "vp": verified_context.vp.clone()
+    }));
+    let serialized = serde_json::to_vec(&canonical_claims).unwrap_or_default();
+    let claim_set_hash = sha256_hex_chunks(&[serialized.as_slice()]);
+    let denied_reason = if denied_rp_scopes.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "requested rp scopes are not authorized by verified claims: {}",
+            denied_rp_scopes.join(", ")
+        ))
+    };
+    let allowed = denied_reason.is_none();
+    let decision = Oidc4VpPolicyDecision {
+        decision: if allowed {
+            "allow".to_string()
+        } else {
+            "deny".to_string()
+        },
+        roles,
+        scopes: granted_scopes.into_iter().collect(),
+        claim_set_hash,
+        reason: denied_reason.clone(),
+    };
+
+    Oidc4VpPolicyEvaluation { decision, allowed }
+}
+
+fn build_oidc4vp_session_token_set(
+    session_record: &Oidc4VpRpSessionRecord,
+    now: chrono::DateTime<Utc>,
+) -> Oidc4VpSessionTokenSet {
+    let expires_in = session_record
+        .expires_at
+        .signed_duration_since(now)
+        .num_seconds()
+        .max(0) as u64;
+    let refresh_expires_in = session_record
+        .refresh_expires_at
+        .signed_duration_since(now)
+        .num_seconds()
+        .max(0) as u64;
+    Oidc4VpSessionTokenSet {
+        session_id: session_record.session_id.clone(),
+        session_token: session_record.session_token.clone(),
+        refresh_token: session_record.refresh_token.clone(),
+        token_type: "Bearer".to_string(),
+        expires_in,
+        refresh_expires_in,
+        expires_at: session_record.expires_at,
+        refresh_expires_at: session_record.refresh_expires_at,
+        subject_did: session_record.subject_did.clone(),
+        client_id: session_record.client_id.clone(),
+    }
 }
 
 fn validate_presentation_submission_semantics(
@@ -5243,17 +5537,28 @@ async fn process_oidc4vp_submission(
         binding.presentation_submission,
     )?;
     let expected_audience = record.client_id.clone();
+    let requested_scope = record.scope.clone();
     drop(records);
 
-    let (holder_did, verification_method_id) =
+    let verified_context =
         verify_oidc4vp_vp_token(state, binding.vp_token, binding.nonce, &expected_audience).await?;
+    let policy_evaluation = evaluate_oidc4vp_policy(&verified_context, requested_scope.as_deref());
+    if !policy_evaluation.allowed {
+        return Err(ApiError::BadRequest(
+            policy_evaluation
+                .decision
+                .reason
+                .clone()
+                .unwrap_or_else(|| "presentation claims are not authorized".to_string()),
+        ));
+    }
     info!(
         event = "oidc4vp_vp_token_verification",
         result = "accepted",
         request_object_id = %binding.request_object_id,
         transaction_id = %binding.transaction_id,
-        holder_did = %holder_did,
-        verification_method_id = %verification_method_id,
+        holder_did = %verified_context.holder_did,
+        verification_method_id = %verified_context.verification_method_id,
         audience = %expected_audience,
         "oidc4vp vp_token cryptographic verification succeeded"
     );
@@ -5331,6 +5636,44 @@ async fn process_oidc4vp_submission(
     }
     record.used = true;
 
+    let issued_at = Utc::now();
+    let refresh_ttl_seconds = state
+        .oidc4vp_rp_refresh_ttl_seconds
+        .max(state.oidc4vp_rp_session_ttl_seconds);
+    let session_record = Oidc4VpRpSessionRecord {
+        session_id: binding.session_id.to_string(),
+        request_object_id: binding.request_object_id.to_string(),
+        transaction_id: binding.transaction_id.to_string(),
+        subject_did: verified_context.holder_did.clone(),
+        client_id: binding.client_id.to_string(),
+        policy_roles: policy_evaluation.decision.roles.clone(),
+        policy_scopes: policy_evaluation.decision.scopes.clone(),
+        policy_claim_set_hash: policy_evaluation.decision.claim_set_hash.clone(),
+        session_token: format!("st_{}", Uuid::new_v4().simple()),
+        refresh_token: format!("rt_{}", Uuid::new_v4().simple()),
+        issued_at,
+        expires_at: issued_at + Duration::seconds(state.oidc4vp_rp_session_ttl_seconds),
+        refresh_expires_at: issued_at + Duration::seconds(refresh_ttl_seconds),
+    };
+    state
+        .oidc4vp_rp_sessions
+        .write()
+        .await
+        .insert(session_record.session_id.clone(), session_record.clone());
+    info!(
+        event = "oidc4vp_session_issue",
+        session_id = %session_record.session_id,
+        request_object_id = %session_record.request_object_id,
+        transaction_id = %session_record.transaction_id,
+        client_id = %session_record.client_id,
+        holder_did = %session_record.subject_did,
+        policy_claim_set_hash = %session_record.policy_claim_set_hash,
+        policy_roles = ?session_record.policy_roles,
+        policy_scopes = ?session_record.policy_scopes,
+        "issued oidc4vp rp session tokens"
+    );
+    let session_tokens = build_oidc4vp_session_token_set(&session_record, issued_at);
+
     Ok(Oidc4VpPresentationResponse {
         accepted: true,
         mode: mode.to_string(),
@@ -5338,6 +5681,8 @@ async fn process_oidc4vp_submission(
         transaction_id: binding.transaction_id.to_string(),
         verification_result: "accepted".to_string(),
         reason: None,
+        policy: Some(policy_evaluation.decision),
+        session: Some(session_tokens),
     })
 }
 
@@ -5475,22 +5820,21 @@ async fn handle_oidc4vp_direct_post_jwt_response(
     };
     ensure_non_empty("response_jwt", &response_jwt)?;
 
-    let claims_value =
-        decode_and_verify_oidc4vp_direct_post_jwt(&state, &response_jwt)
-            .await
-            .inspect_err(|error| {
-        warn!(
-            event = "oidc4vp_submission",
-            result = "rejected",
-            mode = "direct_post.jwt",
-            request_object_id = "unknown",
-            transaction_id = "unknown",
-            client_id = "unknown",
-            session_id = "unknown",
-            reason = %api_error_message(error),
-            "oidc4vp direct_post.jwt rejected before claims decode"
-        );
-    })?;
+    let claims_value = decode_and_verify_oidc4vp_direct_post_jwt(&state, &response_jwt)
+        .await
+        .inspect_err(|error| {
+            warn!(
+                event = "oidc4vp_submission",
+                result = "rejected",
+                mode = "direct_post.jwt",
+                request_object_id = "unknown",
+                transaction_id = "unknown",
+                client_id = "unknown",
+                session_id = "unknown",
+                reason = %api_error_message(error),
+                "oidc4vp direct_post.jwt rejected before claims decode"
+            );
+        })?;
     let claims: Oidc4VpDirectPostJwtClaims =
         serde_json::from_value(claims_value).map_err(|_| {
             let error = ApiError::BadRequest("direct_post.jwt claims are invalid".to_string());
@@ -5643,6 +5987,124 @@ async fn handle_oidc4vp_direct_post_jwt_response(
             Err(error)
         }
     }
+}
+
+async fn refresh_oidc4vp_session(
+    State(state): State<AppState>,
+    Json(request): Json<Oidc4VpSessionRefreshRequest>,
+) -> Result<Json<Oidc4VpSessionTokenSet>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+    ensure_non_empty("refresh_token", &request.refresh_token)?;
+
+    let now = Utc::now();
+    let mut sessions = state.oidc4vp_rp_sessions.write().await;
+    let Some(session_id) = sessions
+        .iter()
+        .find(|(_, session)| session.refresh_token == request.refresh_token)
+        .map(|(session_id, _)| session_id.clone())
+    else {
+        return Err(ApiError::BadRequest(
+            "refresh_token is invalid or revoked".to_string(),
+        ));
+    };
+    let Some(session) = sessions.get_mut(&session_id) else {
+        return Err(ApiError::BadRequest(
+            "refresh_token is invalid or revoked".to_string(),
+        ));
+    };
+    if session.refresh_expires_at <= now {
+        sessions.remove(&session_id);
+        return Err(ApiError::BadRequest(
+            "refresh_token has expired".to_string(),
+        ));
+    }
+
+    let refresh_ttl_seconds = state
+        .oidc4vp_rp_refresh_ttl_seconds
+        .max(state.oidc4vp_rp_session_ttl_seconds);
+    session.session_token = format!("st_{}", Uuid::new_v4().simple());
+    session.refresh_token = format!("rt_{}", Uuid::new_v4().simple());
+    session.issued_at = now;
+    session.expires_at = now + Duration::seconds(state.oidc4vp_rp_session_ttl_seconds);
+    session.refresh_expires_at = now + Duration::seconds(refresh_ttl_seconds);
+    info!(
+        event = "oidc4vp_session_refresh",
+        session_id = %session.session_id,
+        request_object_id = %session.request_object_id,
+        transaction_id = %session.transaction_id,
+        client_id = %session.client_id,
+        holder_did = %session.subject_did,
+        policy_claim_set_hash = %session.policy_claim_set_hash,
+        policy_roles = ?session.policy_roles,
+        policy_scopes = ?session.policy_scopes,
+        "refreshed oidc4vp rp session tokens"
+    );
+
+    Ok(Json(build_oidc4vp_session_token_set(session, now)))
+}
+
+async fn logout_oidc4vp_session(
+    State(state): State<AppState>,
+    Json(request): Json<Oidc4VpSessionLogoutRequest>,
+) -> Result<Json<Oidc4VpSessionLogoutResponse>, ApiError> {
+    state.maybe_cleanup_expired_auth_state().await?;
+    if request.session_token.is_none() && request.refresh_token.is_none() {
+        return Err(ApiError::BadRequest(
+            "session_token or refresh_token must be provided".to_string(),
+        ));
+    }
+
+    let mut sessions = state.oidc4vp_rp_sessions.write().await;
+    let session_id_from_session_token = request.session_token.as_deref().and_then(|token| {
+        sessions
+            .iter()
+            .find(|(_, session)| session.session_token == token)
+            .map(|(session_id, _)| session_id.clone())
+    });
+    let session_id_from_refresh_token = request.refresh_token.as_deref().and_then(|token| {
+        sessions
+            .iter()
+            .find(|(_, session)| session.refresh_token == token)
+            .map(|(session_id, _)| session_id.clone())
+    });
+
+    let target_session_id = match (session_id_from_session_token, session_id_from_refresh_token) {
+        (Some(left), Some(right)) if left != right => {
+            return Err(ApiError::BadRequest(
+                "session_token and refresh_token do not reference the same session".to_string(),
+            ));
+        }
+        (Some(session_id), _) | (_, Some(session_id)) => session_id,
+        (None, None) => {
+            return Ok(Json(Oidc4VpSessionLogoutResponse {
+                revoked: false,
+                session_id: None,
+                revoked_at: None,
+                reason: Some("session not found".to_string()),
+            }));
+        }
+    };
+
+    if let Some(session) = sessions.remove(&target_session_id) {
+        info!(
+            event = "oidc4vp_session_logout",
+            session_id = %session.session_id,
+            request_object_id = %session.request_object_id,
+            transaction_id = %session.transaction_id,
+            client_id = %session.client_id,
+            holder_did = %session.subject_did,
+            policy_claim_set_hash = %session.policy_claim_set_hash,
+            policy_roles = ?session.policy_roles,
+            policy_scopes = ?session.policy_scopes,
+            "revoked oidc4vp rp session"
+        );
+    }
+    Ok(Json(Oidc4VpSessionLogoutResponse {
+        revoked: true,
+        session_id: Some(target_session_id),
+        revoked_at: Some(Utc::now()),
+        reason: None,
+    }))
 }
 
 async fn create_challenge(
@@ -7397,6 +7859,8 @@ fn rate_limit_scope(method: &axum::http::Method, path: &str) -> Option<&'static 
         ("POST", "/oidc4vp/request-object/validate") => Some("oidc4vp_request_object_validate"),
         ("POST", "/oidc4vp/response/direct-post") => Some("oidc4vp_direct_post_response"),
         ("POST", "/oidc4vp/response/direct-post.jwt") => Some("oidc4vp_direct_post_jwt_response"),
+        ("POST", "/oidc4vp/session/refresh") => Some("oidc4vp_session_refresh"),
+        ("POST", "/oidc4vp/session/logout") => Some("oidc4vp_session_logout"),
         ("POST", "/oidc4vci/credential-offers") => Some("oidc4vci_credential_offer_create"),
         ("GET", "/oidc4vci/nonce") | ("POST", "/oidc4vci/nonce") => Some("oidc4vci_nonce_issue"),
         ("POST", "/oidc4vci/credentials") => Some("oidc4vci_credential_issue"),
@@ -7693,7 +8157,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_challenge_accepts_authorization_details_locations_for_known_authorization_server()
-    {
+     {
         let did = "did:dtg:dev:locations-ok";
         let verification_method_id = format!("{did}#key-1");
         let resolver_signing_key = SigningKey::from_bytes(&[11u8; 32]);
@@ -8967,6 +9431,11 @@ mod tests {
             limiter.max_requests_for_scope("oidc4vp_direct_post_jwt_response"),
             60
         );
+        assert_eq!(
+            limiter.max_requests_for_scope("oidc4vp_session_refresh"),
+            60
+        );
+        assert_eq!(limiter.max_requests_for_scope("oidc4vp_session_logout"), 60);
         assert_eq!(limiter.max_requests_for_scope("did_challenge"), 120);
     }
 
@@ -9233,6 +9702,8 @@ mod tests {
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 oidc4vp_legacy_redirect_uri_compat: true,
                 oidc4vp_legacy_transport_json_compat: true,
+                oidc4vp_rp_session_ttl_seconds: DEFAULT_OIDC4VP_RP_SESSION_TTL_SECONDS,
+                oidc4vp_rp_refresh_ttl_seconds: DEFAULT_OIDC4VP_RP_REFRESH_TTL_SECONDS,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
@@ -9392,7 +9863,10 @@ mod tests {
             metadata["authorization_encryption_enc_values_supported"],
             json!([])
         );
-        assert_eq!(metadata["direct_post_jwt_encryption_supported"], json!(false));
+        assert_eq!(
+            metadata["direct_post_jwt_encryption_supported"],
+            json!(false)
+        );
         assert_eq!(
             metadata["token_endpoint_auth_methods_supported"],
             json!(["none"])
@@ -9456,7 +9930,10 @@ mod tests {
             oidc4vci_metadata["deferred_credential_endpoint"],
             json!("https://issuer.wallet.example/oidc4vci/deferred-credentials")
         );
-        assert_eq!(oidc4vci_metadata["deferred_credential_profile"], json!("strict"));
+        assert_eq!(
+            oidc4vci_metadata["deferred_credential_profile"],
+            json!("strict")
+        );
         assert_eq!(
             oidc4vci_metadata["deferred_credential_http_methods_supported"],
             json!(["POST"])
@@ -9473,8 +9950,14 @@ mod tests {
             oidc4vci_metadata["code_challenge_methods_supported"],
             json!([PKCE_CODE_CHALLENGE_METHOD_S256])
         );
-        assert_eq!(oidc4vci_metadata["batch_credential_issuance_supported"], json!(true));
-        assert_eq!(oidc4vci_metadata["deferred_credential_supported"], json!(true));
+        assert_eq!(
+            oidc4vci_metadata["batch_credential_issuance_supported"],
+            json!(true)
+        );
+        assert_eq!(
+            oidc4vci_metadata["deferred_credential_supported"],
+            json!(true)
+        );
         assert_eq!(oidc4vci_metadata["multi_proof_supported"], json!(true));
         assert_eq!(
             oidc4vci_metadata["authorization_details_types_supported"],
@@ -10330,6 +10813,180 @@ mod tests {
                 );
             }
             _ => panic!("expected conflict for replayed direct_post"),
+        }
+
+        resolver_handle.abort();
+    }
+
+    #[test]
+    fn oidc4vp_policy_mapping_is_deterministic_and_denies_unmapped_rp_scopes() {
+        let context = VerifiedOidc4VpContext {
+            holder_did: "did:dtg:dev:policy-user".to_string(),
+            verification_method_id: "did:dtg:dev:policy-user#key-1".to_string(),
+            vp: json!({
+                "holder": "did:dtg:dev:policy-user",
+                "credentialSubject": {
+                    "roles": ["member"]
+                }
+            }),
+        };
+
+        let first = evaluate_oidc4vp_policy(&context, Some("openid rp:basic"));
+        let second = evaluate_oidc4vp_policy(&context, Some("openid rp:basic"));
+        assert!(first.allowed);
+        assert!(second.allowed);
+        assert_eq!(first.decision, second.decision);
+        assert_eq!(first.decision.decision, "allow");
+        assert!(
+            first
+                .decision
+                .scopes
+                .iter()
+                .any(|scope| scope == "rp:basic")
+        );
+
+        let denied = evaluate_oidc4vp_policy(&context, Some("openid rp:admin"));
+        assert!(!denied.allowed);
+        assert_eq!(denied.decision.decision, "deny");
+        assert!(
+            denied
+                .decision
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("rp:admin"))
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc4vp_session_tokens_refresh_and_logout_follow_lifecycle() {
+        let did = "did:dtg:dev:oidc4vp-session-lifecycle";
+        let (
+            state,
+            create_request,
+            created,
+            verification_method_id,
+            resolver_signing_key,
+            resolver_handle,
+        ) = setup_oidc4vp_direct_post_fixture(
+            did,
+            [88u8; 32],
+            "nonce-session",
+            "state-session",
+            "session-session",
+        )
+        .await;
+        {
+            let mut records = state.oidc4vp_request_objects.write().await;
+            let record = records
+                .get_mut(&created.request_object_id)
+                .expect("request object record should exist");
+            record.scope = Some("openid rp:basic".to_string());
+        }
+
+        let vp_token = sign_compact_jwt_with_did_key(
+            &resolver_signing_key,
+            &verification_method_id,
+            "vp+jwt",
+            json!({
+                "iss": did,
+                "sub": did,
+                "aud": create_request.client_id,
+                "nonce": create_request.nonce,
+                "iat": Utc::now().timestamp(),
+                "exp": (Utc::now() + Duration::seconds(120)).timestamp(),
+                "vp": {
+                    "@context": ["https://www.w3.org/2018/credentials/v1"],
+                    "type": ["VerifiablePresentation"],
+                    "holder": did,
+                    "credentialSubject": {
+                        "roles": ["member"]
+                    },
+                    "verifiableCredential": []
+                }
+            }),
+        );
+        let accepted = handle_oidc4vp_direct_post_response(
+            State(state.clone()),
+            json_headers(),
+            Bytes::from(
+                serde_json::to_vec(&Oidc4VpDirectPostResponseRequest {
+                    request_object_id: created.request_object_id.clone(),
+                    client_id: create_request.client_id.clone(),
+                    response_uri: create_request.response_uri.clone(),
+                    redirect_uri: create_request.redirect_uri.clone(),
+                    nonce: create_request.nonce.clone(),
+                    state: create_request.state.clone(),
+                    session_id: create_request.session_id.clone(),
+                    transaction_id: created.transaction_id.clone(),
+                    vp_token,
+                    presentation_submission: json!({
+                        "id": "submission-session-lifecycle",
+                        "descriptor_map": [{
+                            "id": "input-1",
+                            "path": "$.vp_token",
+                            "format": "jwt_vp_json"
+                        }]
+                    }),
+                })
+                .expect("serialize direct_post lifecycle request"),
+            ),
+        )
+        .await
+        .expect("direct_post lifecycle should succeed")
+        .0;
+
+        let policy = accepted.policy.expect("policy decision should be returned");
+        assert_eq!(policy.decision, "allow");
+        assert!(policy.scopes.iter().any(|scope| scope == "rp:basic"));
+
+        let initial_session = accepted
+            .session
+            .expect("session token set should be returned");
+        let refreshed = refresh_oidc4vp_session(
+            State(state.clone()),
+            Json(Oidc4VpSessionRefreshRequest {
+                refresh_token: initial_session.refresh_token.clone(),
+            }),
+        )
+        .await
+        .expect("session refresh should succeed")
+        .0;
+        assert_eq!(refreshed.session_id, initial_session.session_id);
+        assert_ne!(refreshed.session_token, initial_session.session_token);
+        assert_ne!(refreshed.refresh_token, initial_session.refresh_token);
+
+        let logout = logout_oidc4vp_session(
+            State(state.clone()),
+            Json(Oidc4VpSessionLogoutRequest {
+                session_token: Some(refreshed.session_token.clone()),
+                refresh_token: None,
+            }),
+        )
+        .await
+        .expect("session logout should succeed")
+        .0;
+        assert!(logout.revoked);
+        assert_eq!(
+            logout.session_id.as_deref(),
+            Some(refreshed.session_id.as_str())
+        );
+
+        let refresh_after_logout = refresh_oidc4vp_session(
+            State(state),
+            Json(Oidc4VpSessionRefreshRequest {
+                refresh_token: refreshed.refresh_token,
+            }),
+        )
+        .await
+        .expect_err("refresh after logout must fail");
+        match refresh_after_logout {
+            ApiError::BadRequest(message) => {
+                assert!(
+                    message.contains("invalid or revoked") || message.contains("expired"),
+                    "{message}"
+                );
+            }
+            _ => panic!("expected bad request after logout"),
         }
 
         resolver_handle.abort();
@@ -12214,7 +12871,9 @@ mod tests {
                 "unsupported_credential_type",
             ),
             (
-                ApiError::BadRequest("deferred transaction not found or already consumed".to_string()),
+                ApiError::BadRequest(
+                    "deferred transaction not found or already consumed".to_string(),
+                ),
                 StatusCode::CONFLICT,
                 "invalid_grant",
             ),
@@ -12785,7 +13444,10 @@ mod tests {
         .expect_err("malformed batch shapes must be rejected");
         match malformed_batch_error {
             ApiError::BadRequest(message) => {
-                assert!(message.contains("credential_identifiers count"), "{message}");
+                assert!(
+                    message.contains("credential_identifiers count"),
+                    "{message}"
+                );
             }
             _ => panic!("expected bad request for malformed batch request"),
         }
@@ -12920,7 +13582,10 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(invalid_nonce_endpoint_response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid_nonce_endpoint_response.status(),
+            StatusCode::BAD_REQUEST
+        );
         let invalid_nonce_endpoint_body =
             to_bytes(invalid_nonce_endpoint_response.into_body(), usize::MAX)
                 .await
@@ -12928,7 +13593,10 @@ mod tests {
         let invalid_nonce_endpoint_payload: serde_json::Value =
             serde_json::from_slice(invalid_nonce_endpoint_body.as_ref())
                 .expect("invalid nonce endpoint payload");
-        assert_eq!(invalid_nonce_endpoint_payload["error"], json!("invalid_proof"));
+        assert_eq!(
+            invalid_nonce_endpoint_payload["error"],
+            json!("invalid_proof")
+        );
 
         let missing_grant_error = issue_oidc4vci_credential(
             State(state.clone()),
@@ -12987,7 +13655,10 @@ mod tests {
         let missing_grant_endpoint_payload: serde_json::Value =
             serde_json::from_slice(missing_grant_endpoint_body.as_ref())
                 .expect("missing grant endpoint payload");
-        assert_eq!(missing_grant_endpoint_payload["error"], json!("invalid_token"));
+        assert_eq!(
+            missing_grant_endpoint_payload["error"],
+            json!("invalid_token")
+        );
 
         let unsupported_config_endpoint_response = issue_oidc4vci_credential_endpoint(
             State(state.clone()),
@@ -13008,13 +13679,14 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(unsupported_config_endpoint_response.status(), StatusCode::BAD_REQUEST);
-        let unsupported_config_body = to_bytes(
-            unsupported_config_endpoint_response.into_body(),
-            usize::MAX,
-        )
-        .await
-        .expect("unsupported credential endpoint body");
+        assert_eq!(
+            unsupported_config_endpoint_response.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let unsupported_config_body =
+            to_bytes(unsupported_config_endpoint_response.into_body(), usize::MAX)
+                .await
+                .expect("unsupported credential endpoint body");
         let unsupported_config_payload: serde_json::Value =
             serde_json::from_slice(unsupported_config_body.as_ref())
                 .expect("unsupported credential endpoint payload");
@@ -13386,7 +14058,10 @@ mod tests {
         );
         state.oidc4vci_deferred_legacy_compat = true;
         let metadata = oidc4vci_configuration(State(state.clone())).await.0;
-        assert_eq!(metadata["deferred_credential_profile"], json!("legacy_compat"));
+        assert_eq!(
+            metadata["deferred_credential_profile"],
+            json!("legacy_compat")
+        );
         assert_eq!(
             metadata["deferred_credential_http_methods_supported"],
             json!(["GET", "POST"])
@@ -13526,6 +14201,8 @@ mod tests {
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 oidc4vp_legacy_redirect_uri_compat: true,
                 oidc4vp_legacy_transport_json_compat: true,
+                oidc4vp_rp_session_ttl_seconds: DEFAULT_OIDC4VP_RP_SESSION_TTL_SECONDS,
+                oidc4vp_rp_refresh_ttl_seconds: DEFAULT_OIDC4VP_RP_REFRESH_TTL_SECONDS,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,
@@ -13582,6 +14259,8 @@ mod tests {
                 oidc4vp_request_object_ttl_seconds: DEFAULT_OIDC4VP_REQUEST_OBJECT_TTL_SECONDS,
                 oidc4vp_legacy_redirect_uri_compat: true,
                 oidc4vp_legacy_transport_json_compat: true,
+                oidc4vp_rp_session_ttl_seconds: DEFAULT_OIDC4VP_RP_SESSION_TTL_SECONDS,
+                oidc4vp_rp_refresh_ttl_seconds: DEFAULT_OIDC4VP_RP_REFRESH_TTL_SECONDS,
                 oidc4vci_offer_ttl_seconds: DEFAULT_OIDC4VCI_OFFER_TTL_SECONDS,
                 oidc4vci_c_nonce_ttl_seconds: DEFAULT_OIDC4VCI_C_NONCE_TTL_SECONDS,
                 oidc4vci_legacy_contract_compat: true,

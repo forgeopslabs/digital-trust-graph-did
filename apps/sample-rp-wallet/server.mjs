@@ -7,10 +7,12 @@ import {
   extractCredentialId,
   signEd25519CompactJwt
 } from "./lib/oidc4-helpers.mjs";
+import { createLoginSessionStore } from "./lib/login-session-store.mjs";
 
 const sampleAppHost = process.env.SAMPLE_APP_HOST ?? "127.0.0.1";
 const parsedSampleAppPort = Number.parseInt(process.env.SAMPLE_APP_PORT ?? "3000", 10);
 const sampleAppPort = Number.isFinite(parsedSampleAppPort) ? parsedSampleAppPort : 3000;
+const sampleAppBaseUrl = `http://${sampleAppHost}:${sampleAppPort}`;
 const sampleDid = process.env.DID ?? "did:dtg:dev:alice";
 const oidc4vpMode = (() => {
   const rawMode = (process.env.OIDC4VP_MODE ?? "final").toLowerCase();
@@ -35,8 +37,16 @@ const config = {
   oidc4vpMode,
   credentialConfigurationId: process.env.CREDENTIAL_CONFIGURATION_ID ?? "IdentityCredential",
   oidc4vciProofAudOverride: (process.env.OIDC4VCI_PROOF_AUD_OVERRIDE ?? "").trim(),
-  signingKeyPath: process.env.SIGNING_KEY_PATH ?? ".local/keys/alice/did_ed25519_private.pem"
+  signingKeyPath: process.env.SIGNING_KEY_PATH ?? ".local/keys/alice/did_ed25519_private.pem",
+  loginSessionTtlMs: (() => {
+    const parsed = Number.parseInt(process.env.SAMPLE_APP_LOGIN_SESSION_TTL_MS ?? "900000", 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 900000;
+  })()
 };
+
+const loginSessionStore = createLoginSessionStore({
+  ttlMs: config.loginSessionTtlMs
+});
 
 function jsonResponse(response, statusCode, payload) {
   const body = JSON.stringify(payload);
@@ -344,6 +354,264 @@ async function runDidLoginFlow() {
   };
 }
 
+function sanitizeLoginSession(session) {
+  if (!session) {
+    return null;
+  }
+  const { codeVerifier, ...visibleSession } = session;
+  return visibleSession;
+}
+
+function resolveAbsoluteUrl(location) {
+  if (typeof location !== "string" || location.trim().length === 0) {
+    return null;
+  }
+  try {
+    return new URL(location, sampleAppBaseUrl).toString();
+  } catch (error) {
+    return null;
+  }
+}
+
+async function startDidLoginExperience() {
+  const didSetup = await ensureDidExists();
+  const state = randomUUID();
+  const nonce = randomUUID();
+  const codeVerifier = createPkceVerifier();
+  const codeChallenge = derivePkceS256Challenge(codeVerifier);
+
+  const authorizeFields = {
+    clientId: config.clientId,
+    redirectUri: config.redirectUri,
+    scope: config.scope,
+    state,
+    nonce,
+    domain: config.domain,
+    did: config.did,
+    codeChallenge,
+    codeChallengeMethod: "S256"
+  };
+
+  const bootstrapResult = await requestJson(authorizeUrl(authorizeFields));
+  if (!bootstrapResult.ok) {
+    throw new Error(errorDetails("authorize bootstrap", bootstrapResult));
+  }
+
+  const challengeResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/challenge`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      did: config.did,
+      clientId: config.clientId,
+      domain: config.domain,
+      audience: config.clientId,
+      redirectUri: config.redirectUri,
+      scope: config.scope,
+      state,
+      nonce,
+      codeChallenge,
+      codeChallengeMethod: "S256"
+    })
+  });
+  if (!challengeResult.ok) {
+    throw new Error(errorDetails("request challenge", challengeResult));
+  }
+
+  const session = loginSessionStore.create({
+    did: config.did,
+    verificationMethodId: config.verificationMethodId,
+    clientId: config.clientId,
+    domain: config.domain,
+    redirectUri: config.redirectUri,
+    scope: config.scope,
+    state,
+    nonce,
+    codeVerifier,
+    codeChallenge,
+    status: "challenge_ready",
+    bootstrap: bootstrapResult.body,
+    challenge: challengeResult.body
+  });
+
+  const walletApprovalUrl = `${sampleAppBaseUrl}/wallet/approve?sessionId=${encodeURIComponent(session.id)}`;
+  return {
+    ok: true,
+    didSetup,
+    session: sanitizeLoginSession(session),
+    walletApprovalUrl
+  };
+}
+
+async function approveDidLoginExperience(sessionId) {
+  const session = loginSessionStore.getById(sessionId);
+  if (!session) {
+    throw new Error(`login session not found or expired: ${sessionId}`);
+  }
+  if (session.status === "completed" && typeof session.token === "object") {
+    return {
+      ok: true,
+      reused: true,
+      session: sanitizeLoginSession(session),
+      redirectTo: session.authorizeRedirect?.location ?? null
+    };
+  }
+
+  const challengeMessage = typeof session.challenge?.message === "string"
+    ? session.challenge.message
+    : "";
+  const challengeId = session.challenge?.challengeId;
+  if (challengeMessage.length === 0 || challengeId == null) {
+    throw new Error(`login session missing challenge payload: ${session.id}`);
+  }
+
+  const privateKeyPem = await readPrivateKeyPem();
+  const signatureBase64 = signChallengeMessageBase64(challengeMessage, privateKeyPem);
+  const verifyResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      challengeId,
+      did: session.did,
+      signatureBase64,
+      verificationMethodId: session.verificationMethodId
+    })
+  });
+  if (!verifyResult.ok) {
+    throw new Error(errorDetails("verify challenge", verifyResult));
+  }
+
+  const authorizationCode = verifyResult.body.authorizationCode;
+  if (!verifyResult.body.valid || authorizationCode == null) {
+    throw new Error(`verification rejected: body=${JSON.stringify(verifyResult.body)}`);
+  }
+
+  const authorizeRedirectResponse = await fetch(
+    authorizeUrl({
+      clientId: session.clientId,
+      redirectUri: session.redirectUri,
+      scope: session.scope,
+      state: session.state,
+      nonce: session.nonce,
+      domain: session.domain,
+      did: session.did,
+      codeChallenge: session.codeChallenge,
+      codeChallengeMethod: "S256",
+      code: authorizationCode
+    }),
+    {
+      method: "GET",
+      redirect: "manual"
+    }
+  );
+  const redirectLocation = resolveAbsoluteUrl(authorizeRedirectResponse.headers.get("location"));
+  if (!redirectLocation) {
+    throw new Error(
+      `authorize redirect did not provide callback location (status=${authorizeRedirectResponse.status})`
+    );
+  }
+
+  const updatedSession = loginSessionStore.update(session.id, {
+    status: "verified",
+    verify: verifyResult.body,
+    signatureBase64,
+    authorizationCode,
+    authorizeRedirect: {
+      status: authorizeRedirectResponse.status,
+      location: redirectLocation
+    }
+  });
+
+  return {
+    ok: true,
+    session: sanitizeLoginSession(updatedSession),
+    redirectTo: redirectLocation
+  };
+}
+
+async function finalizeDidLoginCallback(requestUrl) {
+  const oauthError = requestUrl.searchParams.get("error");
+  if (typeof oauthError === "string" && oauthError.trim().length > 0) {
+    return {
+      ok: false,
+      error: oauthError,
+      errorDescription: requestUrl.searchParams.get("error_description")
+    };
+  }
+
+  const state = requestUrl.searchParams.get("state") ?? "";
+  const code = requestUrl.searchParams.get("code") ?? "";
+  if (state.trim().length === 0 || code.trim().length === 0) {
+    return {
+      ok: false,
+      error: "invalid_callback",
+      errorDescription: "callback is missing code/state query parameters"
+    };
+  }
+
+  const session = loginSessionStore.getByState(state);
+  if (!session) {
+    return {
+      ok: false,
+      error: "unknown_state",
+      errorDescription: "no login session found for callback state"
+    };
+  }
+
+  if (session.status === "completed" && typeof session.token === "object") {
+    return {
+      ok: true,
+      reused: true,
+      session: sanitizeLoginSession(session),
+      token: session.token
+    };
+  }
+
+  const tokenResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      grantType: "authorization_code",
+      code,
+      clientId: session.clientId,
+      redirectUri: session.redirectUri,
+      codeVerifier: session.codeVerifier
+    })
+  });
+  if (!tokenResult.ok) {
+    const updatedSession = loginSessionStore.update(session.id, {
+      status: "failed",
+      callback: {
+        state,
+        code,
+        receivedAt: new Date().toISOString()
+      },
+      callbackError: errorDetails("exchange token", tokenResult)
+    });
+    return {
+      ok: false,
+      error: "token_exchange_failed",
+      errorDescription: updatedSession?.callbackError ?? "token exchange failed",
+      session: sanitizeLoginSession(updatedSession)
+    };
+  }
+
+  const updatedSession = loginSessionStore.update(session.id, {
+    status: "completed",
+    callback: {
+      state,
+      code,
+      receivedAt: new Date().toISOString()
+    },
+    token: tokenResult.body
+  });
+
+  return {
+    ok: true,
+    session: sanitizeLoginSession(updatedSession),
+    token: tokenResult.body
+  };
+}
+
 function buildOidc4VciProofJwt(privateKeyPem, cNonce, audience) {
   const now = Math.floor(Date.now() / 1000);
   return signEd25519CompactJwt({
@@ -392,15 +660,20 @@ function resolveOidc4VciProofAudience(oidc4vciMetadata) {
 }
 
 async function runOidc4Flow() {
+  const didSetup = await ensureDidExists();
   const privateKeyPem = await readPrivateKeyPem();
   const nonce = randomUUID();
   const state = randomUUID();
   const sessionId = randomUUID();
   const useCompatibilityMode = config.oidc4vpMode === "compat";
 
-  const oidc4vpMetadataResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/oidc4vp/metadata`);
+  const oidc4vpMetadataUrl = `${config.gatewayBaseUrl}/v1/auth/oidc4vp/metadata`;
+  const oidc4vpMetadataResult = await requestJson(oidc4vpMetadataUrl);
   if (!oidc4vpMetadataResult.ok) {
-    throw new Error(errorDetails("oidc4vp metadata", oidc4vpMetadataResult));
+    throw new Error(
+      `oidc4vp metadata failed at ${oidc4vpMetadataUrl}: ` +
+      `status=${oidc4vpMetadataResult.status}, body=${JSON.stringify(oidc4vpMetadataResult.body)}`
+    );
   }
 
   const requestObjectPayload = {
@@ -464,6 +737,8 @@ async function runOidc4Flow() {
   }
 
   const vpToken = createDemoVpToken({
+    privateKeyPem,
+    kid: config.verificationMethodId,
     did: config.did,
     aud: config.clientId,
     nonce,
@@ -517,9 +792,13 @@ async function runOidc4Flow() {
     throw new Error(errorDetails("oidc4vp direct-post", directPostResult));
   }
 
-  const oidc4vciMetadataResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/oidc4vci/metadata`);
+  const oidc4vciMetadataUrl = `${config.gatewayBaseUrl}/v1/auth/oidc4vci/metadata`;
+  const oidc4vciMetadataResult = await requestJson(oidc4vciMetadataUrl);
   if (!oidc4vciMetadataResult.ok) {
-    throw new Error(errorDetails("oidc4vci metadata", oidc4vciMetadataResult));
+    throw new Error(
+      `oidc4vci metadata failed at ${oidc4vciMetadataUrl}: ` +
+      `status=${oidc4vciMetadataResult.status}, body=${JSON.stringify(oidc4vciMetadataResult.body)}`
+    );
   }
   const proofAudienceConfig = resolveOidc4VciProofAudience(oidc4vciMetadataResult.body);
 
@@ -548,16 +827,28 @@ async function runOidc4Flow() {
     throw new Error(errorDetails("oidc4vci credential-offer get", credentialOfferDocumentResult));
   }
 
+  const preAuthorizedGrantType = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
   const tokenForm = new URLSearchParams({
-    grant_type: "urn:ietf:params:oauth:grant-type:pre-authorized_code",
+    grant_type: preAuthorizedGrantType,
     "pre-authorized_code": offer.preAuthorizedCode,
     client_id: config.clientId
   });
-  const tokenResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/token`, {
+  let tokenResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: tokenForm.toString()
   });
+  if (tokenResult.status === 415) {
+    tokenResult = await requestJson(`${config.gatewayBaseUrl}/v1/auth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        grantType: preAuthorizedGrantType,
+        preAuthorizedCode: offer.preAuthorizedCode,
+        clientId: config.clientId
+      })
+    });
+  }
   if (!tokenResult.ok) {
     throw new Error(errorDetails("oidc4vci token exchange", tokenResult));
   }
@@ -632,6 +923,7 @@ async function runOidc4Flow() {
   );
 
   return {
+    didSetup,
     did: config.did,
     verificationMethodId: config.verificationMethodId,
     oidc4vpMode: config.oidc4vpMode,
@@ -656,6 +948,57 @@ async function runOidc4Flow() {
       directPostAccepted: directPostResult.body?.accepted === true,
       credentialIssued: typeof credentialJwt === "string",
       anchorFound: anchorResult.ok
+    }
+  };
+}
+
+async function checkStackHealth() {
+  const checks = {
+    resolver: await requestJson(`${config.resolverBaseUrl}/readyz`),
+    oidc: await requestJson(`${config.oidcIssuer}/readyz`),
+    gateway: await requestJson(`${config.gatewayBaseUrl}/readyz`),
+    gatewayOidc4VpMetadata: await requestJson(`${config.gatewayBaseUrl}/v1/auth/oidc4vp/metadata`),
+    gatewayOidc4VciMetadata: await requestJson(`${config.gatewayBaseUrl}/v1/auth/oidc4vci/metadata`)
+  };
+
+  const summary = Object.fromEntries(
+    Object.entries(checks).map(([name, result]) => [
+      name,
+      {
+        ok: result.ok,
+        status: result.status
+      }
+    ])
+  );
+
+  return {
+    ok: Object.values(summary).every((entry) => entry.ok),
+    timestamp: new Date().toISOString(),
+    summary,
+    details: checks
+  };
+}
+
+async function runFullDemoFlow() {
+  const stackHealth = await checkStackHealth();
+  if (!stackHealth.ok) {
+    throw new Error(`stack health check failed: ${JSON.stringify(stackHealth.summary)}`);
+  }
+
+  const didSetup = await ensureDidExists();
+  const oidc4Flow = await runOidc4Flow();
+  const legacyFlow = await runDidLoginFlow();
+
+  return {
+    stackHealth: stackHealth.summary,
+    didSetup,
+    oidc4Flow,
+    legacyFlow,
+    validationSummary: {
+      didReady: didSetup.status === "created" || didSetup.status === "exists",
+      oidc4FlowCompleted: oidc4Flow.validationSummary?.directPostAccepted === true,
+      legacyTokenIssued: typeof legacyFlow?.token?.accessToken === "string",
+      credentialAnchored: oidc4Flow.validationSummary?.anchorFound === true
     }
   };
 }
@@ -772,14 +1115,17 @@ function indexHtml() {
   <main class="shell">
     <header class="header">
       <h1 class="title">Sample Relying Party + Wallet Emulator</h1>
-      <p class="subtitle">Runs OIDC4VP + OIDC4VCI flow artifacts, plus legacy DID-auth, against your Digital Trust Graph services.</p>
+      <p class="subtitle">Complete local demo from zero: stack health, DID bootstrap, OIDC4VP + OIDC4VCI issuance, and legacy DID-auth migration flow.</p>
     </header>
     <section class="body">
       <div class="actions">
-        <button id="setup">1) Setup DID</button>
-        <button id="oidc4">2) OIDC4VP + OIDC4VCI</button>
-        <button id="legacy">3) Legacy DID-auth</button>
-        <button id="config">4) Show Config</button>
+        <button id="experience">A) User DID Login Experience</button>
+        <button id="full">0) Run Full Demo</button>
+        <button id="health">1) Stack Health</button>
+        <button id="setup">2) Setup DID</button>
+        <button id="oidc4">3) OIDC4VP + OIDC4VCI</button>
+        <button id="legacy">4) Legacy DID-auth</button>
+        <button id="config">5) Show Config</button>
       </div>
       <div class="status" id="status"></div>
       <pre id="output">Ready.</pre>
@@ -809,6 +1155,43 @@ function indexHtml() {
       }
       return payload;
     }
+
+    document.getElementById("full").addEventListener("click", async () => {
+      setStatus("Running full demo flow from scratch...");
+      try {
+        const payload = await call("/api/full-demo", { method: "POST" });
+        setStatus("Full demo flow completed.");
+        setOutput(payload);
+      } catch (error) {
+        setStatus("Full demo flow failed.", true);
+        setOutput(String(error));
+      }
+    });
+
+    document.getElementById("experience").addEventListener("click", async () => {
+      setStatus("Preparing DID login session and wallet approval...");
+      try {
+        const payload = await call("/api/ux/start-login", { method: "POST" });
+        setOutput(payload);
+        setStatus("Redirecting to wallet approval screen...");
+        window.location.href = payload.walletApprovalUrl;
+      } catch (error) {
+        setStatus("Could not start user DID login experience.", true);
+        setOutput(String(error));
+      }
+    });
+
+    document.getElementById("health").addEventListener("click", async () => {
+      setStatus("Checking service readiness...");
+      try {
+        const payload = await call("/api/stack-health");
+        setStatus(payload.ok ? "All required services are healthy." : "Some services are unhealthy.", !payload.ok);
+        setOutput(payload);
+      } catch (error) {
+        setStatus("Stack health check failed.", true);
+        setOutput(String(error));
+      }
+    });
 
     document.getElementById("setup").addEventListener("click", async () => {
       setStatus("Setting up DID...");
@@ -857,43 +1240,196 @@ function indexHtml() {
         setOutput(String(error));
       }
     });
+
+    window.addEventListener("load", async () => {
+      try {
+        const payload = await call("/api/stack-health");
+        if (payload.ok) {
+          setStatus("Ready. Stack is healthy.");
+        } else {
+          setStatus("Ready. Stack has unhealthy dependencies.", true);
+        }
+      } catch (error) {
+        setStatus("Ready. Stack health could not be verified.", true);
+      }
+    });
   </script>
 </body>
 </html>`;
 }
 
-function callbackHtml(url) {
-  const code = url.searchParams.get("code");
-  const state = url.searchParams.get("state");
+function walletApproveHtml(session) {
+  const visibleSession = sanitizeLoginSession(session);
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Sample Callback</title>
+  <title>Wallet Approval</title>
   <style>
     body {
       font-family: "Avenir Next", "Segoe UI", sans-serif;
       margin: 2rem;
-      color: #10223f;
-      background: #f4f8ff;
+      color: #0f2642;
+      background:
+        radial-gradient(62rem 28rem at 10% -10%, #91f6e5 0%, transparent 60%),
+        radial-gradient(62rem 28rem at 95% 10%, #b8d7ff 0%, transparent 62%),
+        #f0f6ff;
     }
     .card {
-      max-width: 760px;
-      border: 1px solid #c8d8ef;
+      max-width: 860px;
+      border: 1px solid #9dbde1;
       background: white;
       border-radius: 14px;
       padding: 1rem 1.2rem;
+    }
+    h1 { margin-top: 0; }
+    pre {
+      border: 1px solid #c7d9ed;
+      background: #f8fbff;
+      border-radius: 10px;
+      padding: 0.8rem;
+      overflow: auto;
+      margin: 0.75rem 0 1rem;
+      min-height: 180px;
+    }
+    .actions {
+      display: flex;
+      gap: 0.65rem;
+      flex-wrap: wrap;
+    }
+    button, a.button {
+      border: 1px solid #1f6fc5;
+      background: linear-gradient(120deg, #2d87f0, #3aa6df);
+      color: white;
+      border-radius: 10px;
+      padding: 0.55rem 0.9rem;
+      font-size: 0.95rem;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    #status {
+      margin-top: 0.8rem;
+      color: #37557a;
+      min-height: 1.3rem;
     }
     code { word-break: break-all; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>Callback Received</h1>
+    <h1>Wallet Approval (Simulated)</h1>
+    <p>This page represents the wallet consent/signature step in a DID-based login flow.</p>
+    <p><strong>DID:</strong> <code>${visibleSession?.did ?? "(unknown)"}</code></p>
+    <pre id="details">${JSON.stringify(visibleSession, null, 2)}</pre>
+    <div class="actions">
+      <button id="approve">Approve With DID Key</button>
+      <a class="button" href="/">Back To RP UI</a>
+    </div>
+    <div id="status">Ready to approve this login request.</div>
+  </div>
+  <script>
+    const statusEl = document.getElementById("status");
+    const detailsEl = document.getElementById("details");
+
+    function setStatus(text, isError = false) {
+      statusEl.textContent = text;
+      statusEl.style.color = isError ? "#b72f2f" : "#37557a";
+    }
+
+    document.getElementById("approve").addEventListener("click", async () => {
+      setStatus("Signing challenge with DID private key and redirecting to RP callback...");
+      try {
+        const response = await fetch("/api/ux/approve-login?sessionId=${encodeURIComponent(visibleSession?.id ?? "")}", {
+          method: "POST"
+        });
+        const payload = await response.json();
+        detailsEl.textContent = JSON.stringify(payload, null, 2);
+        if (!response.ok) {
+          throw new Error(\`status=\${response.status}, payload=\${JSON.stringify(payload)}\`);
+        }
+        setStatus("Approval complete. Redirecting...");
+        window.location.href = payload.redirectTo;
+      } catch (error) {
+        setStatus(String(error), true);
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function callbackHtml(url, callbackResult) {
+  const code = url.searchParams.get("code");
+  const state = url.searchParams.get("state");
+  const tokenBlock = callbackResult?.ok
+    ? JSON.stringify(
+        {
+          token: callbackResult.token,
+          session: callbackResult.session
+        },
+        null,
+        2
+      )
+    : JSON.stringify(callbackResult, null, 2);
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DID Login Callback</title>
+  <style>
+    body {
+      font-family: "Avenir Next", "Segoe UI", sans-serif;
+      margin: 2rem;
+      color: #0f2642;
+      background:
+        radial-gradient(62rem 28rem at 10% -10%, #91f6e5 0%, transparent 60%),
+        radial-gradient(62rem 28rem at 95% 10%, #b8d7ff 0%, transparent 62%),
+        #f0f6ff;
+    }
+    .card {
+      max-width: 860px;
+      border: 1px solid #9dbde1;
+      background: white;
+      border-radius: 14px;
+      padding: 1rem 1.2rem;
+    }
+    h1 { margin-top: 0; }
+    pre {
+      border: 1px solid #c7d9ed;
+      background: #f8fbff;
+      border-radius: 10px;
+      padding: 0.8rem;
+      overflow: auto;
+      margin: 0.75rem 0 1rem;
+      min-height: 220px;
+    }
+    .ok { color: #2a8a4b; }
+    .err { color: #b72f2f; }
+    a.button {
+      border: 1px solid #1f6fc5;
+      background: linear-gradient(120deg, #2d87f0, #3aa6df);
+      color: white;
+      border-radius: 10px;
+      padding: 0.55rem 0.9rem;
+      font-size: 0.95rem;
+      text-decoration: none;
+      display: inline-block;
+    }
+    code { word-break: break-all; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>DID Login Callback</h1>
+    <p class="${callbackResult?.ok ? "ok" : "err"}">
+      ${callbackResult?.ok ? "Login complete. Token issued for DID session." : "Login callback failed."}
+    </p>
     <p><strong>code:</strong> <code>${code ?? "(missing)"}</code></p>
     <p><strong>state:</strong> <code>${state ?? "(missing)"}</code></p>
-    <p>You can return to the sample app tab.</p>
+    <pre>${tokenBlock}</pre>
+    <a class="button" href="/">Back To RP UI</a>
   </div>
 </body>
 </html>`;
@@ -909,7 +1445,19 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (request.method === "GET" && requestUrl.pathname === "/callback") {
-      htmlResponse(response, 200, callbackHtml(requestUrl));
+      const callbackResult = await finalizeDidLoginCallback(requestUrl);
+      htmlResponse(response, 200, callbackHtml(requestUrl, callbackResult));
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/wallet/approve") {
+      const sessionId = requestUrl.searchParams.get("sessionId") ?? "";
+      const session = loginSessionStore.getById(sessionId);
+      if (!session) {
+        textResponse(response, 404, `login session not found or expired: ${sessionId}`);
+        return;
+      }
+      htmlResponse(response, 200, walletApproveHtml(session));
       return;
     }
 
@@ -929,7 +1477,42 @@ const server = http.createServer(async (request, response) => {
         oidc4vpMode: config.oidc4vpMode,
         credentialConfigurationId: config.credentialConfigurationId,
         oidc4vciProofAudOverride: config.oidc4vciProofAudOverride,
-        signingKeyPath: config.signingKeyPath
+        signingKeyPath: config.signingKeyPath,
+        loginSessionTtlMs: config.loginSessionTtlMs
+      });
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/stack-health") {
+      const result = await checkStackHealth();
+      jsonResponse(response, 200, result);
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/ux/session") {
+      const sessionId = requestUrl.searchParams.get("sessionId") ?? "";
+      const session = loginSessionStore.getById(sessionId);
+      if (!session) {
+        jsonResponse(response, 404, {
+          code: "404",
+          message: `login session not found or expired: ${sessionId}`
+        });
+        return;
+      }
+      jsonResponse(response, 200, {
+        ok: true,
+        session: sanitizeLoginSession(session)
+      });
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/full-demo") {
+      const result = await runFullDemoFlow();
+      jsonResponse(response, 200, {
+        ok: true,
+        mode: "full_demo",
+        timestamp: new Date().toISOString(),
+        ...result
       });
       return;
     }
@@ -951,6 +1534,27 @@ const server = http.createServer(async (request, response) => {
         mode: "oidc4vp_oidc4vci",
         timestamp: new Date().toISOString(),
         ...result
+      });
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/ux/start-login") {
+      const result = await startDidLoginExperience();
+      jsonResponse(response, 200, {
+        ...result,
+        timestamp: new Date().toISOString(),
+        mode: "did_login_user_experience"
+      });
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/ux/approve-login") {
+      const sessionId = requestUrl.searchParams.get("sessionId") ?? "";
+      const result = await approveDidLoginExperience(sessionId);
+      jsonResponse(response, 200, {
+        ...result,
+        timestamp: new Date().toISOString(),
+        mode: "did_login_user_experience"
       });
       return;
     }

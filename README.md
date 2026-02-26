@@ -13,6 +13,7 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 - `services/api-gateway`: REST + GraphQL integration gateway
 - `sdk/rust`: Rust client SDK for integrations
 - `sdk/typescript`: TypeScript SDK starter for browser/mobile integrations
+- `apps/sample-rp-wallet`: runnable sample relying-party app with local wallet signer emulator
 - `docs/`: architecture, diagrams, APIs, and runbooks
 
 ## GitHub Delivery Assets
@@ -47,6 +48,7 @@ Polkadot-SDK-oriented decentralized identity platform implementing full DID life
 - `docs/runbooks/release-checklist.md`
 - `docs/runbooks/rollback-playbook.md`
 - `docs/runbooks/contributor-onboarding.md`
+- `docs/runbooks/sample-rp-wallet-app.md`
 
 ## API Docs
 

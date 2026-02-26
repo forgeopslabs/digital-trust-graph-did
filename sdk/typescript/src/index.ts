@@ -264,12 +264,51 @@ export interface Oidc4VpDirectPostJwtResponseRequest {
   state?: string;
 }
 
+export interface Oidc4VpPolicyDecision {
+  decision: string;
+  roles?: string[];
+  scopes?: string[];
+  claimSetHash: string;
+  reason?: string | null;
+}
+
+export interface Oidc4VpSessionTokenSet {
+  sessionId: string;
+  sessionToken: string;
+  refreshToken: string;
+  tokenType: string;
+  expiresIn: number;
+  refreshExpiresIn: number;
+  expiresAt: string;
+  refreshExpiresAt: string;
+  subjectDid: string;
+  clientId: string;
+}
+
 export interface Oidc4VpPresentationResponse {
   accepted: boolean;
   mode: string;
   requestObjectId: string;
   transactionId: string;
   verificationResult: string;
+  reason?: string | null;
+  policy?: Oidc4VpPolicyDecision | null;
+  session?: Oidc4VpSessionTokenSet | null;
+}
+
+export interface Oidc4VpSessionRefreshRequest {
+  refreshToken: string;
+}
+
+export interface Oidc4VpSessionLogoutRequest {
+  sessionToken?: string;
+  refreshToken?: string;
+}
+
+export interface Oidc4VpSessionLogoutResponse {
+  revoked: boolean;
+  sessionId?: string | null;
+  revokedAt?: string | null;
   reason?: string | null;
 }
 
@@ -1035,6 +1074,20 @@ export class DidSdk {
         }
       }
     );
+  }
+
+  oidc4vpRefreshSession(payload: Oidc4VpSessionRefreshRequest): Promise<Oidc4VpSessionTokenSet> {
+    return this.request<Oidc4VpSessionTokenSet>("v1/auth/oidc4vp/session/refresh", "POST", {
+      body: payload
+    });
+  }
+
+  oidc4vpLogoutSession(
+    payload: Oidc4VpSessionLogoutRequest
+  ): Promise<Oidc4VpSessionLogoutResponse> {
+    return this.request<Oidc4VpSessionLogoutResponse>("v1/auth/oidc4vp/session/logout", "POST", {
+      body: payload
+    });
   }
 
   oidc4vciCreateCredentialOffer(

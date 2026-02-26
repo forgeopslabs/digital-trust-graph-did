@@ -62,8 +62,7 @@ const MAX_ABUSE_CLEANUP_INTERVAL_SECONDS: i64 = 3_600;
 const MAX_ABUSE_REDIS_TIMEOUT_MS: u64 = 60_000;
 const MAX_ABUSE_REDIS_RETRIES: usize = 10;
 const DEFAULT_MIGRATION_STAGE: &str = "full_cutover";
-const GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE: &str =
-    "/v1/auth/oidc4vci/deferred-credentials";
+const GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE: &str = "/v1/auth/oidc4vci/deferred-credentials";
 
 #[derive(Clone, Copy, Debug)]
 enum AbuseProfile {
@@ -973,7 +972,10 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/dids/{did}", get(proxy_resolve_did))
         .route("/v1/identifiers/{did}", get(proxy_resolve_identifier))
         .route("/v1/dereference", get(proxy_dereference))
-        .route("/v1/anchors", post(proxy_upsert_anchor).get(proxy_list_anchors))
+        .route(
+            "/v1/anchors",
+            post(proxy_upsert_anchor).get(proxy_list_anchors),
+        )
         .route("/v1/anchors/{anchor_id}", get(proxy_get_anchor))
         .route("/v1/tx-intents/dids", post(proxy_create_did_tx_intent))
         .route(
@@ -1013,7 +1015,8 @@ fn build_app(state: AppState) -> Router {
         )
         .route(
             GATEWAY_OIDC4VCI_DEFERRED_CREDENTIALS_ROUTE,
-            get(proxy_oidc4vci_deferred_credential_get).post(proxy_oidc4vci_deferred_credential_post),
+            get(proxy_oidc4vci_deferred_credential_get)
+                .post(proxy_oidc4vci_deferred_credential_post),
         )
         .route(
             "/v1/auth/oidc4vci/nonce",
@@ -1034,6 +1037,14 @@ fn build_app(state: AppState) -> Router {
         .route(
             "/v1/auth/oidc4vp/response/direct-post.jwt",
             post(proxy_oidc4vp_direct_post_jwt_response),
+        )
+        .route(
+            "/v1/auth/oidc4vp/session/refresh",
+            post(proxy_oidc4vp_session_refresh),
+        )
+        .route(
+            "/v1/auth/oidc4vp/session/logout",
+            post(proxy_oidc4vp_session_logout),
         )
         .route("/v1/vc/issue", post(proxy_vc_issue))
         .route("/v1/vc/verify", post(proxy_vc_verify))
@@ -1155,6 +1166,8 @@ fn gateway_oidc4_interop_routes() -> Value {
         "oidc4vpRequestObjectValidationEndpoint": "/v1/auth/oidc4vp/request-object/validate",
         "oidc4vpDirectPostEndpoint": "/v1/auth/oidc4vp/response/direct-post",
         "oidc4vpDirectPostJwtEndpoint": "/v1/auth/oidc4vp/response/direct-post.jwt",
+        "oidc4vpSessionRefreshEndpoint": "/v1/auth/oidc4vp/session/refresh",
+        "oidc4vpSessionLogoutEndpoint": "/v1/auth/oidc4vp/session/logout",
         "oidc4vciMetadataEndpoint": "/v1/auth/oidc4vci/metadata",
         "oidc4vciCredentialOfferEndpoint": "/v1/auth/oidc4vci/credential-offers",
         "oidc4vciCredentialEndpoint": "/v1/auth/oidc4vci/credentials",
@@ -1647,7 +1660,10 @@ async fn proxy_oidc4vci_deferred_credential_get(
         .await?;
 
     let endpoint = if let Some(query) = uri.query() {
-        format!("{}/oidc4vci/deferred-credentials?{query}", state.oidc_base_url)
+        format!(
+            "{}/oidc4vci/deferred-credentials?{query}",
+            state.oidc_base_url
+        )
     } else {
         format!("{}/oidc4vci/deferred-credentials", state.oidc_base_url)
     };
@@ -1757,12 +1773,7 @@ async fn proxy_oidc4vp_direct_post_response(
 ) -> Result<Response, ApiError> {
     state
         .abuse_limiter
-        .enforce(
-            "gateway_oidc4vp_direct_post_response",
-            &headers,
-            None,
-            None,
-        )
+        .enforce("gateway_oidc4vp_direct_post_response", &headers, None, None)
         .await?;
 
     let endpoint = format!("{}/oidc4vp/response/direct-post", state.oidc_base_url);
@@ -1800,6 +1811,40 @@ async fn proxy_oidc4vp_direct_post_jwt_response(
             request = request.header(CONTENT_TYPE, content_type);
         }
         request
+    })
+    .await
+}
+
+async fn proxy_oidc4vp_session_refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_oidc4vp_session_refresh", &headers, None, None)
+        .await?;
+
+    let endpoint = format!("{}/oidc4vp/session/refresh", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
+    })
+    .await
+}
+
+async fn proxy_oidc4vp_session_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    state
+        .abuse_limiter
+        .enforce("gateway_oidc4vp_session_logout", &headers, None, None)
+        .await?;
+
+    let endpoint = format!("{}/oidc4vp/session/logout", state.oidc_base_url);
+    proxy_upstream(&state, "oidc", headers, || {
+        state.http.post(&endpoint).json(&payload)
     })
     .await
 }
@@ -2345,10 +2390,7 @@ mod tests {
             .await
             .expect("list json");
         assert_eq!(list_response["owner"], json!(owner));
-        assert_eq!(
-            list_response["anchors"].as_array().map(Vec::len),
-            Some(1)
-        );
+        assert_eq!(list_response["anchors"].as_array().map(Vec::len), Some(1));
 
         gateway_handle.abort();
         vc_handle.abort();
@@ -2877,6 +2919,32 @@ mod tests {
         assert_eq!(direct_post_jwt_body["accepted"], json!(true));
         assert_eq!(direct_post_jwt_body["mode"], json!("direct_post.jwt"));
 
+        let refresh_response = client
+            .post(format!("{gateway_url}/v1/auth/oidc4vp/session/refresh"))
+            .json(&json!({
+                "refreshToken": "refresh-token-1"
+            }))
+            .send()
+            .await
+            .expect("session refresh response");
+        assert_eq!(refresh_response.status(), StatusCode::OK);
+        let refresh_body: Value = refresh_response.json().await.expect("session refresh body");
+        assert_eq!(refresh_body["sessionId"], json!("session-1"));
+        assert_eq!(refresh_body["tokenType"], json!("Bearer"));
+
+        let logout_response = client
+            .post(format!("{gateway_url}/v1/auth/oidc4vp/session/logout"))
+            .json(&json!({
+                "sessionToken": "session-token-2"
+            }))
+            .send()
+            .await
+            .expect("session logout response");
+        assert_eq!(logout_response.status(), StatusCode::OK);
+        let logout_body: Value = logout_response.json().await.expect("session logout body");
+        assert_eq!(logout_body["revoked"], json!(true));
+        assert_eq!(logout_body["sessionId"], json!("session-1"));
+
         gateway_handle.abort();
         vc_handle.abort();
         oidc_handle.abort();
@@ -3002,8 +3070,10 @@ mod tests {
             .await
             .expect("upstream failure response");
         assert_eq!(upstream_failure.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let upstream_failure_payload: Value =
-            upstream_failure.json().await.expect("upstream failure payload");
+        let upstream_failure_payload: Value = upstream_failure
+            .json()
+            .await
+            .expect("upstream failure payload");
         assert_eq!(
             upstream_failure_payload["error"],
             json!("temporarily_unavailable")
@@ -3564,7 +3634,9 @@ mod tests {
         }
 
         let mut completion_attempts = completion_attempts.write().await;
-        let attempts = completion_attempts.entry(transaction_id.clone()).or_insert(0);
+        let attempts = completion_attempts
+            .entry(transaction_id.clone())
+            .or_insert(0);
         if *attempts > 0 {
             return (
                 StatusCode::CONFLICT,
@@ -3973,6 +4045,40 @@ mod tests {
                             "requestObjectId": "req-1",
                             "transactionId": "tx-1",
                             "verificationResult": "accepted",
+                            "reason": null
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vp/session/refresh",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "sessionId": "session-1",
+                            "sessionToken": "session-token-2",
+                            "refreshToken": "refresh-token-2",
+                            "tokenType": "Bearer",
+                            "expiresIn": 900,
+                            "refreshExpiresIn": 3600,
+                            "expiresAt": "2026-02-16T00:15:00Z",
+                            "refreshExpiresAt": "2026-02-16T01:00:00Z",
+                            "subjectDid": "did:dtg:dev:alice",
+                            "clientId": "wallet-ui"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/oidc4vp/session/logout",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "revoked": true,
+                            "sessionId": "session-1",
+                            "revokedAt": "2026-02-16T00:20:00Z",
                             "reason": null
                         })),
                     )

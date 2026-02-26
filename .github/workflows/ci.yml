@@ -178,6 +178,25 @@ jobs:
           chmod +x scripts/ops/tests/validate_alerting_stack_test.sh
           ./scripts/ops/tests/validate_alerting_stack_test.sh
 
+  issue-test-matrix-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate issue execution matrix governance and wallet controls
+        run: |
+          chmod +x scripts/ops/validate_issue_test_matrix.sh
+          chmod +x scripts/ops/run_issue_test_matrix.sh
+          chmod +x scripts/ops/validate_wallet_mobile_controls.sh
+          chmod +x scripts/ops/tests/validate_issue_test_matrix_test.sh
+          chmod +x scripts/ops/tests/run_issue_test_matrix_smoke_test.sh
+          chmod +x scripts/ops/tests/validate_wallet_mobile_controls_test.sh
+          ./scripts/ops/tests/validate_issue_test_matrix_test.sh
+          ./scripts/ops/tests/run_issue_test_matrix_smoke_test.sh
+          ./scripts/ops/tests/validate_wallet_mobile_controls_test.sh
+
   pentest-remediation-policy:
     runs-on: ubuntu-latest
     timeout-minutes: 10

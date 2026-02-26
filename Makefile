@@ -32,10 +32,11 @@ PREPROD_PROMETHEUS_TOKEN ?=
 .DEFAULT_GOAL := help
 
 .PHONY: \
-	help precommit gha-all gha-all-heavy \
+	help precommit demo-oidc4-ui-start demo-oidc4-ui-stop demo-oidc4-ui-status demo-oidc4-ui-restart demo-oidc4-ui-logs \
+	gha-all gha-all-heavy \
 	gha-ci gha-ci-rust-quality gha-ci-rust-package-check gha-ci-ha-state-backend-redis \
 	gha-ci-k8s-prod-backend-policy gha-ci-k8s-security-hardening gha-ci-secret-hygiene \
-	gha-ci-observability-alerting gha-ci-pentest-remediation-policy gha-ci-data-governance-policy \
+	gha-ci-observability-alerting gha-ci-issue-test-matrix-policy gha-ci-pentest-remediation-policy gha-ci-data-governance-policy \
 	gha-ci-reliability-governance-policy gha-ci-compliance-evidence-policy gha-ci-security-regression \
 	gha-ci-did-method-contract gha-ci-external-interop-matrix-policy gha-ci-oidc4-contract-drift gha-ci-typescript-sdk-check \
 	gha-ci-m9-oidc4-conformance-gate gha-ci-m8-oidc4-interop-gate \
@@ -57,6 +58,26 @@ PREPROD_PROMETHEUS_TOKEN ?=
 help: ## Show all available local mirrors for GitHub Actions jobs.
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_.-]+:.*##/ {printf "  %-56s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
+demo-oidc4-ui-start: ## Start complete local OIDC4 UI demo stack (resolver + oidc + gateway + sample app).
+	chmod +x scripts/interop/run_oidc4_ui_demo.sh
+	./scripts/interop/run_oidc4_ui_demo.sh start
+
+demo-oidc4-ui-stop: ## Stop local OIDC4 UI demo stack.
+	chmod +x scripts/interop/run_oidc4_ui_demo.sh
+	./scripts/interop/run_oidc4_ui_demo.sh stop
+
+demo-oidc4-ui-status: ## Show local OIDC4 UI demo stack status.
+	chmod +x scripts/interop/run_oidc4_ui_demo.sh
+	./scripts/interop/run_oidc4_ui_demo.sh status
+
+demo-oidc4-ui-restart: ## Restart local OIDC4 UI demo stack.
+	chmod +x scripts/interop/run_oidc4_ui_demo.sh
+	./scripts/interop/run_oidc4_ui_demo.sh restart
+
+demo-oidc4-ui-logs: ## Show log file locations for local OIDC4 UI demo stack.
+	chmod +x scripts/interop/run_oidc4_ui_demo.sh
+	./scripts/interop/run_oidc4_ui_demo.sh logs
+
 precommit: ## Run the practical pre-commit suite (fast/high-value local checks).
 	@$(MAKE) gha-ci-rust-quality
 	@$(MAKE) gha-ci-rust-package-check
@@ -68,6 +89,7 @@ precommit: ## Run the practical pre-commit suite (fast/high-value local checks).
 	@$(MAKE) gha-ci-k8s-security-hardening
 	@$(MAKE) gha-ci-secret-hygiene
 	@$(MAKE) gha-ci-observability-alerting
+	@$(MAKE) gha-ci-issue-test-matrix-policy
 	@$(MAKE) gha-ci-pentest-remediation-policy
 	@$(MAKE) gha-ci-data-governance-policy
 	@$(MAKE) gha-ci-release-gate-tooling
@@ -176,6 +198,17 @@ gha-ci-observability-alerting: ## ci.yml::observability-alerting
 	chmod +x scripts/ops/validate_alerting_stack.sh
 	chmod +x scripts/ops/tests/validate_alerting_stack_test.sh
 	./scripts/ops/tests/validate_alerting_stack_test.sh
+
+gha-ci-issue-test-matrix-policy: ## ci.yml::issue-test-matrix-policy
+	chmod +x scripts/ops/validate_issue_test_matrix.sh
+	chmod +x scripts/ops/run_issue_test_matrix.sh
+	chmod +x scripts/ops/validate_wallet_mobile_controls.sh
+	chmod +x scripts/ops/tests/validate_issue_test_matrix_test.sh
+	chmod +x scripts/ops/tests/run_issue_test_matrix_smoke_test.sh
+	chmod +x scripts/ops/tests/validate_wallet_mobile_controls_test.sh
+	./scripts/ops/tests/validate_issue_test_matrix_test.sh
+	./scripts/ops/tests/run_issue_test_matrix_smoke_test.sh
+	./scripts/ops/tests/validate_wallet_mobile_controls_test.sh
 
 gha-ci-pentest-remediation-policy: ## ci.yml::pentest-remediation-policy
 	chmod +x scripts/security/validate_pentest_tracker.sh

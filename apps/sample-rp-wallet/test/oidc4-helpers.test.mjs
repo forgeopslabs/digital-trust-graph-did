@@ -74,14 +74,25 @@ test("extractIssuedCredentialJwt rejects missing credential jwt", () => {
 });
 
 test("createDemoVpToken creates compact jwt-like token", () => {
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" });
+
   const token = createDemoVpToken({
+    privateKeyPem,
+    kid: "did:dtg:dev:alice#key-1",
     did: "did:dtg:dev:alice",
     aud: "wallet-ui",
     nonce: "nonce-1",
     transactionId: "tx-1"
   });
 
+  const [headerSegment] = token.split(".");
+  const header = JSON.parse(Buffer.from(headerSegment, "base64url").toString("utf8"));
   const payload = decodeCompactJwtPayload(token);
+  assert.equal(header.alg, "EdDSA");
+  assert.equal(header.kid, "did:dtg:dev:alice#key-1");
   assert.equal(payload.aud, "wallet-ui");
-  assert.equal(payload.tx, "tx-1");
+  assert.equal(payload.sub, "did:dtg:dev:alice");
+  assert.equal(payload.vp.holder, "did:dtg:dev:alice");
+  assert.equal(payload.jti, "vp-tx-1");
 });

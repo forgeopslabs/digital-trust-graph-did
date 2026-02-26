@@ -28,7 +28,9 @@ async fn run() -> Result<Value, Value> {
     match command.as_str() {
         "account" => handle_account(&parsed),
         "sign-submit" => handle_sign_submit(&parsed).await,
-        _ => Err(usage_error("unsupported command; expected account | sign-submit")),
+        _ => Err(usage_error(
+            "unsupported command; expected account | sign-submit",
+        )),
     }
 }
 
@@ -62,8 +64,8 @@ async fn handle_sign_submit(options: &HashMap<String, String>) -> Result<Value, 
         })
     })?;
 
-    let signed_extrinsic_hex =
-        build_signed_extrinsic_hex_from_tx_intent(&intent, &signer).map_err(|error| {
+    let signed_extrinsic_hex = build_signed_extrinsic_hex_from_tx_intent(&intent, &signer)
+        .map_err(|error| {
             json!({
                 "ok": false,
                 "stage": "build_signed_extrinsic",
